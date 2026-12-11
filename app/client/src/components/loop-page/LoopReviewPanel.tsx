@@ -204,7 +204,7 @@ export function LoopReviewActions({ onClose, onSendBack }: { onClose: () => void
   return (
     <div
       data-testid="loop-review-actions"
-      className="sticky bottom-0 z-10 -mx-4 mt-6 flex flex-col gap-3 border-t border-line-default bg-canvas px-4 py-3 sm:-mx-6 sm:flex-row sm:items-center sm:px-6"
+      className="sticky bottom-[calc(3.5rem+env(safe-area-inset-bottom))] z-10 -mx-4 mt-6 flex flex-col gap-3 border-t border-line-default bg-canvas px-4 py-3 sm:bottom-0 sm:-mx-6 sm:flex-row sm:items-center sm:px-6 sm:pb-[calc(0.75rem+env(safe-area-inset-bottom))]"
     >
       <p className="hidden min-w-0 flex-1 text-body-sm text-secondary sm:block">Closing moves the loop to Done. Its cards stay on the board.</p>
       <div className="flex gap-2 [&>*]:flex-1 sm:[&>*]:flex-none">

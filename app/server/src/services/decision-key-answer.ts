@@ -37,6 +37,10 @@ import { staleReasonForDecision } from './decision-queue.js'
 
 export const DECIDE_SCOPE = 'board:decide' as const
 export const NOTE_FOR_AUDIT_MAX = 500
+/** obj 902596: optional audit pointer to where the person said it (never grants anything). */
+export const SOURCE_REF_MAX = 300
+/** obj 902596: the declared relaying bot's name (audit only). */
+export const DECLARED_BOT_MAX = 64
 
 export interface KeyAnswerLoop {
   id: number
@@ -78,6 +82,16 @@ export interface KeyAnswerPlan {
   key: AgentKeyPrincipal
   user: { id: number; username: string; role: string }
   workspace: string
+  /** obj 902596: where the person said it, e.g. "Grok chat, 2:59pm ET". Audit metadata only. */
+  sourceRef: string | null
+  /** obj 902596: the bot that relayed it (body `owner_bot` / `bot`), else null = the key label. Audit only. */
+  declaredBot: string | null
+  /**
+   * obj 902596: true when the key's person is an install admin (the owner). Only
+   * then does the worker's follow-up carry the server's OWNER-DECISION stamp; a
+   * card owner who is not an admin keeps the plain AGENT relay stamp.
+   */
+  ownerAnswer: boolean
 }
 
 const refuse = (status: number, code: string, error: string, extra?: Record<string, unknown>): KeyAnswerRefusal => ({ ok: false, status, code, error, ...(extra ? { extra } : {}) })
@@ -134,6 +148,22 @@ export function planKeyAnswer(db: Database.Database, p: KeyAnswerInput): KeyAnsw
   if (rawNote.length > NOTE_FOR_AUDIT_MAX) {
     return refuse(400, 'note_for_audit_too_long', `note_for_audit is ${rawNote.length} characters; keep it to ${NOTE_FOR_AUDIT_MAX}.`)
   }
+  // obj 902596: optional audit fields. They never grant anything.
+  let sourceRef: string | null = null
+  if (b.source_ref !== undefined && b.source_ref !== null) {
+    if (typeof b.source_ref !== 'string') return refuse(400, 'source_ref_invalid', 'source_ref must be a string (where the person said it, up to 300 characters).')
+    const t = b.source_ref.replace(/[\r\n]+/g, ' ').trim()
+    if (t.length > SOURCE_REF_MAX) return refuse(400, 'source_ref_too_long', `source_ref is ${t.length} characters; keep it to ${SOURCE_REF_MAX}.`)
+    sourceRef = t || null
+  }
+  const rawBot = b.owner_bot ?? b.bot
+  let declaredBot: string | null = null
+  if (rawBot !== undefined && rawBot !== null) {
+    if (typeof rawBot !== 'string') return refuse(400, 'owner_bot_invalid', 'owner_bot must be your bot name (a string).')
+    const t = rawBot.replace(/[\r\n]+/g, ' ').trim()
+    if (t.length > DECLARED_BOT_MAX) return refuse(400, 'owner_bot_too_long', `owner_bot is ${t.length} characters; keep it to ${DECLARED_BOT_MAX}.`)
+    declaredBot = t || null
+  }
   // 3. the key's workspace list
   const workspace = decisionWorkspace(p.decision, p.objective, p.loop)
   if (p.key.workspaces && !p.key.workspaces.includes(workspace)) {
@@ -178,10 +208,15 @@ export function planKeyAnswer(db: Database.Database, p: KeyAnswerInput): KeyAnsw
     key: p.key,
     user: p.user,
     workspace,
+    sourceRef,
+    declaredBot,
+    ownerAnswer: p.user.role === 'admin',
   }
 }
 
 /** The one timeline line every key answer leaves (card activity / loop timeline). */
-export function keyAnswerTimelineLine(label: string, noteForAudit: string): string {
-  return `Answered by an assistant key, ${label}. Authorised by: "${noteForAudit}"`
+export function keyAnswerTimelineLine(label: string, noteForAudit: string, extra?: { bot?: string | null; sourceRef?: string | null }): string {
+  const bot = extra?.bot && extra.bot !== label ? ` for ${extra.bot}` : ''
+  const where = extra?.sourceRef ? ` (${extra.sourceRef})` : ''
+  return `Answered by an assistant key, ${label}${bot}. Authorised by: "${noteForAudit}"${where}`
 }

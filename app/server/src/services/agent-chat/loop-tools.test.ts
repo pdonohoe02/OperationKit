@@ -220,6 +220,48 @@ describe('create_objective with loop_id', () => {
     await refused(runChatTool(ctx('legal'), 'create_objective', { title: 'Helper tries to file', description: 'x', loop_id: id }), /Only dev, the owner/)
     expect(one("SELECT COUNT(*) AS n FROM objectives WHERE title = 'Helper tries to file'").n).toBe(0)
   })
+
+  // obj 902704: every card started from chat belongs to an open loop.
+  it('a standalone card with no loop_id opens and links a new loop automatically', async () => {
+    const msg = userMessage('Please clean up the knowledge base links.')
+    const out = await runChatTool(ctx('dev', { turnMessageIds: [msg] }), 'create_objective', { title: 'Clean up KB links', description: 'Do it.' }) as Loose
+    expect(out.result.filed).toBe(true)
+    expect(out.result.loop_id).toBeGreaterThan(0)
+    const loop = one('SELECT * FROM loops WHERE id = ?', out.result.loop_id)
+    expect(loop.owner_bot).toBe('dev')
+    expect(loop.workspace).toBe(WS)
+    expect(loop.title).toBe('Clean up KB links')
+    expect(loop.origin_kind).toBe('chat')
+    expect(loop.origin_ref).toBe(`chat:${msg}`)
+    expect(one('SELECT loop_id, linked_by FROM loop_cards WHERE objective_id = ?', out.result.id)).toEqual({ loop_id: out.result.loop_id, linked_by: 'bot:dev' })
+  })
+
+  it('a replay of an already-filed card opens no second loop', async () => {
+    const first = await runChatTool(ctx(), 'create_objective', { title: 'Replay loop card', description: 'Do it.', idempotency_key: 'replay-loop' }) as Loose
+    const loopCountAfterFirst = one('SELECT COUNT(*) AS n FROM loops').n
+    const again = await runChatTool(ctx(), 'create_objective', { title: 'Replay loop card', description: 'Do it.', idempotency_key: 'replay-loop' }) as Loose
+    expect(again.result.reused).toBe(true)
+    expect(again.result.id).toBe(first.result.id)
+    expect(again.result.loop_id).toBe(first.result.loop_id)
+    expect(one('SELECT COUNT(*) AS n FROM loops').n).toBe(loopCountAfterFirst)
+  })
+
+  it('a card filed under a parent already in a loop inherits that loop, with no loop_id of its own', async () => {
+    const id = await start()
+    const parent = card()
+    await runChatTool(ctx(), 'link_loop_cards', { loop_id: id, card_ids: [parent] })
+    const out = await runChatTool(ctx(), 'create_objective', { title: 'Part of the loop work', description: 'Do it.', parent_id: parent }) as Loose
+    expect(out.result.loop_id).toBe(id)
+    expect(one('SELECT loop_id, inherited_from FROM loop_cards WHERE objective_id = ?', out.result.id)).toEqual({ loop_id: id, inherited_from: parent })
+  })
+
+  it('loops switched off: no loop is opened for a standalone card', async () => {
+    setLoops('0')
+    const out = await runChatTool(ctx(), 'create_objective', { title: 'Off loop card', description: 'd' }) as Loose
+    expect(out.result.filed).toBe(true)
+    expect(out.result.loop_id).toBeUndefined()
+    expect(one('SELECT loop_id FROM loop_cards WHERE objective_id = ?', out.result.id)).toBeUndefined()
+  })
 })
 
 describe('complete_loop', () => {

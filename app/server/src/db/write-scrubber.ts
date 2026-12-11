@@ -72,6 +72,8 @@ export const SCRUBBED_TABLES = [
   'flow_step_runs',
   'objective_progress',
   'session_command_audit',
+  // obj 902617: a bot's request_secret label and help text are model-written.
+  'agent_chat_secret_requests',
 ] as const
 
 /** A statement that can write: a plain INSERT / REPLACE / UPDATE, or a CTE (`WITH … INSERT/UPDATE`). */

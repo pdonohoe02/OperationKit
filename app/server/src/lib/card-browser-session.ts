@@ -50,6 +50,7 @@ import crypto from 'node:crypto'
 import type Database from 'better-sqlite3'
 import type { User } from '@operationkit/shared'
 import { getJwtSecret } from '../middleware/auth.js'
+import { cfAccessConfig, getCfAccessVerifier } from './cf-access.js'
 
 export const CARD_BROWSER_SESSION_PREFIX = 'ccb_'
 export const CARD_BROWSER_SIGN_IN_FLAG = 'card_browser_sign_in'
@@ -393,6 +394,12 @@ export async function exchangeCfAccessServiceToken(
   // on the key-auth bypass list (like /api/health) is never checked by Access,
   // so it may come back with no CF_Authorization cookie at all.
   probePath = '/api/health',
+  // obj 902569: Cloudflare does not always answer a service token with a
+  // CF_Authorization Set-Cookie. With a probe nonce, probePath is the
+  // Access-guarded assertion probe (lib/cf-access-probe.ts), which hands back
+  // the application JWT Cloudflare forwarded for this very request; that JWT
+  // IS the CF_Authorization cookie value.
+  opts: { probeNonce?: () => string } = {},
 ): Promise<CfAccessExchange> {
   const id = (env[CF_ACCESS_CLIENT_ID_ENV] || '').trim()
   const secret = (env[CF_ACCESS_CLIENT_SECRET_ENV] || '').trim()
@@ -402,12 +409,14 @@ export async function exchangeCfAccessServiceToken(
       reason: `no Cloudflare Access service token on this install (${CF_ACCESS_CLIENT_ID_ENV} / ${CF_ACCESS_CLIENT_SECRET_ENV} unset)`,
     }
   }
+  const headers: Record<string, string> = { 'CF-Access-Client-Id': id, 'CF-Access-Client-Secret': secret }
+  if (opts.probeNonce) headers[ACCESS_PROBE_NONCE_HEADER] = opts.probeNonce()
   let res: Response
   try {
     res = await fetchImpl(new URL(probePath, publicUrl).toString(), {
       method: 'GET',
       redirect: 'manual',
-      headers: { 'CF-Access-Client-Id': id, 'CF-Access-Client-Secret': secret },
+      headers,
       signal: AbortSignal.timeout(10_000),
     })
   } catch (err) {
@@ -416,6 +425,10 @@ export async function exchangeCfAccessServiceToken(
   for (const line of setCookieLines(res.headers)) {
     const c = parseSetCookie(line, now)
     if (c && c.name === 'CF_Authorization' && c.value) return { status: 'ok', cookie: c }
+  }
+  if (opts.probeNonce && res.status === 200) {
+    const fromProbe = await assertionFromProbe(res, id, now, env)
+    if (fromProbe) return { status: 'ok', cookie: fromProbe }
   }
   const location = res.headers.get('location') || ''
   if (res.status >= 300 && res.status < 400 && /cloudflareaccess\.com/i.test(location)) {
@@ -429,7 +442,44 @@ export async function exchangeCfAccessServiceToken(
   if (res.status === 401 || res.status === 403) {
     return { status: 'failed', reason: `Cloudflare Access refused the service token (HTTP ${res.status})` }
   }
+  if (cfAccessConfig(env)) {
+    // Access IS configured in front of this install: a silent "fine" here would
+    // send the phone (or card browser) to the Cloudflare login on its next load.
+    return {
+      status: 'failed',
+      reason: `Cloudflare Access let the service token through (HTTP ${res.status}) but gave no Access session: no CF_Authorization cookie and no assertion from the probe`,
+    }
+  }
   return { status: 'not_behind_access', reason: `no Access cookie issued (HTTP ${res.status}); the site does not appear to be behind Cloudflare Access` }
+}
+
+/** Header carrying the one-time nonce to the assertion probe (obj 902569). */
+export const ACCESS_PROBE_NONCE_HEADER = 'X-OK-Access-Probe'
+
+/**
+ * Read the probe's `{ assertion }` body and re-check it locally (signature,
+ * AUD, issuer, expiry, and the service token's own client id) before it
+ * becomes a cookie. Expiry = the JWT's own exp.
+ */
+async function assertionFromProbe(
+  res: Response,
+  clientId: string,
+  now: number,
+  env: NodeJS.ProcessEnv,
+): Promise<{ name: string; value: string; expiresAt: number | null } | null> {
+  let body: unknown
+  try {
+    body = await res.json()
+  } catch {
+    return null
+  }
+  const assertion = (body as { assertion?: unknown } | null)?.assertion
+  if (typeof assertion !== 'string' || !assertion) return null
+  const verifier = getCfAccessVerifier(env)
+  if (!verifier) return null
+  const v = await verifier.verifyServiceToken(assertion, clientId)
+  if (!v.ok || v.exp * 1000 <= now) return null
+  return { name: 'CF_Authorization', value: assertion, expiresAt: v.exp * 1000 }
 }
 
 // ── Cookies for the browser context ─────────────────────────────────────────

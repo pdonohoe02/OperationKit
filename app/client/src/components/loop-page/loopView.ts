@@ -8,7 +8,7 @@
  * on the server; nothing here re-decides a loop's status.
  */
 import { parseCardNumberQuery } from '../../../../shared/card-number'
-import type { LoopCardCounts, LoopCardGroup, LoopDisplayStatus, LoopOutcome, LoopState } from '../../../../shared/loops'
+import type { LoopCardCounts, LoopCardGroup, LoopCloseCards, LoopDisplayStatus, LoopOutcome, LoopState } from '../../../../shared/loops'
 import { BOTS_HANDLING_LABELS, type BotsHandlingKind } from '../../../../shared/person-ask'
 import type { ChipTone } from '../ui/StatusChip'
 
@@ -79,6 +79,12 @@ export interface LoopDetail {
   health: 'ok' | 'stuck'
   stuck_reason: string | null
   stuck_since: string | null
+  /** obj 902669: where the loop is on the unstick path; `person` = no bot could take it. */
+  unstick_stage?: 'owner' | 'fallback' | 'handled' | 'person' | null
+  /** Why it needs a person, in plain words (stage `person`). */
+  needs_person_reason?: string | null
+  /** The loop is stuck (or needs a person after the bots failed): Unstick can be pressed. */
+  can_unstick?: boolean
   owner_bot: string
   helpers: string[]
   requested_by: { id: number; username: string | null } | null
@@ -104,6 +110,10 @@ export interface LoopDetail {
   goal_changes?: LoopGoalChange[]
   timeline: { events: LoopEventView[]; next_before: number | null }
   viewer?: { can_close: boolean; can_edit: boolean }
+  /** obj 902832: 'fyi' = the owner bot completed it as an FYI (no card shipped a change). */
+  completion_kind?: string | null
+  /** obj 902832: the review cards a close would mark done / leave open. Null unless the viewer may close a loop in review. */
+  close_cards?: LoopCloseCards | null
 }
 
 /**
@@ -268,6 +278,12 @@ export function eventHeadline(e: LoopEventView): string {
     case 'reopened': return 'Reopened the loop'
     case 'stuck': return 'Marked stuck'
     case 'unstuck': return 'No longer stuck'
+    case 'unstick_wake': {
+      const bot = typeof meta.bot === 'string' ? meta.bot : 'the owner bot'
+      return meta.trigger === 'button' ? `Pressed Unstick: ${bot} woken to unstick` : `${bot} woken to unstick`
+    }
+    case 'unstick_failed': return 'Unstick did not work'
+    case 'needs_person': return 'Needs a person'
     default: return e.kind.replace(/_/g, ' ')
   }
 }

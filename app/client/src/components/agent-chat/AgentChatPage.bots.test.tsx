@@ -267,16 +267,18 @@ describe('agent settings on the agent page (obj 900671)', () => {
     }
   }
 
-  it('Setup in the ⋯ menu opens the model and tool settings as its own panel with Back (obj 902315, 902441)', async () => {
+  it('Settings in the ⋯ menu opens the model and tool settings as its own panel with Back (obj 902315, 902441, 902560)', async () => {
     withCatalog()
     await mount('/chat/demo-assistant')
     await settle()
-    expect(await openHeaderMenu(host)).toContain('Setup')
-    await pickHeaderMenuItem(host, 'Setup')
+    const items = await openHeaderMenu(host)
+    expect(items).toContain('Settings')
+    expect(items).not.toContain('Setup')
+    await pickHeaderMenuItem(host, 'Settings')
     await until(() => !!host.querySelector('[data-testid="bot-setup-panel"]'))
     await until(() => !!host.querySelector('section[aria-label="Settings for Personal assistant (demo)"]')?.textContent?.includes('Read web pages'))
     expect(host.querySelector('[data-testid="setup-panel-back"]')!.textContent).toContain('Back')
-    // Setup has the page: the chat (and its composer) steps aside, still mounted.
+    // Settings has the page: the chat (and its composer) steps aside, still mounted.
     expect(host.querySelector('#agent-chat-input')!.closest('.invisible')).not.toBeNull()
     const panel = host.querySelector('section[aria-label="Settings for Personal assistant (demo)"]')
     expect(panel).not.toBeNull()
@@ -288,10 +290,12 @@ describe('agent settings on the agent page (obj 900671)', () => {
     expect(/\bbots?\b/i.test(stripData(readable()))).toBe(false)
   })
 
-  it('an older server without a tool catalog shows no Setup item', async () => {
+  it('an older server without a tool catalog shows no Settings item', async () => {
     await mount('/chat/demo-assistant')
     await settle()
     expect(byText('Settings')).toBeUndefined()
-    expect(await openHeaderMenu(host)).not.toContain('Setup')
+    const items = await openHeaderMenu(host)
+    expect(items).not.toContain('Settings')
+    expect(items).not.toContain('Setup')
   })
 })

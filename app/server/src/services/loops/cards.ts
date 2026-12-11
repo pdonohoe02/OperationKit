@@ -122,6 +122,7 @@ export function linkCards(db: Db, loopId: number, cardIdsRaw: unknown, opts: Lin
           throw new LoopError('not_allowed', `Card #${id} is in L-${current}, which ${actor.slug} does not own; a bot may only move a card between two loops it owns`, { card_id: id, loop_id: current })
         }
         db.prepare("UPDATE loop_cards SET loop_id = ?, linked_by = ?, inherited_from = NULL, linked_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE objective_id = ?").run(loop.id, stamp, id)
+        syncOpenDecisionLoop(db, id, loop.id)
         appendLoopEvent(db, { loopId: current, actor, kind: 'card_unlinked', objectiveId: id, meta: { moved_to: loop.id } })
         movedFrom.set(id, current)
         res.linked.push(id)
@@ -189,13 +190,23 @@ export function unlinkCard(db: Db, loopId: number, cardId: number, opts: { actor
       }
     }
     const del = db.prepare('DELETE FROM loop_cards WHERE objective_id = ? AND loop_id = ?')
-    for (const id of out) del.run(id, loop.id)
+    for (const id of out) {
+      del.run(id, loop.id)
+      syncOpenDecisionLoop(db, id, null)
+    }
     appendLoopEvent(db, { loopId: loop.id, actor, kind: 'card_unlinked', objectiveId: cardId, meta: out.length > 1 ? { children: out.slice(1) } : null })
     return { loop_id: loop.id, unlinked: out }
   })()
 }
 
 let warnedInherit = false
+
+/** obj 902783: keep open card decisions' `loop_id` in sync when a card moves or leaves a loop. */
+function syncOpenDecisionLoop(db: Db, objectiveId: number, loopId: number | null): void {
+  try {
+    db.prepare("UPDATE decisions SET loop_id = ?, updated_at = datetime('now') WHERE objective_id = ? AND state = 'open'").run(loopId, objectiveId)
+  } catch { /* decisions table or loop_id column absent in minimal test fixtures */ }
+}
 
 /**
  * A new card whose parent is in a loop joins the same loop (design §6,

@@ -10,10 +10,12 @@ import { useLocation, useNavigate, useParams, useSearchParams } from 'react-rout
 import { useAuth } from '../../context/AuthContext'
 import { Alert, Button, EmptyState, Skeleton, cn } from '../ui'
 import {
+  REPLY_PARAM,
   THREAD_PARAM,
   VIEW_PARAM,
   botViewFromParams,
   legacyBotChatParams,
+  replyFromParams,
   threadFromParams,
 } from './bot-chat-panels'
 import { mergeThread } from './thread-merge'
@@ -74,7 +76,6 @@ export function AgentChatPage({ workspace }: { workspace?: string } = {}) {
 
   const [params, setParams] = useSearchParams()
   const promptParam = params.get('prompt')
-  const botThreadParam = Math.trunc(Number(params.get('bot_thread'))) || null
   const promptFromUrl = useMemo(
     () => (promptParam && slug ? { slug, text: promptParam.slice(0, 2000) } : null),
     [promptParam, slug],
@@ -100,14 +101,16 @@ export function AgentChatPage({ workspace }: { workspace?: string } = {}) {
   const error = bots.error
   const [newBotOpen, setNewBotOpen] = useState(false)
   const sidebar = useBotSidebar()
-  const { status: liveStatus } = useBotStatus()
-  const { summary: allLoops, enabled: loopsEnabled } = useLoopsSummary({ workspace: singleWorkspace(workspace) })
+  const activeWs = singleWorkspace(workspace)
+  const { status: liveStatus } = useBotStatus(activeWs)
+  const { summary: allLoops, enabled: loopsEnabled } = useLoopsSummary({ workspace: activeWs })
   const loopsByOwner = loopsEnabled === true ? allLoops?.by_owner ?? null : null
 
   const legacy = useMemo(() => legacyBotChatParams(params), [params])
   const canonical = legacy ?? params
   const view = botViewFromParams(canonical)
   const threadSel = threadFromParams(canonical)
+  const replySel = replyFromParams(canonical)
   useEffect(() => {
     if (legacy) setParams(legacy, { replace: true, state: location.state })
   }, [legacy, setParams, location.state])
@@ -134,8 +137,41 @@ export function AgentChatPage({ workspace }: { workspace?: string } = {}) {
       const n = new URLSearchParams(legacyBotChatParams(p) ?? p)
       n.delete(VIEW_PARAM)
       n.delete(THREAD_PARAM)
+      // One pane at a time: opening Work or a side thread closes an open reply thread.
+      n.delete(REPLY_PARAM)
       if (next.view && next.view !== 'chat') n.set(VIEW_PARAM, next.view)
       if (next.thread !== undefined && next.thread !== null) n.set(THREAD_PARAM, String(next.thread))
+      return n
+    }, { replace, state: replace ? st : { ...st, panel: true } })
+  }, [canonical, location.state, navigate, setParams])
+
+  /**
+   * obj 902802 (L-27 C4): the open reply thread's parent message id lives in
+   * `?reply=<id>`, same push/replace discipline as setPanel, so browser/mobile
+   * Back from a reply thread lands back on Main, and a reload reopens it.
+   */
+  const setReplyParam = useCallback((id: number | null, opts?: { replace?: boolean }) => {
+    const st = (location.state as { fromList?: boolean; panel?: boolean } | null) ?? {}
+    const hasReply = canonical.has(REPLY_PARAM)
+    if (id === null) {
+      if (!hasReply) return
+      if (st.panel && !opts?.replace) {
+        navigate(-1)
+        return
+      }
+      setParams(p => {
+        const n = new URLSearchParams(legacyBotChatParams(p) ?? p)
+        n.delete(REPLY_PARAM)
+        return n
+      }, { replace: true, state: { ...st, panel: false } })
+      return
+    }
+    const replace = !!opts?.replace || hasReply
+    setParams(p => {
+      const n = new URLSearchParams(legacyBotChatParams(p) ?? p)
+      n.delete(VIEW_PARAM)
+      n.delete(THREAD_PARAM)
+      n.set(REPLY_PARAM, String(id))
       return n
     }, { replace, state: replace ? st : { ...st, panel: true } })
   }, [canonical, location.state, navigate, setParams])
@@ -196,10 +232,10 @@ export function AgentChatPage({ workspace }: { workspace?: string } = {}) {
   if (!data) {
     return (
       <div className={CHAT_PAGE_ROOT_CLASS} aria-busy="true" aria-label="Loading agents">
-        <div className={cn('h-full w-full shrink-0 space-y-2 border-line bg-surface-1 p-4 xl:w-[300px] xl:border-r', slug ? 'hidden xl:block' : 'block')}>
+        <div className={cn('h-full w-full shrink-0 space-y-2 border-line bg-surface-1 p-4 split:w-[300px] split:border-r', slug ? 'hidden split:block' : 'block')}>
           {[0, 1, 2].map(i => <Skeleton key={i} className="h-14 w-full rounded-lg" />)}
         </div>
-        <div className={cn('h-full min-w-0 flex-1', slug ? 'block' : 'hidden xl:block')}>
+        <div className={cn('h-full min-w-0 flex-1', slug ? 'block' : 'hidden split:block')}>
           <ConversationSkeleton />
         </div>
       </div>
@@ -234,7 +270,7 @@ export function AgentChatPage({ workspace }: { workspace?: string } = {}) {
     <div className={CHAT_PAGE_ROOT_CLASS} data-testid="chat-page">
       <aside
         data-testid="bots-list"
-        className={cn('relative h-full w-full shrink-0 border-line bg-surface-1 xl:w-[300px] xl:border-r', active ? (listCollapsed ? 'hidden' : 'hidden xl:block') : 'block')}
+        className={cn('relative h-full w-full shrink-0 border-line bg-surface-1 split:w-[300px] split:border-r', active ? (listCollapsed ? 'hidden' : 'hidden split:block') : 'block')}
       >
         <BotSidebar
           data={data}
@@ -245,6 +281,7 @@ export function AgentChatPage({ workspace }: { workspace?: string } = {}) {
           sidebar={sidebar}
           liveStatus={liveStatus}
           loopsByOwner={loopsByOwner}
+          workspace={workspace}
           onAgentChanged={mergeAgent}
           onAgentDeleted={gone => {
             if (gone === active?.slug) navigate('/chat')
@@ -252,7 +289,7 @@ export function AgentChatPage({ workspace }: { workspace?: string } = {}) {
           }}
         />
       </aside>
-      <section data-testid="bots-detail" className={cn('relative h-full min-w-0 flex-1', active ? 'block' : 'hidden xl:block')}>
+      <section data-testid="bots-detail" className={cn('relative h-full min-w-0 flex-1', active ? 'block' : 'hidden split:block')}>
         {active ? (
           <Conversation
             key={active.slug}
@@ -265,10 +302,11 @@ export function AgentChatPage({ workspace }: { workspace?: string } = {}) {
             isAdmin={isAdmin}
             onAgentChanged={mergeAgent}
             onActivity={() => void markRead(active.slug)}
-            initialBotThread={botThreadParam}
             view={view}
             thread={threadSel}
             onPanel={setPanel}
+            replyParam={replySel}
+            onReplyParam={setReplyParam}
             live={liveStatus?.bots[active.slug]}
             workspace={workspace}
           />

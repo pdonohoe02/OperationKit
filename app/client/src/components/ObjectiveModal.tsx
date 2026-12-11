@@ -1,4 +1,4 @@
-import { memo, useState, useEffect, useRef, type FormEvent, type ChangeEvent } from 'react'
+import { memo, useState, useEffect, useMemo, useRef, type FormEvent, type ChangeEvent } from 'react'
 import { X, Plus, Check } from 'lucide-react'
 import { Button, IconButton, Input, Modal, RowButton, Textarea, cn, useConfirm } from './ui'
 import { useAuth } from '../context/AuthContext'
@@ -13,9 +13,11 @@ import type {
   ModelsConfig,
   ModelRow,
   User,
+  AgentsResponse,
+  ChatAgentInfo,
 } from '@operationkit/shared'
 import { fieldCls, labelCls } from './objective-modal/form-tokens'
-import { validateOwnerBot, OWNER_BOT_MAX_LENGTH } from '@operationkit/shared'
+import { validateOwnerBot } from '@operationkit/shared'
 import { FooterActions } from './objective-modal/FooterActions'
 import { parseDuplicateError, cardHref, type DuplicateCard } from '../lib/duplicateGuard'
 import { Select } from './ui/Select'
@@ -92,9 +94,10 @@ function ObjectiveModalImpl({ objective, workspace, onClose, onCreate, onUpdate,
   const [models, setModels] = useState<ModelRow[]>([])
   const [defaultModel, setDefaultModel] = useState('')
   const [model, setModel] = useState(objective?.model || '')
-  // obj 900270: optional owning Grok bot. Blank = unowned.
+  // obj 900270 / obj 902815: optional owning bot. Blank = unowned.
   const initialOwnerBot = objective?.owner_bot ?? ''
   const [ownerBot, setOwnerBot] = useState(initialOwnerBot)
+  const [availableBots, setAvailableBots] = useState<ChatAgentInfo[]>([])
 
   // Delegator mode (admin-only)
   const [delegateMode, setDelegateMode] = useState(objective?.delegate_mode ?? false)
@@ -162,6 +165,37 @@ function ObjectiveModalImpl({ objective, workspace, onClose, onCreate, onUpdate,
       .catch(() => {})
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isEdit])
+
+  // Load available workspace bots for the Owner bot picker (obj 902815)
+  useEffect(() => {
+    let cancelled = false
+    api.get<AgentsResponse>('/agent-chat/agents')
+      .then(data => {
+        if (!cancelled && Array.isArray(data?.agents)) {
+          setAvailableBots(data.agents)
+        }
+      })
+      .catch(() => {})
+    return () => { cancelled = true }
+  }, [])
+
+  const ownerBotOptions = useMemo(() => {
+    const matching = availableBots.filter(b => {
+      if (!objWorkspace) return true
+      const access = b.workspace_access
+      if (!access || access.mode === 'unrestricted') return true
+      return access.workspaces.includes(objWorkspace)
+    })
+    const opts = matching.map(b => ({
+      value: b.slug,
+      label: b.name && b.name !== b.slug ? `${b.name} (${b.slug})` : b.slug,
+    }))
+    const current = ownerBot.trim()
+    if (current && !opts.some(o => o.value === current)) {
+      opts.unshift({ value: current, label: `${current} (current)` })
+    }
+    return [{ value: '', label: 'Unowned' }, ...opts]
+  }, [availableBots, objWorkspace, ownerBot])
 
   // Load users for assignee picker (admin-only; silently skip on 403)
   useEffect(() => {
@@ -485,19 +519,17 @@ function ObjectiveModalImpl({ objective, workspace, onClose, onCreate, onUpdate,
             </div>
           )}
 
-          {/* Owner bot (obj 900270): which Grok bot owns this card. Optional; it rides
-              on the needs_agent webhook so the General can route the wake. */}
+          {/* Owner bot (obj 900270 / obj 902815): pick from workspace bots, preserving
+              any existing custom/legacy value when editing a card. */}
           <div>
             <label htmlFor="objective-owner-bot" className={labelCls}>Owner bot</label>
-            <Input
+            <Select
               id="objective-owner-bot"
-              type="text"
+              aria-label="Owner bot"
               value={ownerBot}
-              onChange={e => setOwnerBot(e.target.value)}
-              maxLength={OWNER_BOT_MAX_LENGTH}
-              placeholder="Unowned — e.g. Research bot"
-              className={fieldCls}
-              autoComplete="off"
+              onChange={setOwnerBot}
+              className="w-full"
+              options={ownerBotOptions}
             />
           </div>
 

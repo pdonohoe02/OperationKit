@@ -1,8 +1,9 @@
 import { describe, it, expect } from 'vitest'
 import {
-  flattenWorkflowMap, layoutWorkflowMap, mapAbsoluteRects, okflowToWorkflowMap, routineToWorkflowMap,
+  automationToWorkflowMap, flattenWorkflowMap, layoutWorkflowMap, mapAbsoluteRects, okflowToWorkflowMap, routineToWorkflowMap,
   type WorkflowMap, type WorkflowMapItem,
 } from './workflow-map'
+import type { AutomationItem } from '../../../shared/automations'
 import { DAILY_BOOKING_TRIAGE } from '../../../shared/flow/__tests__/example'
 import { KITCHEN_SINK } from '../../../shared/flow/__tests__/kitchen-sink'
 import { THIRTY_NODE_FLOW } from '../../../shared/flow/__tests__/thirty-nodes'
@@ -223,5 +224,54 @@ describe('routineToWorkflowMap', () => {
     const map = routineToWorkflowMap({ ...base, kind: 'flow', flow_id: 42, enabled: false })
     expect(map.items[1]!.step).toMatchObject({ kind: 'flow', summary: ['runs workflow #42'] })
     expect(map.items[0]!.step.summary).toEqual(['Schedule paused'])
+  })
+})
+
+// obj 902559 — every automation on the Workflows page opens the same read-only map.
+
+describe('automationToWorkflowMap', () => {
+  const base: AutomationItem = {
+    id: 'routine:900553', kind: 'scheduled-task', name: 'high-agency:operation-kit-dev', description: 'Wakes the bot.',
+    workspace: 'operationkit', next_run_at: '2026-12-08T14:00:00.000Z', status: 'active', status_reason: null,
+    schedule: { cron: '0 14 * * *', cron_tz: 'UTC', interval_ms: null, text: '0 14 * * *', next_fire_at: '2026-12-08T14:00:00.000Z' },
+    last_run: { at: '2026-12-07T14:00:00.000Z', outcome: 'succeeded' }, in_flight: 1, source: 'routines', folder_id: null,
+    action: { type: 'card', detail: 'Run the wake', agent: 'operation-kit-dev', project: null }, routine_id: 900553, flow_id: null,
+  }
+  const kinds = (m: ReturnType<typeof automationToWorkflowMap>) => m.items.map(i => (i.type === 'step' ? i.step.kind : i.type))
+
+  it('a scheduled task: schedule (local + UTC) → open a card → result', () => {
+    const m = automationToWorkflowMap(base, { timeZone: 'America/New_York' })
+    expect(kinds(m)).toEqual(['trigger', 'agent', 'end'])
+    const [trigger, run] = m.items.map(i => (i.type === 'step' ? i.step : null))
+    expect(trigger!.name).toBe('Every day at 9:00 AM (your time) / 14:00 UTC')
+    expect(run!.details).toContainEqual({ label: 'Agent', value: 'operation-kit-dev' })
+    expect(run!.details).toContainEqual({ label: 'In flight now', value: '1' })
+  })
+
+  it('a host cron job: its schedule on the host clock → the command (already redacted by the host)', () => {
+    const m = automationToWorkflowMap({
+      ...base, id: 'host-cron:operationkit-backup', kind: 'host-cron', name: 'operationkit-backup', workspace: null, routine_id: null,
+      schedule: { cron: '30 3 * * *', cron_tz: 'UTC', interval_ms: null, text: '30 3 * * *', next_fire_at: '2026-12-08T03:30:00.000Z' },
+      action: { type: 'command', detail: 'bash /opt/operationkit-src/install/backup.sh', user: 'root', log: '/var/log/operationkit-backup.log' },
+    }, { timeZone: 'America/New_York' })
+    expect(kinds(m)).toEqual(['trigger', 'script'])
+    const run = m.items[1].type === 'step' ? m.items[1].step : null
+    expect(run!.typeLabel).toBe('Run a command')
+    expect(run!.details).toContainEqual({ label: 'Runs as', value: 'root' })
+    const trigger = m.items[0].type === 'step' ? m.items[0].step : null
+    expect(trigger!.details).toContainEqual({ label: 'Scope', value: 'the whole server' })
+  })
+
+  it('a paused background service says why on its trigger', () => {
+    const m = automationToWorkflowMap({
+      ...base, id: 'service:kitchen-loop', kind: 'background-service', name: 'Kitchen loop', workspace: null, status: 'disabled',
+      status_reason: 'switched off: kitchen_loop_enabled', routine_id: null, next_run_at: null, last_run: null,
+      schedule: { cron: null, cron_tz: null, interval_ms: 60_000, text: 'Every minute', next_fire_at: null },
+      action: { type: 'service', detail: 'kitchen_loop_enabled = 1', setting_key: 'kitchen_loop_enabled' },
+    })
+    expect(kinds(m)).toEqual(['trigger', 'tool'])
+    const trigger = m.items[0].type === 'step' ? m.items[0].step : null
+    expect(trigger!.typeLabel).toBe('Timer in the server')
+    expect(trigger!.summary[0]).toContain('Off · switched off: kitchen_loop_enabled')
   })
 })

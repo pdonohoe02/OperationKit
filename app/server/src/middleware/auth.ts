@@ -14,6 +14,7 @@ import {
   type CardBrowserPrincipal,
 } from '../lib/card-browser-session.js'
 import type {} from './session-file-access.js'
+import { isOAuthAccessToken, oauthAudienceAllows, resolveOAuthAccessToken } from '../lib/mcp-oauth.js'
 
 const TOKEN_EXPIRY = '7d'
 const MIN_SECRET_LEN = 16
@@ -184,6 +185,34 @@ export async function requireAuth(req: AuthRequest, res: Response, next: NextFun
     req.sessionFile = { objectiveId: r.principal.objectiveId, workspace: r.principal.workspace, readOnly: true }
     req.cardBrowser = r.principal
     req.authVia = 'card_browser'
+    next()
+    return
+  }
+
+  // OAuth 2.1 access token for /api/mcp (obj 900912). It becomes the same
+  // agent principal a named key is — scopes + an explicit workspace list — so
+  // every downstream check (agentKeyGuard, requireAdmin, the routes) treats it
+  // exactly like a key. Valid only at the MCP resource and its own forwards.
+  // While MCP OAuth is switched off (the default) resolveOAuthAccessToken
+  // answers 'disabled' without reading the token tables, so every cc_oat_
+  // token is the same 401 an unknown token gets on main.
+  if (isOAuthAccessToken(token)) {
+    const oauth = resolveOAuthAccessToken(token)
+    if (oauth.status !== 'ok') {
+      res.status(401).json({ error: 'Invalid or expired token' })
+      return
+    }
+    if (!oauthAudienceAllows(req)) {
+      res.status(401).json({ error: 'This OAuth token is only valid for the MCP endpoint (/api/mcp)' })
+      return
+    }
+    if (userMustChangePassword(oauth.user.id) && !(await cfAccessIdentifies(req.headers, oauth.user.id))) {
+      res.status(403).json({ error: 'Password change required', code: 'password_change_required' })
+      return
+    }
+    req.user = oauth.user
+    req.agentKey = oauth.key
+    req.authVia = 'agent_api_key'
     next()
     return
   }

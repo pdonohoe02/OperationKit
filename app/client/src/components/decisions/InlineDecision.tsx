@@ -7,7 +7,8 @@ import { needsYouDecisionRoute } from '../../lib/routes'
 import { Button, cn } from '../ui'
 import { toast } from '../ui/Toaster'
 import { postDecision, type DecideBody } from './DecisionBriefing'
-import { notifyNeedsYouChanged } from './DecisionQA'
+import { DecisionQA, notifyNeedsYouChanged } from './DecisionQA'
+import { DecisionSecretSection } from './DecisionSecretForm'
 import { OwnAnswerForm } from './DecisionLinks'
 
 /* Inline decision (obj 902452).
@@ -58,12 +59,19 @@ export function InlineDecision({
   onOpenFull?: () => void
   className?: string
 }) {
+  const [current, setCurrent] = useState<DecisionView>(decision)
+  const [hadSecretId, setHadSecretId] = useState<number | null>((decision.secret_needs?.length ?? 0) > 0 ? decision.id : null)
   const [busy, setBusy] = useState<string | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [replyOpen, setReplyOpen] = useState(false)
   const [done, setDone] = useState<DecisionView | null>(null)
-  const b = decision.briefing
-  const who = from ?? decision.agent_slug ?? 'the bot'
+  useEffect(() => {
+    setCurrent(decision)
+    if ((decision.secret_needs?.length ?? 0) > 0) setHadSecretId(decision.id)
+  }, [decision])
+  const b = current.briefing
+  const who = from ?? current.agent_slug ?? 'the bot'
+  const hasSecretNeeds = (current.secret_needs?.length ?? 0) > 0 || hadSecretId === current.id
 
   const decide = async (body: DecideBody): Promise<boolean> => {
     setBusy(body.choice)
@@ -118,6 +126,17 @@ export function InlineDecision({
           <p className="truncate text-body-sm text-secondary" title={context} data-testid="inline-decision-context">{context}</p>
         )}
       </div>
+      {hasSecretNeeds && (
+        <DecisionSecretSection decision={current} onDecisionChange={setCurrent} compact />
+      )}
+      {hasSecretNeeds && (
+        <DecisionQA
+          decision={current}
+          onChange={setCurrent}
+          who={who}
+          placeholder={`Ask ${who} (e.g. "how do I get this?")…`}
+        />
+      )}
       <div className="flex flex-wrap items-center gap-2" role="group" aria-label="Answer">
         {b.options.map(o => {
           const rec = o.key === b.recommended

@@ -480,11 +480,21 @@ export interface Objective {
   /** Secrets the worker is blocked on (obj 718944). Names + reasons only —
    *  never values. Empty/absent = not waiting on a secret. */
   needs_secret?: NeedsSecretItem[]
+  /** L-27 A5: true when the card has an open, live, answerable decision waiting on a person. */
+  has_open_decision?: boolean
   /** Reason of the most recent session spawn/resume (mirrors the newest
    *  session_starts row, obj 64) — e.g. fresh_seeded_after_cap when a resume was
    *  replaced by a fresh seeded session because the chain hit the history cap. */
   last_start_reason?: string | null
   last_start_at?: string | null
+  /** obj 902605: why the last run stopped early — oom | time_limit | budget |
+   *  usage_limit | crash | startup_failure | no_output. NULL when the last run
+   *  finished normally. `last_end_sentence` is the plain line the card shows
+   *  ("Stopped: ran out of memory (cap 12g)."). */
+  last_end_reason?: string | null
+  last_end_sentence?: string | null
+  last_end_session_id?: string | null
+  last_end_at?: string | null
   /** The Strategy (is_strategy=1 objective) this objective belongs to or is
    *  associated with (obj 2386). Inherited from the parent chain at insert, or
    *  set explicitly on a manual objective (even when parent_id IS NULL) so it
@@ -699,8 +709,10 @@ export interface SessionMessage {
 /** Server-derived chat-message provenance (obj 718944). */
 export interface MessageSender {
   /** obj 900839: 'delegated' = a bot message the server matched to an active
-   *  owner grant for ONE gated action (see `delegation`). */
-  kind: 'owner' | 'member' | 'agent' | 'api' | 'system' | 'delegated'
+   *  owner grant for ONE gated action (see `delegation`).
+   *  obj 902596: 'owner_decision' = the owner's answer to ONE decision on this
+   *  card, relayed by a named admin key holding board:decide (see `owner_decision`). */
+  kind: 'owner' | 'member' | 'agent' | 'api' | 'system' | 'delegated' | 'owner_decision'
   /** True only for a human typing in the web UI (cookie-authenticated). */
   verified: boolean
   /** Display label: user display name, agent key label, or system source. */
@@ -708,18 +720,48 @@ export interface MessageSender {
   username: string | null
   /** obj 900839: present only when kind = 'delegated'. */
   delegation?: DelegationStamp
+  /** obj 902596: present only when kind = 'owner_decision'. Server data only. */
+  owner_decision?: OwnerDecisionStamp
+}
+
+/**
+ * obj 902596 — the server's record of a decision answered through the
+ * agent-key branch of `POST /api/decisions/:id/decide` by a key whose person is
+ * an install admin. Every field comes from the decision row and the key, never
+ * from message text. It approves the chosen option of THIS decision only.
+ */
+export interface OwnerDecisionStamp {
+  decision_id: number
+  /** The option key the owner chose (A, B, …, deny, own). */
+  chosen: string
+  /** Display name of the key's person (the owner). */
+  on_behalf_of: string
+  key_id: number
+  key_label: string
+  /** The bot that relayed it: the request's declared bot, else the key label. */
+  bot: string
+  /** ISO time the answer was recorded. */
+  answered_at: string
 }
 
 /** One secret a worker asked the owner for (obj 718944). */
 export interface NeedsSecretItem {
   name: string
   reason: string
+  /** obj 902688: optional plain-language instructions on where/how to gather the credential (falls back to `reason`). */
+  instructions?: string
   requested_at: string
   /**
    * obj 719065: where the worker suggests storing it. The owner (or a relaying
    * agent) may pick another. Absent on rows written before 719065 → 'workspace'.
    */
   scope?: SecretRequestScope
+  /** obj 902617: the form the chat shows. Absent = 'token' (one masked field), as before. */
+  kind?: import('./secret-entry.js').SecretEntryKind
+  /** obj 902617: the heading on the form (defaults to the name). */
+  label?: string
+  /** obj 902617: a login's fields; each is saved as `<name>_<key>`. */
+  fields?: import('./secret-entry.js').SecretEntryField[]
 }
 
 /** obj 719065: scopes a chat secret request may write to (a subset of the store's four). */

@@ -35,19 +35,19 @@ afterAll(() => {
 })
 
 describe('app_routes: search', () => {
-  it('finds Queue auto-start under Workflows > Runs, with its address, audience and field', () => {
+  it('finds Queue auto-start under Automations > System, with its address, audience and field', () => {
     const top = searchAppMap('queue auto-start').matches[0]
-    expect(top).toMatchObject({ path: 'Workflows > Runs > Queue auto-start', kind: 'panel', url: '/jobs?view=runs', who: 'admins only' })
+    expect(top).toMatchObject({ path: 'Automations > System > Queue auto-start', kind: 'panel', url: '/jobs?view=system', who: 'admins only' })
     expect(top.fields).toContain('Job time limit (minutes)')
   })
 
   it('finds a setting by the label of its field', () => {
-    expect(searchAppMap('job time limit').matches[0].path).toBe('Workflows > Runs > Queue auto-start')
+    expect(searchAppMap('job time limit').matches[0].path).toBe('Automations > System > Queue auto-start')
   })
 
   it('answers the stale path "Settings > Platform" with where it went, never as a page', () => {
     const r = searchAppMap('Settings > Platform')
-    expect(r.matches[0]).toMatchObject({ kind: 'moved', path: 'Workflows', url: '/jobs#host-cron' })
+    expect(r.matches[0]).toMatchObject({ kind: 'moved', path: 'Automations', url: '/jobs#host-cron' })
     expect(r.matches[0].about).toMatch(/\/settings\/platform no longer has a page/)
     expect(r.note).toMatch(/OLD address/)
     for (const m of r.matches) if (m.kind !== 'moved') expect(m.path).not.toMatch(/Platform/)
@@ -103,8 +103,8 @@ describe('app_routes: who has the tool', () => {
     expect(effectiveTools(dev)).toContain('app_routes')
     expect(names(dev)).toContain('app_routes')
     const out = await runChatTool(ctx(dev), 'app_routes', { query: 'queue auto-start' })
-    expect((out.result as Result).matches[0].path).toBe('Workflows > Runs > Queue auto-start')
-    expect(out.summary).toBe('Looked up "queue auto-start" in the app (Workflows > Runs > Queue auto-start)')
+    expect((out.result as Result).matches[0].path).toBe('Automations > System > Queue auto-start')
+    expect(out.summary).toBe('Looked up "queue auto-start" in the app (Automations > System > Queue auto-start)')
     expect(systemPromptFor(dev, { username: 'u', now: new Date(), connectors: [] })).toContain(APP_ROUTES_PROMPT_LINE)
   })
 })

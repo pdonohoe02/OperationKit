@@ -11,8 +11,9 @@ import { emptyWorkView, openHeaderMenu, pickHeaderMenuItem } from './botHeaderTe
    chat feel like a control panel, and the header said "1 needs you" while a
    pill said "4 need you". Now:
      - the header is the ONLY control strip: Back, the bot, its access badge,
-       ONE Needs-you chip, a "N loops · N runs" Work chip, and a ⋯ menu (Setup,
-       Bot messages, read aloud / Mute, How to use, side threads, Clear);
+       ONE Needs-you chip, a "N loops · N runs" Work chip, and a ⋯ menu (Settings,
+       read aloud / Mute, How to use, side threads, Clear; Bot messages left
+       the menu in obj 902560);
      - the conversation fills the rest, composer at the bottom;
      - card wakes fold into one quiet row; side threads are inline links;
      - Loops + Runs are one Work panel: a drawer from 1280px, a full-screen sheet
@@ -182,7 +183,9 @@ describe('one header strip, chat fills the screen', () => {
     expect(q('[data-testid="bot-header-loops"]')).toBeNull()
     // The ⋯ menu holds the rest.
     const items = await openHeaderMenu(host)
-    expect(items).toEqual(expect.arrayContaining(['Setup', 'Agent messages', 'How to use Alpha', 'Clear conversation']))
+    expect(items).toEqual(expect.arrayContaining(['Settings', 'How to use Alpha', 'Clear conversation']))
+    // obj 902560: "Setup" is now "Settings", and the bot-to-bot threads are not in the menu.
+    for (const gone of ['Setup', 'Bot messages', 'Agent messages', 'Hide agent messages']) expect(items).not.toContain(gone)
     // Side threads are reachable from it too.
     expect(items.some(i => i.startsWith('Card wakes'))).toBe(true)
     expect(items.some(i => i.startsWith('Research'))).toBe(true)
@@ -333,11 +336,27 @@ describe('the Work panel: Loops + Runs in one place', () => {
     expect(cls(q('[data-testid="chat-column"]'))).not.toContain('invisible')
   })
 
-  it('Setup opens from the ⋯ menu as its own panel with Back', async () => {
+  it('Settings opens from the ⋯ menu as its own panel with Back', async () => {
     await mount('/chat/alpha')
-    await pickHeaderMenuItem(host, 'Setup')
+    await pickHeaderMenuItem(host, 'Settings')
     await until(() => !!q('[data-testid="bot-setup-panel"]'))
     expect(where.search).toBe('?view=setup')
+    expect(q('[data-testid="bot-setup-panel"] h2')!.textContent).toBe('Settings · Alpha')
+    // obj 902560: the settings are tabs, one per section; switching shows that section at once.
+    const tabs = () => [...document.querySelectorAll<HTMLElement>('[data-testid="bot-setup-panel"] [role="tab"]')]
+    const tabNamed = (l: string) => tabs().find(t => t.textContent === l)!
+    const shown = () => [...document.querySelectorAll<HTMLElement>('[data-testid="bot-setup-panel"] [role="tabpanel"]')].filter(p => !p.hidden)
+    expect(tabs().map(t => t.textContent)).toEqual(expect.arrayContaining(['Model and tools', 'High Agency', 'Card wakes']))
+    expect(q('[data-testid="bot-setup-panel"]')!.textContent).not.toContain('Jump to')
+    for (const [label, headingId] of [['High Agency', 'high-agency-title-alpha'], ['Card wakes', 'bot-card-wakes-title-alpha']]) {
+      tabNamed(label).click()
+      await until(() => tabNamed(label).getAttribute('aria-selected') === 'true')
+      expect(shown()).toHaveLength(1)
+      expect(shown()[0].getAttribute('aria-label')).toBe(label)
+      expect(shown()[0].querySelector(`#${headingId}`)?.textContent).toBe(label)
+      // The section's own controls are on screen.
+      expect(shown()[0].querySelectorAll('button, input, [role="switch"], [role="combobox"]').length).toBeGreaterThan(0)
+    }
     ;(q('[data-testid="setup-panel-back"]') as HTMLButtonElement).click()
     await until(() => !q('[data-testid="bot-setup-panel"]'))
     expect(where.search).toBe('')

@@ -76,7 +76,7 @@ export const FULL_AUTO_HARD_STOPS: readonly HardStop[] = [
   // precheckGrantMerge (verdict) + ciGreenForMerge
   { key: 'unreviewed', label: 'Merge without a passing AI review and green CI' },
   // nothing here reads or writes the deploy switches
-  { key: 'deploy', label: 'Deploy (merged is not live; a person deploys)' },
+  { key: 'deploy', label: 'Deploy (Full Auto never deploys: merged is not live until a person deploys, or the delivery loop does when an admin has switched it on)' },
 ]
 
 /** Bank / payment / money-moving credential names. */

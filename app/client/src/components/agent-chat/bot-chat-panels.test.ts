@@ -10,8 +10,8 @@ import {
   workChipLabel,
 } from './bot-chat-panels'
 import { rowLoopCounts } from './BotSidebar'
-import { buildTimeline, foldCardWakes, foldFeedMessages, isCardWakeMessage, placeSideThreads } from './chat-feed-model'
-import type { ChatMessage, ChatThread } from './types'
+import { buildTimeline, foldCardWakes, foldFeedMessages, isCardWakeMessage, placeSideThreads, placeThreadActivity } from './chat-feed-model'
+import type { ChatMessage, ChatThread, ReplyThreadActivity } from './types'
 
 /* obj 902441 — the bot chat's panels and timeline, as pure rules. The page
    renders what these return; the rendered proof is AgentChatPage.layout.test.tsx. */
@@ -105,7 +105,15 @@ const side = (id: number, title: string, created_at: string, extra: Partial<Chat
   id, title, pinned: false, archived: false, last_active_at: null, created_at, updated_at: created_at, message_count: 2, ...extra,
 })
 const shape = (items: ReturnType<typeof buildTimeline>) =>
-  items.map(i => (i.kind === 'message' ? `m${i.m.id}` : i.kind === 'threads' ? `threads:${i.threads.map(t => t.id).join(',')}` : `${i.kind}:${i.messages.map(m => m.id).join(',')}`))
+  items.map(i =>
+    i.kind === 'message'
+      ? `m${i.m.id}`
+      : i.kind === 'threads'
+        ? `threads:${i.threads.map(t => t.id).join(',')}`
+        : i.kind === 'thread-activity'
+          ? `activity:${i.activity.thread_id}`
+          : `${i.kind}:${i.messages.map(m => m.id).join(',')}`,
+  )
 
 describe('card wakes fold into one quiet row', () => {
   it('recognises the two main-chat card-wake kinds only', () => {
@@ -118,7 +126,7 @@ describe('card wakes fold into one quiet row', () => {
   it('folds each run of two or more; a lone wake stays a normal message; nothing is dropped', () => {
     const items = foldCardWakes(foldFeedMessages([msg(1), wake(2), wake(3), wake(4, true), msg(5), wake(6), msg(7), wake(8), wake(9)]))
     expect(shape(items)).toEqual(['m1', 'wakes:2,3,4', 'm5', 'm6', 'm7', 'wakes:8,9'])
-    const ids = items.flatMap(i => (i.kind === 'message' ? [i.m.id] : i.kind === 'threads' ? [] : i.messages.map(m => m.id)))
+    const ids = items.flatMap(i => (i.kind === 'message' ? [i.m.id] : i.kind === 'threads' || i.kind === 'thread-activity' ? [] : i.messages.map(m => m.id)))
     expect(ids).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
   })
 })
@@ -152,5 +160,51 @@ describe('side threads sit inline, under the message that was last when they wer
       [side(7, 'Research', '2026-12-06 10:04:30')],
     )
     expect(shape(items)).toEqual(['feed:1,2', 'wakes:3,4', 'threads:7', 'm5'])
+  })
+})
+
+// obj 902646: a reply thread with a new reply shows as ONE row where that reply falls in time.
+describe('reply-thread activity rows in the main timeline', () => {
+  const activity = (threadId: number, parentId: number, lastId: number, over: Partial<ReplyThreadActivity> = {}): ReplyThreadActivity => ({
+    thread_id: threadId, parent_message_id: parentId, parent_role: 'assistant', parent_preview: `parent ${parentId}`,
+    reply_count: 2, unread_count: 1,
+    last_reply: { id: lastId, role: 'assistant', preview: `reply ${lastId}`, created_at: '2026-12-06 11:00:00' },
+    ...over,
+  })
+
+  it('a thread whose newest reply is newer than every message is the last row, however far up its parent is', () => {
+    const items = buildTimeline([msg(1), msg(2), msg(3), msg(4)], [], [activity(40, 1, 9)])
+    expect(shape(items)).toEqual(['m1', 'm2', 'm3', 'm4', 'activity:40'])
+  })
+
+  it('rows sit in time order between the messages around their newest reply', () => {
+    const items = buildTimeline([msg(1), msg(2), msg(6), msg(10)], [], [activity(41, 2, 12), activity(40, 1, 5), activity(42, 6, 8)])
+    expect(shape(items)).toEqual(['m1', 'm2', 'activity:40', 'm6', 'activity:42', 'm10', 'activity:41'])
+  })
+
+  it('is one row per thread: a newer reply moves the row down, it never adds a second', () => {
+    const messages = [msg(1), msg(2), msg(6)]
+    const before = buildTimeline(messages, [], [activity(40, 1, 4), activity(41, 2, 5)])
+    expect(shape(before)).toEqual(['m1', 'm2', 'activity:40', 'activity:41', 'm6'])
+    // Thread 40 gets reply 9: same thread, later reply.
+    const after = buildTimeline(messages, [], [activity(41, 2, 5), activity(40, 1, 9, { reply_count: 3 })])
+    expect(shape(after)).toEqual(['m1', 'm2', 'activity:41', 'm6', 'activity:40'])
+    expect(after.filter(i => i.kind === 'thread-activity' && i.activity.thread_id === 40)).toHaveLength(1)
+    // Even a list that names the thread twice draws it once, at its newest reply.
+    const twice = placeThreadActivity(foldFeedMessages(messages), [activity(40, 1, 4), activity(40, 1, 9)])
+    expect(shape(twice)).toEqual(['m1', 'm2', 'm6', 'activity:40'])
+  })
+
+  it('never adds, drops or reorders a message, and keeps folds whole', () => {
+    const messages = [msg(1), wake(2), wake(3), msg(5)]
+    const items = buildTimeline(messages, [], [activity(40, 1, 4), activity(41, 1, 7)])
+    expect(shape(items)).toEqual(['m1', 'wakes:2,3', 'activity:40', 'm5', 'activity:41'])
+    expect(items.filter(i => i.kind === 'message').map(i => (i.kind === 'message' ? i.m.id : 0))).toEqual([1, 5])
+  })
+
+  it('a thread whose last reply is older than everything on screen gets no row; no activity leaves the timeline as it was', () => {
+    const messages = [msg(20), msg(21)]
+    expect(shape(buildTimeline(messages, [], [activity(40, 3, 7)]))).toEqual(['m20', 'm21'])
+    expect(buildTimeline(messages, [], [])).toEqual(buildTimeline(messages))
   })
 })

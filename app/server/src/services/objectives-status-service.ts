@@ -6,6 +6,7 @@
  * file only registers `handleStatusPatch`; status machine and SQL unchanged.
  */
 import { SpendCeilingRefusedError } from './spend-guard.js'
+import { RepoPathMissingError } from './prompt-builder-workdir.js'
 import type { Response } from 'express'
 import { getDb } from '../db/index.js'
 import { type AuthRequest } from '../middleware/auth.js'
@@ -582,6 +583,21 @@ export async function handleStatusPatch(req: StatusRequest, res: Response): Prom
     // so the status is unchanged. 409 with the numbers the card panel shows.
     if (err instanceof SpendCeilingRefusedError) {
       res.status(409).json({ error: err.message, code: err.code, spent_usd: err.spentUsd, ceiling_usd: err.ceilingUsd, ceiling_source: err.ceilingSource })
+      return
+    }
+    // obj 902580: the card's repo folder is missing on this server. Nothing was
+    // spawned and the status is unchanged; tell the person which path is bad and
+    // where to fix it instead of a bare 500.
+    if (err instanceof RepoPathMissingError) {
+      res.status(409).json({
+        error: err.message,
+        code: err.code,
+        project: err.project,
+        workspace: err.workspace,
+        tried_paths: err.tried,
+        settings_path: err.settingsPath,
+        settings_url: err.settingsUrl,
+      })
       return
     }
     const message = err instanceof Error ? err.message : 'Session operation failed'

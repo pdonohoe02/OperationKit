@@ -8,6 +8,7 @@ import { getDb, resolveStrategyId } from '../db/index.js'
 import { type AuthRequest } from '../middleware/auth.js'
 import { getUserWorkspaces } from '../middleware/workspace.js'
 import { resolveObjectiveModel } from '../services/model-registry.js'
+import { resolveProjectRef } from '../services/project-ref.js'
 import { depthForParent, recomputeSubtreeDepth } from '../lib/objective-depth.js'
 import { linkInheritedLoop } from '../services/loops/cards.js'
 import { recordCardMove } from '../services/memory-log/privacy.js'
@@ -29,6 +30,7 @@ import {
 } from '../services/objective-audit.js'
 import { broadcast } from '../ws/index.js'
 import { computeStrategyRollup } from '../services/strategy-governance.js'
+import { openAnswerableDecisionIdsByCard } from '../services/decisions.js'
 import {
   LIST_SELECT,
   LIST_FROM,
@@ -259,7 +261,11 @@ router.get('/', (req: AuthRequest, res) => {
     }
   }
   const userMap = buildUsernameMap()
-  res.json(objectives.map(o => mapObjective(o, userMap)))
+  let openDecisionIds: Set<number> = new Set()
+  try {
+    openDecisionIds = new Set(openAnswerableDecisionIdsByCard(db, objectives.map(o => o.id)).keys())
+  } catch { /* decisions table absent */ }
+  res.json(objectives.map(o => mapObjective(o, userMap, { openDecisionIds })))
 })
 
 // GET /api/objectives/strategies?workspace=example — JWT-authed list of Strategies
@@ -292,7 +298,11 @@ router.get('/strategies', (req: AuthRequest, res) => {
   // object is a strict superset of mapObjective's — existing consumers (the
   // strategy-association selector, obj 2386) just ignore the extra field.
   const userMap = buildUsernameMap()
-  res.json(rows.map(o => ({ ...mapObjective(o, userMap), rollup: computeStrategyRollup(db, o) })))
+  let openDecisionIds: Set<number> = new Set()
+  try {
+    openDecisionIds = new Set(openAnswerableDecisionIdsByCard(db, rows.map(o => o.id)).keys())
+  } catch { /* decisions table absent */ }
+  res.json(rows.map(o => ({ ...mapObjective(o, userMap, { openDecisionIds }), rollup: computeStrategyRollup(db, o) })))
 })
 
 // GET /api/objectives/:id — full single-objective detail (obj 700512).
@@ -390,8 +400,25 @@ router.post('/', async (req: AuthRequest, res) => {
   // obj 708817: the create form no longer collects an agent, so an absent
   // agent_context resolves to the workspace's primary pool agent (see
   // defaultAgentForWorkspace). An explicitly-supplied agent still wins.
+  // obj 902606 (client issue #11): resolve the `project` text in THIS workspace.
+  // Agent keys get the canonical repo name (or none, when the text named a board
+  // project) and a 400 listing what is registered when it matches nothing; a
+  // card that can never start is never filed. Other callers keep their text and
+  // only gain the project_id it names.
+  let effectiveProject: string | null = typeof project === 'string' && project.trim() ? project : null
+  let resolvedProjectId: number | null = null
+  if (effectiveProject) {
+    const ref = resolveProjectRef(getDb(), effectiveWorkspace, effectiveProject)
+    if (ref.ok) {
+      if (req.agentKey) effectiveProject = ref.repo
+      resolvedProjectId = ref.projectRow?.id ?? null
+    } else if (req.agentKey) {
+      res.status(400).json(ref)
+      return
+    }
+  }
   const effectiveAgent = agent_context || defaultAgentForWorkspace(effectiveWorkspace)
-  const poolError = checkAgentInWorkspacePool(effectiveWorkspace, effectiveAgent, project)
+  const poolError = checkAgentInWorkspacePool(effectiveWorkspace, effectiveAgent, effectiveProject)
   if (poolError) {
     res.status(400).json({ error: poolError })
     return
@@ -430,6 +457,9 @@ router.post('/', async (req: AuthRequest, res) => {
   } else if (project_id === null) {
     // Explicit null — no project
     effectiveProjectId = null
+  } else if (resolvedProjectId !== null) {
+    // obj 902606: the `project` text named a board project in this workspace.
+    effectiveProjectId = resolvedProjectId
   } else if (parent_id) {
     // Inherit from parent when project_id is omitted (obj 708808: child inherits parent's project)
     const parentRow = db.prepare('SELECT project_id FROM objectives WHERE id = ?').get(parent_id) as { project_id: number | null } | undefined
@@ -454,7 +484,7 @@ router.post('/', async (req: AuthRequest, res) => {
     const windowHours = duplicateGuardWindowHours(db)
     const dup = findOpenDuplicate(db, { title, workspace: effectiveWorkspace, windowHours, excludeParentId: parent_id ?? null })
     if (dup && !force) {
-      recordDedupe({ event: 'duplicate_refused', source: 'POST /api/objectives', title: title.trim(), workspace: effectiveWorkspace, existingId: dup.id, project: project || null })
+      recordDedupe({ event: 'duplicate_refused', source: 'POST /api/objectives', title: title.trim(), workspace: effectiveWorkspace, existingId: dup.id, project: effectiveProject })
       res.status(409).json(duplicateConflictBody(dup, windowHours))
       return
     }
@@ -472,13 +502,13 @@ router.post('/', async (req: AuthRequest, res) => {
       `INSERT INTO objectives (title, description, agent_context, workspace, project, project_id, category, parent_id, depth, assigned_user_id, created_by, create_pr, delegate_mode, is_strategy, completion_goal, workflow_hint, effort, model, type, status, skip_ai_review, origin, strategy_id, agent_key_id, agent_key_label, owner_bot)
        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     )
-    .run(title.trim(), description || '', effectiveAgent, effectiveWorkspace, project || null, effectiveProjectId, category || 'general', parent_id || null, depthForParent(db, parent_id || null), effectiveAssignedUserId, user.id, create_pr ? 1 : 0, delegate_mode ? 1 : 0, isStrategy ? 1 : 0, completion_goal || null, workflow_hint || null, effectiveEffort, resolveObjectiveModel({ model, type: effectiveType, create_pr, delegate_mode }), effectiveType, initialStatus, skip_ai_review ? 1 : 0, req.agentKey ? 'agent_api' : 'manual', resolvedStrategyId, req.agentKey?.id ?? null, req.agentKey?.label ?? null, ownerBot.value ?? null)
+    .run(title.trim(), description || '', effectiveAgent, effectiveWorkspace, effectiveProject, effectiveProjectId, category || 'general', parent_id || null, depthForParent(db, parent_id || null), effectiveAssignedUserId, user.id, create_pr ? 1 : 0, delegate_mode ? 1 : 0, isStrategy ? 1 : 0, completion_goal || null, workflow_hint || null, effectiveEffort, resolveObjectiveModel({ model, type: effectiveType, create_pr, delegate_mode, surface: 'board' }), effectiveType, initialStatus, skip_ai_review ? 1 : 0, req.agentKey ? 'agent_api' : 'manual', resolvedStrategyId, req.agentKey?.id ?? null, req.agentKey?.label ?? null, ownerBot.value ?? null)
 
   setAssignees(Number(result.lastInsertRowid), assigneeIds)
   linkInheritedLoop(db, result.lastInsertRowid) // obj 902217: a child of a loop card joins its loop
   applyQueueHoldPatch(db, Number(result.lastInsertRowid), holdPatch)
   if (forcedOverDuplicateId != null) {
-    recordDedupe({ event: 'duplicate_forced', source: 'POST /api/objectives', title: title.trim(), workspace: effectiveWorkspace, existingId: forcedOverDuplicateId, newId: Number(result.lastInsertRowid), project: project || null })
+    recordDedupe({ event: 'duplicate_forced', source: 'POST /api/objectives', title: title.trim(), workspace: effectiveWorkspace, existingId: forcedOverDuplicateId, newId: Number(result.lastInsertRowid), project: effectiveProject })
   }
 
   const objective = mapObjective(
@@ -595,11 +625,27 @@ router.put('/:id', (req: AuthRequest, res) => {
   // when it was filed must stay editable after the pool is narrowed later
   // (obj 901196). Use the post-update values for the lookup.
   const finalWs = workspace ?? existing.workspace
+  // obj 902606: a CHANGED `project` text is resolved in the destination
+  // workspace exactly as on create (agent keys: canonical repo name or none, 400
+  // when nothing matches; everyone: the project_id it names, unless project_id
+  // is passed too). An unchanged re-sent value is left alone.
+  let projectUpdate: string | null | undefined = project
+  let resolvedUpdateProjectId: number | null = null
+  if (typeof project === 'string' && project.trim() && (project !== existing.project || finalWs !== existing.workspace)) {
+    const ref = resolveProjectRef(db, finalWs, project)
+    if (ref.ok) {
+      if (req.agentKey) projectUpdate = ref.repo
+      resolvedUpdateProjectId = ref.projectRow?.id ?? null
+    } else if (req.agentKey) {
+      res.status(400).json(ref)
+      return
+    }
+  }
   const finalAgent = agent_context ?? existing.agent_context
-  const finalProject = project ?? existing.project
+  const finalProject = projectUpdate ?? existing.project
   const placementChanged = finalWs !== existing.workspace
     || finalAgent !== existing.agent_context
-    || (project !== undefined && (project || null) !== (existing.project || null))
+    || (projectUpdate !== undefined && (projectUpdate || null) !== (existing.project || null))
   if (placementChanged) {
     const poolError = checkAgentInWorkspacePool(finalWs, finalAgent, finalProject)
     if (poolError) {
@@ -683,6 +729,9 @@ router.put('/:id', (req: AuthRequest, res) => {
       }
       effectiveUpdateProjectId = project_id
     }
+  } else if (resolvedUpdateProjectId !== null) {
+    // obj 902606: the new `project` text named a board project in this workspace.
+    effectiveUpdateProjectId = resolvedUpdateProjectId
   } else if (finalWorkspace !== existing.workspace) {
     // F10 (obj 902474): a workspace move without project_id kept the OLD
     // workspace's project, leaving the card linked across the wall. Keep it only
@@ -724,7 +773,7 @@ router.put('/:id', (req: AuthRequest, res) => {
     description ?? null,
     agent_context ?? null,
     workspace ?? null,
-    project !== undefined ? project : existing.project,
+    projectUpdate !== undefined ? projectUpdate : existing.project,
     effectiveUpdateProjectId !== undefined ? effectiveUpdateProjectId : (existing as unknown as Record<string, unknown>).project_id ?? null,
     category ?? null,
     parent_id !== undefined ? parent_id : existing.parent_id,

@@ -8,11 +8,13 @@ import fs from 'fs'
 import path from 'path'
 import type { Objective } from '@operationkit/shared'
 import { getDb } from '../db/index.js'
+import { AI_WORKSPACE_DIR } from '../config.js'
 import { resolveAgentWorkdir } from './agent-registry.js'
 import { personaOwnershipBlocked } from './agent-chat/bot-workspaces.js'
 import { builtinsEnabled, loadChatAgents } from './agent-chat/agent-defs.js'
 import { getWorkspace } from './workspaces.js'
 import { parseAgentFile, renderAgentInstructions } from './agent-file.js'
+import { resolvePublicBaseUrl } from '../lib/public-url.js'
 import {
   AGENTS_DIR,
   WORKSPACES_JSON,
@@ -39,7 +41,7 @@ export interface OnBehalfUser {
  *   ~/ai-workspace/users/<username>/profile.md
  * which sessions read for tone/preference/access defaults. The absolute path
  * is included so the prompt can reference it (the spawn shell HOME is the
- * ccuser dir, not /home/operator, so ~/ in instructions won't resolve correctly).
+ * ccuser dir, not the install home, so ~/ in instructions won't resolve correctly).
  */
 export function resolveOnBehalfUser(objective: Objective): OnBehalfUser | null {
   const userId = objective.assigned_user_id ?? objective.created_by
@@ -53,7 +55,7 @@ export function resolveOnBehalfUser(objective: Objective): OnBehalfUser | null {
     const wsRows = db
       .prepare("SELECT workspace FROM user_workspaces WHERE user_id = ?")
       .all(userId) as { workspace: string }[]
-    const profileAbs = `/home/operator/ai-workspace/users/${row.username}/profile.md`
+    const profileAbs = `${AI_WORKSPACE_DIR}/users/${row.username}/profile.md`
     return {
       username: row.username,
       role: row.role,
@@ -180,18 +182,68 @@ function isBareProjectsRoot(p: string): boolean {
 
 /** workspace_repos.repo_path rows for a project name, the objective's own workspace first. */
 export function loadDbRepoPaths(project: string, workspace: string): string[] {
+  return loadDbRepoEntries(project, workspace).map(r => r.repo_path)
+}
+
+/** workspace_repos rows (workspace + repo_path) for a project name, the objective's own workspace first. */
+export function loadDbRepoEntries(project: string, workspace: string): Array<{ workspace: string; repo_path: string }> {
   try {
-    const rows = getDb()
+    return getDb()
       .prepare(
-        `SELECT repo_path FROM workspace_repos
+        `SELECT workspace, repo_path FROM workspace_repos
           WHERE name = ? AND repo_path IS NOT NULL AND TRIM(repo_path) != ''
           ORDER BY (workspace = ?) DESC, id ASC`,
       )
-      .all(project, workspace) as { repo_path: string }[]
-    return rows.map(r => r.repo_path)
+      .all(project, workspace) as Array<{ workspace: string; repo_path: string }>
   } catch {
-    return [] // table missing / DB unavailable → no fallback (still fails closed)
+    return []
   }
+}
+
+/** One checkout path resolveWorkdir looked at for a project-linked card. */
+export interface TriedRepoPath {
+  source: 'workspaces.json' | 'workspace_repos'
+  workspace: string
+  path: string
+  /** Why it was not used: the folder is missing, or the path is the bare projects root / not absolute. */
+  problem: 'missing' | 'projects_root' | 'not_absolute'
+}
+
+/** Where an admin edits a workspace's repo paths (Settings → Workspaces → Repos & projects). */
+export function workspaceRepoSettingsPath(workspace: string): string {
+  return `/settings/workspaces?workspace=${encodeURIComponent(workspace)}#repos`
+}
+
+/**
+ * obj 902580 — a project-linked card whose repo folder is missing on this
+ * server. Names every path tried, which are missing, and the Settings page
+ * where the path can be edited. The status route turns it into a 409 with
+ * these fields instead of a bare 500.
+ */
+export class RepoPathMissingError extends Error {
+  readonly code = 'repo_path_missing'
+  constructor(
+    message: string,
+    readonly objectiveId: number,
+    readonly project: string,
+    readonly workspace: string,
+    readonly tried: TriedRepoPath[],
+    readonly settingsPath: string,
+    readonly settingsUrl: string,
+  ) {
+    super(message)
+    this.name = 'RepoPathMissingError'
+  }
+}
+
+const PROBLEM_TEXT: Record<TriedRepoPath['problem'], string> = {
+  missing: 'missing on this server',
+  projects_root: 'the bare projects folder, not a repo',
+  not_absolute: 'not an absolute path',
+}
+
+function safePublicBase(): string {
+  try { return resolvePublicBaseUrl() } catch { return '' }
 }
 
 // Load workspaces config for project path resolution
@@ -234,27 +286,33 @@ export function resolveWorkdir(
     existsSync?: (p: string) => boolean
     /** DB-registered checkouts for a project name (workspace_repos.repo_path). */
     dbRepoPaths?: (project: string, workspace: string) => string[]
+    /** Same, with each row's workspace (wins over `dbRepoPaths`). */
+    dbRepoEntries?: (project: string, workspace: string) => Array<{ workspace: string; repo_path: string }>
+    /** Public base URL for the Settings link in the error (tests). */
+    publicBaseUrl?: () => string
   } = {},
 ): string {
   const existsSync = deps.existsSync ?? fs.existsSync
   // If objective has a linked project, resolve its path from workspaces.json.
   if (objective.project) {
+    const tried: TriedRepoPath[] = []
     const workspaces =
       deps.workspaces !== undefined ? deps.workspaces : loadWorkspacesConfig()
     if (workspaces) {
       // Search the objective's OWN workspace first (preserves prior behaviour
       // when the project lives there), then EVERY other workspace.
-      const ordered = [
-        workspaces[objective.workspace],
-        ...Object.entries(workspaces)
-          .filter(([name]) => name !== objective.workspace)
-          .map(([, ws]) => ws),
-      ].filter((ws): ws is { projects: Array<{ name: string; path: string }> } => !!ws)
-      for (const ws of ordered) {
+      type WsEntry = { projects: Array<{ name: string; path: string }> }
+      const candidates: Array<[string, WsEntry | undefined]> = [
+        [objective.workspace, workspaces[objective.workspace]],
+        ...Object.entries(workspaces).filter(([name]) => name !== objective.workspace),
+      ]
+      const ordered = candidates.filter((e): e is [string, WsEntry] => !!e[1])
+      for (const [wsName, ws] of ordered) {
         const proj = ws.projects?.find(p => p.name === objective.project)
         if (proj) {
           const resolved = proj.path.replace('~', HOME_DIR).replace(/\/+$/, '')
           if (existsSync(resolved)) return resolved
+          tried.push({ source: 'workspaces.json', workspace: wsName, path: resolved, problem: 'missing' })
         }
       }
     }
@@ -263,17 +321,44 @@ export function resolveWorkdir(
     // without this a repo registered via POST /api/admin/workspaces/:slug/repos
     // could never be resolved. Same rules as above: own workspace first, the path
     // must exist, and the bare projects root is NEVER accepted.
-    const dbPaths = (deps.dbRepoPaths ?? loadDbRepoPaths)(objective.project, objective.workspace)
-    for (const raw of dbPaths) {
+    const dbEntries = deps.dbRepoEntries
+      ? deps.dbRepoEntries(objective.project, objective.workspace)
+      : deps.dbRepoPaths
+        ? deps.dbRepoPaths(objective.project, objective.workspace).map(repo_path => ({ workspace: objective.workspace, repo_path }))
+        : loadDbRepoEntries(objective.project, objective.workspace)
+    for (const { workspace: rowWs, repo_path: raw } of dbEntries) {
       const resolved = expandRepoPath(raw)
-      if (!resolved || isBareProjectsRoot(resolved)) continue
+      if (!resolved || isBareProjectsRoot(resolved)) {
+        tried.push({ source: 'workspace_repos', workspace: rowWs, path: raw, problem: resolved || raw.trim().startsWith('/') ? 'projects_root' : 'not_absolute' })
+        continue
+      }
       if (existsSync(resolved)) return resolved
+      tried.push({ source: 'workspace_repos', workspace: rowWs, path: resolved, problem: 'missing' })
     }
     // Project-linked but unresolvable to an existing checkout → FAIL CLOSED.
     // Do NOT fall back to the bare projects root, which would spawn an unguarded
-    // session in the live tree.
-    throw new Error(
-      `resolveWorkdir: objective ${objective.id} is linked to project "${objective.project}" but no workspace in workspaces.json (nor any workspace_repos.repo_path) maps it to an existing checkout. Refusing to fall back to the bare projects root "${PROJECTS_DIR}" — that would spawn an UNGUARDED session in the live checkout (obj 1451 fail-closed). Register "${objective.project}" under a workspace.`,
+    // session in the live tree. obj 902580: name every path tried and where to fix it.
+    const settingsWs = tried.find(t => t.source === 'workspace_repos')?.workspace ?? tried[0]?.workspace ?? objective.workspace
+    const settingsPath = workspaceRepoSettingsPath(settingsWs)
+    const base = (deps.publicBaseUrl ?? safePublicBase)()
+    const settingsUrl = base ? `${base.replace(/\/+$/, '')}${settingsPath}` : settingsPath
+    const triedText = tried.length > 0
+      ? tried.map(t => `${t.path} (${t.source === 'workspace_repos' ? 'repo setting' : 'workspaces.json'}, workspace ${t.workspace}) — ${PROBLEM_TEXT[t.problem]}`).join('; ')
+      : 'none — the project is not registered as a repo in any workspace'
+    const fix = tried.length > 0
+      ? `Fix the folder in Settings → Workspaces → ${settingsWs} → Repos & projects → Edit path: ${settingsUrl}`
+      : `Add "${objective.project}" as a repo with its folder in Settings → Workspaces → ${settingsWs} → Repos & projects: ${settingsUrl}`
+    throw new RepoPathMissingError(
+      `Card #${objective.id} cannot start: the repo folder for project "${objective.project}" is missing on this server. ` +
+        `Paths tried: ${triedText}. ${fix}. ` +
+        `(resolveWorkdir: no workspace in workspaces.json nor any workspace_repos.repo_path maps it to an existing checkout; ` +
+        `Refusing to fall back to the bare projects root "${PROJECTS_DIR}", which would spawn an UNGUARDED session — obj 1451 fail-closed.)`,
+      objective.id,
+      objective.project,
+      settingsWs,
+      tried,
+      settingsPath,
+      settingsUrl,
     )
   }
   // Non-project objective → agent-based workdir (unchanged).

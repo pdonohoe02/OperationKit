@@ -148,82 +148,95 @@ router.get('/range', (req, res) => {
     start = d.toISOString().slice(0, 10)
   }
 
-  const db = getDb()
-  const W = 'WHERE day >= ? AND day <= ?'
+  // obj 902560: a throw here used to become Express's bare HTML 500, which the
+  // System page could only show as "Something went wrong" and nothing logged
+  // which window failed. Now it is logged with the window and answered as JSON.
+  try {
+    const db = getDb()
+    const W = 'WHERE day >= ? AND day <= ?'
 
-  const totalsRow = db.prepare(
-    `SELECT COALESCE(SUM(cost_usd),0) cost, COALESCE(SUM(tokens),0) tok, COUNT(DISTINCT session_id) sess
-     FROM session_usage_daily ${W}`
-  ).get(start, end) as { cost: number; tok: number; sess: number }
+    const totalsRow = db.prepare(
+      `SELECT COALESCE(SUM(cost_usd),0) cost, COALESCE(SUM(tokens),0) tok, COUNT(DISTINCT session_id) sess
+       FROM session_usage_daily ${W}`
+    ).get(start, end) as { cost: number; tok: number; sess: number }
 
-  const dailyRows = db.prepare(
-    `SELECT day, SUM(cost_usd) cost, SUM(tokens) tok, COUNT(DISTINCT session_id) sess
-     FROM session_usage_daily ${W} GROUP BY day`
-  ).all(start, end) as Array<{ day: string; cost: number; tok: number; sess: number }>
+    const dailyRows = db.prepare(
+      `SELECT day, SUM(cost_usd) cost, SUM(tokens) tok, COUNT(DISTINCT session_id) sess
+       FROM session_usage_daily ${W} GROUP BY day`
+    ).all(start, end) as Array<{ day: string; cost: number; tok: number; sess: number }>
 
-  const accountRows = db.prepare(
-    `SELECT COALESCE(account_id,'unknown') account_id, SUM(cost_usd) cost, SUM(tokens) tok, COUNT(DISTINCT session_id) sess
-     FROM session_usage_daily ${W} GROUP BY COALESCE(account_id,'unknown')`
-  ).all(start, end) as Array<{ account_id: string; cost: number; tok: number; sess: number }>
+    const accountRows = db.prepare(
+      `SELECT COALESCE(account_id,'unknown') account_id, SUM(cost_usd) cost, SUM(tokens) tok, COUNT(DISTINCT session_id) sess
+       FROM session_usage_daily ${W} GROUP BY COALESCE(account_id,'unknown')`
+    ).all(start, end) as Array<{ account_id: string; cost: number; tok: number; sess: number }>
 
-  const modelRows = db.prepare(
-    `SELECT model, SUM(cost_usd) cost, SUM(tokens) tok, COUNT(DISTINCT session_id) sess
-     FROM session_usage_daily ${W} GROUP BY model`
-  ).all(start, end) as Array<{ model: string; cost: number; tok: number; sess: number }>
+    const modelRows = db.prepare(
+      `SELECT model, SUM(cost_usd) cost, SUM(tokens) tok, COUNT(DISTINCT session_id) sess
+       FROM session_usage_daily ${W} GROUP BY model`
+    ).all(start, end) as Array<{ model: string; cost: number; tok: number; sess: number }>
 
-  const objRows = db.prepare(
-    `SELECT d.objective_id, o.title, o.status, o.project, o.workspace,
-            SUM(d.cost_usd) cost, COUNT(DISTINCT d.session_id) sess, MAX(d.day) last_day
-     FROM session_usage_daily d LEFT JOIN objectives o ON o.id = d.objective_id
-     ${W.replace(/day/g, 'd.day')} AND d.objective_id IS NOT NULL
-     GROUP BY d.objective_id ORDER BY cost DESC LIMIT 50`
-  ).all(start, end) as Array<{
-    objective_id: number; title: string | null; status: string | null
-    project: string | null; workspace: string | null; cost: number; sess: number; last_day: string
-  }>
+    const objRows = db.prepare(
+      `SELECT d.objective_id, o.title, o.status, o.project, o.workspace,
+              SUM(d.cost_usd) cost, COUNT(DISTINCT d.session_id) sess, MAX(d.day) last_day
+       FROM session_usage_daily d LEFT JOIN objectives o ON o.id = d.objective_id
+       ${W.replace(/day/g, 'd.day')} AND d.objective_id IS NOT NULL
+       GROUP BY d.objective_id ORDER BY cost DESC LIMIT 50`
+    ).all(start, end) as Array<{
+      objective_id: number; title: string | null; status: string | null
+      project: string | null; workspace: string | null; cost: number; sess: number; last_day: string
+    }>
 
-  const allTime = db.prepare(
-    `SELECT COALESCE(SUM(cost_usd),0) AS cost_usd, COALESCE(SUM(tokens),0) AS tokens FROM session_usage_daily`
-  ).get() as { cost_usd: number; tokens: number }
+    const allTime = db.prepare(
+      `SELECT COALESCE(SUM(cost_usd),0) AS cost_usd, COALESCE(SUM(tokens),0) AS tokens FROM session_usage_daily`
+    ).get() as { cost_usd: number; tokens: number }
 
-  // Dense daily fill (zero-rows for gap days) so the series length === span.
-  const dailyMap = new Map(dailyRows.map(r => [r.day, r]))
-  const dailyOut: Array<{ date: string; cost_usd: number; tokens: number; sessions: number }> = []
-  const cursor = new Date(`${start}T00:00:00Z`)
-  while (true) {
-    const key = cursor.toISOString().slice(0, 10)
-    if (key > end) break
-    const r = dailyMap.get(key)
-    dailyOut.push({ date: key, cost_usd: round4(r?.cost ?? 0), tokens: r?.tok ?? 0, sessions: r?.sess ?? 0 })
-    cursor.setUTCDate(cursor.getUTCDate() + 1)
+    // Dense daily fill (zero-rows for gap days) so the series length === span.
+    const dailyMap = new Map(dailyRows.map(r => [r.day, r]))
+    const dailyOut: Array<{ date: string; cost_usd: number; tokens: number; sessions: number }> = []
+    const cursor = new Date(`${start}T00:00:00Z`)
+    while (true) {
+      const key = cursor.toISOString().slice(0, 10)
+      if (key > end) break
+      const r = dailyMap.get(key)
+      dailyOut.push({ date: key, cost_usd: round4(r?.cost ?? 0), tokens: r?.tok ?? 0, sessions: r?.sess ?? 0 })
+      cursor.setUTCDate(cursor.getUTCDate() + 1)
+    }
+
+    res.json({
+      start,
+      end,
+      tz: EASTERN_TZ,
+      today: todayKey,
+      totals: { cost_usd: round4(totalsRow.cost), tokens: totalsRow.tok, sessions: totalsRow.sess },
+      all_time_usd: round4(allTime.cost_usd),
+      all_time_tokens: allTime.tokens,
+      daily: dailyOut,
+      by_account: accountRows
+        .map(r => ({ account_id: r.account_id, cost_usd: round4(r.cost), tokens: r.tok, sessions: r.sess }))
+        .sort((a, b) => b.cost_usd - a.cost_usd),
+      by_model: modelRows
+        .map(r => ({ model: r.model, cost_usd: round4(r.cost), tokens: r.tok, sessions: r.sess }))
+        .sort((a, b) => b.cost_usd - a.cost_usd),
+      by_objective: objRows.map(r => ({
+        objective_id: r.objective_id,
+        title: r.title ?? `Objective #${r.objective_id}`,
+        status: r.status ?? 'unknown',
+        project: r.project,
+        workspace: r.workspace,
+        cost_usd: round4(r.cost),
+        sessions: r.sess,
+        last_session_at: r.last_day,
+      })),
+    })
+  } catch (err) {
+    const e = err as { code?: unknown; stack?: unknown; message?: unknown }
+    console.error(`[costs/range] failed for ${start}..${end}:`, e?.stack ?? e?.message ?? err)
+    res.status(500).json({
+      error: 'Could not load the cost totals for that window.',
+      code: 'costs_range_failed',
+      ...(typeof e?.code === 'string' ? { cause: e.code } : {}),
+    })
   }
-
-  res.json({
-    start,
-    end,
-    tz: EASTERN_TZ,
-    today: todayKey,
-    totals: { cost_usd: round4(totalsRow.cost), tokens: totalsRow.tok, sessions: totalsRow.sess },
-    all_time_usd: round4(allTime.cost_usd),
-    all_time_tokens: allTime.tokens,
-    daily: dailyOut,
-    by_account: accountRows
-      .map(r => ({ account_id: r.account_id, cost_usd: round4(r.cost), tokens: r.tok, sessions: r.sess }))
-      .sort((a, b) => b.cost_usd - a.cost_usd),
-    by_model: modelRows
-      .map(r => ({ model: r.model, cost_usd: round4(r.cost), tokens: r.tok, sessions: r.sess }))
-      .sort((a, b) => b.cost_usd - a.cost_usd),
-    by_objective: objRows.map(r => ({
-      objective_id: r.objective_id,
-      title: r.title ?? `Objective #${r.objective_id}`,
-      status: r.status ?? 'unknown',
-      project: r.project,
-      workspace: r.workspace,
-      cost_usd: round4(r.cost),
-      sessions: r.sess,
-      last_session_at: r.last_day,
-    })),
-  })
 })
 
 // GET /api/costs/by-objective?days=30&limit=50

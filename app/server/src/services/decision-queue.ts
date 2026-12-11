@@ -44,6 +44,7 @@ import {
   BOT_NEEDS_YOU_KIND,
   STALE_REASONS,
   compareQueueItems,
+  decisionGroupKey,
   urgencyForCard,
   type DecidedHistoryItem,
   type DecisionQueueItem,
@@ -68,12 +69,22 @@ export interface DecisionCardRow {
   agent_context: string | null
   created_by?: number | null
   assigned_user_id?: number | null
+  deleted_at?: string | null
 }
 
 const CARD_COLS = 'id, title, status, workspace, project, terminal_by_human, job_disposition, job_review_note, routine_id, owner_bot, agent_context, created_by, assigned_user_id'
 
+function hasColumn(db: Database.Database, table: string, col: string): boolean {
+  try {
+    return (db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>).some(c => c.name === col)
+  } catch {
+    return false
+  }
+}
+
 function loadCard(db: Database.Database, id: number): DecisionCardRow | undefined {
-  return db.prepare(`SELECT ${CARD_COLS} FROM objectives WHERE id = ?`).get(id) as DecisionCardRow | undefined
+  const del = hasColumn(db, 'objectives', 'deleted_at') ? ', deleted_at' : ''
+  return db.prepare(`SELECT ${CARD_COLS}${del} FROM objectives WHERE id = ?`).get(id) as DecisionCardRow | undefined
 }
 
 /**
@@ -108,7 +119,7 @@ export function endedByAsking(card: Pick<DecisionCardRow, 'status' | 'terminal_b
  * still does. `newerRun` = a later run of the same job (see `newerRunOf`).
  */
 export function staleReasonFor(card: DecisionCardRow | undefined | null, newerRun: number | null = null): StaleReason | null {
-  if (!card) return STALE_REASONS.missing
+  if (!card || card.deleted_at) return STALE_REASONS.missing
   if (card.status === 'cancelled') return STALE_REASONS.cancelled
   if (card.status !== 'done') return null
   if (Number(card.terminal_by_human)) return STALE_REASONS.closedByPerson
@@ -188,10 +199,11 @@ export function sweepStaleDecisions(db: Database.Database, opts: { objectiveId?:
   const oneLoop = opts.loopId != null
   const clearedIds: number[] = []
   if (!oneLoop) {
+    const delCond = hasColumn(db, 'objectives', 'deleted_at') ? ' OR o.deleted_at IS NOT NULL' : ''
     const rows = db
       .prepare(
         `SELECT d.id, d.objective_id FROM decisions d LEFT JOIN objectives o ON o.id = d.objective_id
-          WHERE d.state = 'open' AND d.objective_id IS NOT NULL AND (o.id IS NULL OR o.status IN ('done', 'cancelled'))${one ? ' AND d.objective_id = ?' : ''}`,
+          WHERE d.state = 'open' AND d.objective_id IS NOT NULL AND (o.id IS NULL OR o.status IN ('done', 'cancelled')${delCond})${one ? ' AND d.objective_id = ?' : ''}`,
       )
       .all(...(one ? [opts.objectiveId] : [])) as { id: number; objective_id: number }[]
     const memo = new Map<number, StaleReason | null>()
@@ -470,11 +482,12 @@ export function listDecisionQueue(db: Database.Database, viewer: QueueViewer, q:
   getDecision(db, -1)
   const vis = visibility(db, viewer)
   const ws = q.workspace ? WS_SQL : ''
+  const notDel = hasColumn(db, 'objectives', 'deleted_at') ? ' AND (d.objective_id IS NULL OR o.deleted_at IS NULL)' : ''
   const rows = db
     .prepare(
       `SELECT d.id AS decision_id, d.objective_id AS d_objective_id, ${CARD_SELECT}, ${LOOP_SELECT}
          FROM decisions d ${LOOP_JOINS}
-        WHERE d.state = 'open'${STACK_SQL}${vis.sql}${ws}
+        WHERE d.state = 'open'${STACK_SQL}${notDel}${vis.sql}${ws}
         ORDER BY d.id`,
     )
     .all(...vis.args, ...(q.workspace ? [q.workspace] : [])) as QueueRow[]
@@ -494,7 +507,29 @@ export function listDecisionQueue(db: Database.Database, viewer: QueueViewer, q:
     })
   }
   items.sort(compareQueueItems)
-  return items.slice(0, Math.max(1, Math.min(500, q.limit ?? 200)))
+  return groupQueueItems(items).slice(0, Math.max(1, Math.min(500, q.limit ?? 200)))
+}
+
+/**
+ * obj 902656 — batching: decisions from one loop (or card) sit together as ONE
+ * item with sub-questions. Stable: a group takes the place of its first (most
+ * urgent) member; members keep their order. A group of one carries no `group`.
+ */
+export function groupQueueItems(items: DecisionQueueItem[]): DecisionQueueItem[] {
+  const byKey = new Map<string, DecisionQueueItem[]>()
+  const order: string[] = []
+  for (const it of items) {
+    const key = decisionGroupKey({ objective_id: it.decision.objective_id, loop_id: it.decision.loop_id ?? it.loop?.id ?? null })
+    const k = key === 'none' ? `single:${it.decision.id}` : key
+    if (!byKey.has(k)) { byKey.set(k, []); order.push(k) }
+    byKey.get(k)!.push(it)
+  }
+  const out: DecisionQueueItem[] = []
+  for (const k of order) {
+    const g = byKey.get(k)!
+    g.forEach((it, i) => out.push(g.length > 1 ? { ...it, group: { key: k, index: i + 1, size: g.length } } : it))
+  }
+  return out
 }
 
 /**
@@ -557,18 +592,23 @@ export function decisionQueueEntries(db: Database.Database, viewer: QueueViewer,
   getDecision(db, -1)
   const vis = visibility(db, viewer)
   const ws = q.workspace ? WS_SQL : ''
+  const notDel = hasColumn(db, 'objectives', 'deleted_at') ? ' AND (d.objective_id IS NULL OR o.deleted_at IS NULL)' : ''
   const rows = db
     .prepare(
       `SELECT d.id AS d_id, d.objective_id AS d_objective_id, d.agent_slug AS d_agent_slug, o.id, o.status, o.terminal_by_human, o.job_disposition, o.routine_id,
-              o.owner_bot, o.agent_context, l.owner_bot AS loop_owner_bot
+              o.owner_bot, o.agent_context, COALESCE(l.owner_bot, l_card.owner_bot) AS loop_owner_bot
          FROM decisions d ${LOOP_JOINS}
-        WHERE d.state = 'open'${STACK_SQL}${vis.sql}${ws}`,
+         LEFT JOIN loop_cards lc ON lc.objective_id = d.objective_id
+         LEFT JOIN loops l_card ON l_card.id = lc.loop_id
+        WHERE d.state = 'open'${STACK_SQL}${notDel}${vis.sql}${ws}`,
     )
     .all(...vis.args, ...(q.workspace ? [q.workspace] : [])) as Array<QueueRow & { d_id: number; d_agent_slug: string | null }>
   const out: DecisionQueueEntry[] = []
   for (const r of rows) {
     if (staleCardRow(db, r)) continue
-    const bot = r.d_objective_id != null ? botFor(r as DecisionCardRow, r.d_agent_slug ?? null) : r.loop_owner_bot || null
+    const bot = r.d_objective_id != null
+      ? (botFor(r as DecisionCardRow, r.d_agent_slug ?? null) || r.loop_owner_bot || null)
+      : r.loop_owner_bot || null
     out.push({ id: Number(r.d_id), bot })
   }
   return out

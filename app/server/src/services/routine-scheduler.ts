@@ -29,6 +29,7 @@ import { flowsEnabled } from './flow-engine.js'
 import { findOpenDuplicate, recordDedupe, isDuplicateGuardEnabled } from '../lib/objective-dedupe.js'
 import { internalApiHeaders } from '../lib/internal-api-headers.js'
 import { linkInheritedLoop } from './loops/cards.js'
+import { closeEndedRoutineRuns } from './routine-run-closeout.js'
 
 const TICK_MS = 60 * 1000
 const PORT = parseInt(process.env.PORT || '3002', 10)
@@ -974,6 +975,10 @@ async function alertOnStalledRoutines(now: Date): Promise<void> {
 async function tick(now: Date = new Date()): Promise<void> {
   const db = getDb()
   recordTickHeartbeat(now)
+  // obj 902559 — backstop: close history rows of fires whose card / flow run ended
+  // (the card-ended hook does it at once; this catches a missed event). Writes only
+  // routine_runs; runs even with the kill switch off, since it fires nothing.
+  closeEndedRoutineRuns(db)
 
   if (!routinesGloballyEnabled()) {
     console.log('[routines] tick — kill switch off (settings.routines_enabled != 1), skipping')

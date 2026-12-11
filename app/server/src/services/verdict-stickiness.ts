@@ -56,6 +56,38 @@ export interface PassOverFailDecision {
 }
 
 /**
+ * A single criterion id placeholder as literally used by a `[FAIL] <id>:` line
+ * may itself name more than one locked criterion, e.g. `[FAIL] c1/c2: both the
+ * API and the UI are broken` (obj 902704: #902704's iteration-1 review emitted
+ * `c1/c2`, and iteration-2's `[PASS] c1` + `[PASS] c2` lines — reported
+ * individually — were literal-string-compared against the compound label
+ * `c1/c2` and never matched, so a full passing re-review was held as a false
+ * "partial pass").
+ *
+ * This splits that compound label into its atomic ids. A bare hyphenated slug
+ * (`touched-area-health`, `ac-1`, `c-1`) carries none of these separator
+ * characters and is returned unchanged.
+ */
+const COMPOUND_PLACEHOLDER = '\u0000'
+function expandCompoundId(rawId: string): string[] {
+  const trimmed = rawId.trim()
+  if (!trimmed) return []
+  const marked = trimmed
+    .replace(/[/,+&]/g, COMPOUND_PLACEHOLDER)
+    .replace(/\s+and\s+/gi, COMPOUND_PLACEHOLDER)
+  if (!marked.includes(COMPOUND_PLACEHOLDER)) return [trimmed]
+  return marked
+    .split(COMPOUND_PLACEHOLDER)
+    .map(part => part.trim().replace(/^[.:;'"`]+|[.:;'"`]+$/g, ''))
+    .filter(Boolean)
+}
+
+/** Case- and whitespace-insensitive key for comparing one atomic criterion id. */
+function normalizeId(id: string): string {
+  return id.trim().toLowerCase()
+}
+
+/**
  * Decide whether a `pass` may overwrite the earlier verdict.
  *
  * @param prior   the latest earlier review row for the card (iteration below the
@@ -76,8 +108,29 @@ export function decidePassOverFail(
   const required = failedBefore.length > 0 ? failedBefore : [...new Set(priorRows.map(r => r.id))]
   if (required.length === 0) return ok
 
-  const passedNow = new Set(criterionStatuses(currentCriteriaJson).filter(r => r.status === 'pass').map(r => r.id))
-  const unchecked = required.filter(id => !passedNow.has(id))
+  // Every atomic id ANY passing current row names, expanded the same way (so a
+  // current compound pass like `c1/c2` also satisfies prior separate fails `c1`
+  // and `c2`).
+  const passedAtoms = new Set<string>()
+  for (const row of criterionStatuses(currentCriteriaJson)) {
+    if (row.status !== 'pass') continue
+    for (const atom of expandCompoundId(row.id)) passedAtoms.add(normalizeId(atom))
+  }
+
+  // A required id that was itself a compound fail label is satisfied only when
+  // EVERY atom it names has a passing match now; a still-missing atom is
+  // reported on its own (not the whole original compound), so `unchecked`
+  // reads `c2`, not `c1/c2`, when only `c1` was re-checked.
+  const unchecked: string[] = []
+  const seen = new Set<string>()
+  for (const id of required) {
+    for (const atom of expandCompoundId(id)) {
+      const key = normalizeId(atom)
+      if (passedAtoms.has(key) || seen.has(key)) continue
+      seen.add(key)
+      unchecked.push(atom)
+    }
+  }
   if (unchecked.length === 0) return ok
 
   const iter = prior.iteration ? ` (review ${prior.iteration})` : ''

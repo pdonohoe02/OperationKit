@@ -253,12 +253,12 @@ describe('EXPLICIT ABSENCE — no silent fallback to the old shared (Operator) c
     const env = envFor(null)
     expect(env.GOOGLE_WORKSPACE_CONNECTION).toBe('absent')
     expect(env.GOOGLE_REFRESH_TOKEN).toBeUndefined()
-    expect(userGoogleCredentialEnv(null, SERVER_ACTOR)).toEqual({ GOOGLE_WORKSPACE_CONNECTION: 'absent' })
-    expect(userGoogleCredentialEnv(undefined, SERVER_ACTOR)).toEqual({ GOOGLE_WORKSPACE_CONNECTION: 'absent' })
+    expect(userGoogleCredentialEnv(null, SERVER_ACTOR)).toEqual({ GOOGLE_WORKSPACE_CONNECTION: 'absent', GOOGLE_WORKSPACE_ABSENT_REASON: 'not_connected' })
+    expect(userGoogleCredentialEnv(undefined, SERVER_ACTOR)).toEqual({ GOOGLE_WORKSPACE_CONNECTION: 'absent', GOOGLE_WORKSPACE_ABSENT_REASON: 'not_connected' })
   })
 
   it('an owner id that does not exist at all ⇒ ‘absent’', () => {
-    expect(userGoogleCredentialEnv(999999, SERVER_ACTOR)).toEqual({ GOOGLE_WORKSPACE_CONNECTION: 'absent' })
+    expect(userGoogleCredentialEnv(999999, SERVER_ACTOR)).toEqual({ GOOGLE_WORKSPACE_CONNECTION: 'absent', GOOGLE_WORKSPACE_ABSENT_REASON: 'not_connected' })
   })
 
   it('NEVER THROWS when the OAuth client env vars are unset ⇒ ‘absent’ (spawn is never blocked)', () => {
@@ -269,7 +269,8 @@ describe('EXPLICIT ABSENCE — no silent fallback to the old shared (Operator) c
     delete process.env.GOOGLE_OAUTH_CLIENT_SECRET
     try {
       expect(() => userGoogleCredentialEnv(OPERATOR.id, SERVER_ACTOR)).not.toThrow()
-      expect(userGoogleCredentialEnv(OPERATOR.id, SERVER_ACTOR)).toEqual({ GOOGLE_WORKSPACE_CONNECTION: 'absent' })
+      // obj 902591: the session learns WHY — the grant's issuing client is unknown here.
+      expect(userGoogleCredentialEnv(OPERATOR.id, SERVER_ACTOR)).toEqual({ GOOGLE_WORKSPACE_CONNECTION: 'absent', GOOGLE_WORKSPACE_ABSENT_REASON: 'client_unknown' })
       const env = envFor(OPERATOR.id)
       expect(env.GOOGLE_WORKSPACE_CONNECTION).toBe('absent')
       expect(env.CC_GOOGLE_BROKER).toBeUndefined()
@@ -281,6 +282,49 @@ describe('EXPLICIT ABSENCE — no silent fallback to the old shared (Operator) c
       else process.env.GOOGLE_OAUTH_CLIENT_ID = savedId
       if (savedSecret === undefined) delete process.env.GOOGLE_OAUTH_CLIENT_SECRET
       else process.env.GOOGLE_OAUTH_CLIENT_SECRET = savedSecret
+    }
+  })
+})
+
+// obj 902591 — the absent state names its reason, and follow-up sessions get
+// exactly what the first spawn got (the google-workspace MCP server + 'user').
+describe('absent reasons + follow-up sessions (obj 902591)', () => {
+  it('a delegated card the owner has not opted into says delegated_card', () => {
+    connect(CASEY)
+    const env = buildSpawnEnv({
+      objective: { ...objectiveOwnedBy(OPERATOR.id), assigned_user_id: CASEY.id } as Objective,
+      homeDir: '/home/ccuser-a',
+      sessionKind: 'worker',
+    })
+    expect(env.GOOGLE_WORKSPACE_CONNECTION).toBe('absent')
+    expect(env.GOOGLE_WORKSPACE_ABSENT_REASON).toBe('delegated_card')
+    expectNoGrantMaterial(env)
+  })
+
+  it("an owner whose Who can use it rule leaves the agent out says access_rule", () => {
+    connect(CASEY)
+    setAccess('google-workspace', CASEY.id, { agents: ['someone-else'], workspaces: null, allow_delegated: false })
+    const env = envFor(CASEY.id)
+    expect(env.GOOGLE_WORKSPACE_CONNECTION).toBe('absent')
+    expect(env.GOOGLE_WORKSPACE_ABSENT_REASON).toBe('access_rule')
+  })
+
+  it('no connection says not_connected; a connected owner carries no reason key', () => {
+    expect(envFor(CASEY.id).GOOGLE_WORKSPACE_ABSENT_REASON).toBe('not_connected')
+    connect(CASEY)
+    expect('GOOGLE_WORKSPACE_ABSENT_REASON' in envFor(CASEY.id)).toBe(false)
+  })
+
+  it('a follow-up (resumed) session for a user-2 owner has the google-workspace MCP server and connection=user, like the first spawn', () => {
+    connect(CASEY)
+    const first = buildSpawnEnv({ objective: objectiveOwnedBy(CASEY.id), homeDir: '/home/ccuser-a', sessionKind: 'worker' })
+    const followup = buildSpawnEnv({ objective: objectiveOwnedBy(CASEY.id), homeDir: '/home/ccuser-a', sessionKind: 'followup' })
+    for (const env of [first, followup]) {
+      expect(env.GOOGLE_WORKSPACE_CONNECTION).toBe('user')
+      expect(env.USER_GOOGLE_EMAIL).toBe(CASEY.email)
+      const servers = JSON.parse(env.CC_WORKSPACE_MCP_SERVERS) as { key: string; url: string }[]
+      expect(servers.find(s => s.key === 'google-workspace')?.url).toMatch(/\/google\/mcp$/)
+      expectNoGrantMaterial(env)
     }
   })
 })

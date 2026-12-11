@@ -70,7 +70,7 @@ const REAL_PATTERNS: ReadonlyArray<[RealDecisionKind, RegExp]> = [
   ['money', /\$\s?\d|\b\d+(?:\.\d+)? ?usd\b|\b(?:spend|spending|budget|invoice|invoices|billing|payment|payments|pay|paid|purchase|buy|subscription|subscribe|refund|pricing|price|prices|charge|charges|charged|card on file|plan upgrade|upgrade (?:the |our )?plan)\b/i],
   ['legal', /\b(?:legal|lawyer|attorney|contract|contracts|terms of service|gdpr|ccpa|hipaa|compliance|liability|licen[cs]e|licensing|nda|dpa|privacy policy|trademark|copyright)\b/i],
   ['sign_in', /\b(?:sign[- ]?in|log[- ]?in|login|password|passcode|2fa|mfa|two[- ]factor|oauth|credential|credentials|api key|re-?authenticate|reconnect|grant access)\b/i],
-  ['direction', /\b(?:roadmap|priorit(?:y|ize|ise|ies)|product direction|what to build|which approach|which direction|pivot|strategy|drop the feature|scope)\b/i],
+  ['direction', /\b(?:roadmap|priorit(?:y|ize|ise|ies)|product direction|what to build|which approach|which direction|change (?:of |in |the )?direction|direction change|pivot|strategy|drop the feature|scope)\b/i],
 ]
 
 /**

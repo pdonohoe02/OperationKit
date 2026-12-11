@@ -74,6 +74,8 @@ function expectedEnv(homeDir: string): Record<string, string> {
     // -absence marker. No token keys, and specifically no fallback to anyone
     // else's Google credential. Deliberate addition to the key contract.
     GOOGLE_WORKSPACE_CONNECTION: 'absent',
+    // obj 902591: and WHY, so the worker can name the fix instead of guessing.
+    GOOGLE_WORKSPACE_ABSENT_REASON: 'not_connected',
     WORKSPACE_MCP_CREDENTIALS_DIR: `${process.env.CC_SCRIPT_DIR || '/tmp/cc-scripts'}/google-creds/absent-7`,
     CC_ACTING_USER_ID: '7',
   }
@@ -106,6 +108,7 @@ describe('buildSpawnEnv — no-regression base block + obj-701130 git-author fal
       // no connection seeded it is the only Google key ('absent'); the token keys
       // appear only on the connected branch (session-google-credential.test.ts).
       'GOOGLE_WORKSPACE_CONNECTION',
+      'GOOGLE_WORKSPACE_ABSENT_REASON', // obj 902591
       'WORKSPACE_MCP_CREDENTIALS_DIR',
       'CC_ACTING_USER_ID',
     ])

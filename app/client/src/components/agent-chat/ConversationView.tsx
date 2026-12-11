@@ -1,24 +1,26 @@
-import { useCallback, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
-import { ChevronLeft } from 'lucide-react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { ChevronLeft, Copy, MessageSquareReply } from 'lucide-react'
 import { needsYouNow, type BotStatusEntry } from '@operationkit/shared'
 import { useMediaQuery } from '../../hooks/useMediaQuery'
 import { useDrillIn } from '../../lib/foldLayout'
 import { useOnScreenKeyboard } from '../../hooks/useOnScreenKeyboard'
-import { Alert, Button, cn } from '../ui'
+import { Alert, Button, Toast, cn } from '../ui'
+import { copyText } from '../ui/CopyButton'
 import { ThinkingIndicator } from '../design/primitives'
 import { AgentAvatar, UserBubble } from './ChatItems'
+import { ContextMenu, type MenuAnchor } from './ContextMenu'
 import { ReplyThreadPanel } from './ReplyThreadPanel'
 import { BotWorkPanel } from './BotWorkPanel'
 import { isWorkView, workChipLabel, type BotView, type ThreadSelection, type WorkView } from './bot-chat-panels'
-import { BotMessagesPanel } from './BotMessagesPanel'
 import { AgentInfoPanel } from './AgentInfoPanel'
 import { BotSettingsPanel } from './BotSettingsPanel'
 import { singleWorkspace, useLoopsSummary } from '../loops/loops-api'
+import { useNeedsYouCounts } from '../decisions/needsYouStore'
 import { BotNeedsYouPanel } from './BotNeedsYouPanel'
 import { NeedsYouMessage, isNeedsYouMessage } from './NeedsYouMessage'
 import { ConversationHeader } from './ConversationHeader'
 import { ConversationComposer } from './ConversationComposer'
-import { FoldedActivity, FoldedCardWakes, MessageRow, MessagesSkeleton, SideThreadLinks, ThreadableMessage } from './MessageRow'
+import { FoldedActivity, FoldedCardWakes, MessageRow, MessagesSkeleton, SideThreadLinks, ThreadActivityRow, ThreadableMessage } from './MessageRow'
 import { useConversationLane } from './useConversationLane'
 import {
   COMPOSER_MAX_PX,
@@ -28,7 +30,7 @@ import {
   suggestionsFor,
   type PanelRequest,
 } from './chat-helpers'
-import type { AgentsResponse, ChatAgentInfo, ChatMessage, ThreadResponse } from './types'
+import type { AgentsResponse, ChatAgentInfo, ChatMessage, ReplyThreadSummary, ThreadResponse } from './types'
 
 export interface ConversationProps {
   agent: ChatAgentInfo
@@ -36,12 +38,15 @@ export interface ConversationProps {
   onToggleList?: () => void
   view?: BotView
   thread?: ThreadSelection
+  /** obj 902802: the reply thread's parent message id from `?reply=<id>`, or null. */
+  replyParam?: number | null
+  /** obj 902802: tells the URL which reply thread (if any) is open. */
+  onReplyParam?: (id: number | null, opts?: { replace?: boolean }) => void
   workspace?: string
   onPanel?: (next: PanelRequest, opts?: { replace?: boolean }) => void
   live?: BotStatusEntry
   onBack: () => void
   initialText?: string
-  initialBotThread?: number | null
   meta?: AgentsResponse
   isAdmin?: boolean
   onAgentChanged?: (a: ChatAgentInfo) => void
@@ -56,9 +61,10 @@ export function Conversation({
   isAdmin = false,
   onAgentChanged,
   onActivity,
-  initialBotThread = null,
   view = 'chat',
   thread: threadSel = null,
+  replyParam = null,
+  onReplyParam,
   onPanel,
   live,
   workspace,
@@ -67,6 +73,7 @@ export function Conversation({
 }: ConversationProps) {
   const loopsWorkspace = singleWorkspace(workspace)
   const { summary: loopSummary, enabled: loopsOn } = useLoopsSummary({ workspace: loopsWorkspace, ownerBot: agent.slug })
+  const needs = useNeedsYouCounts({ workspace: loopsWorkspace })
   const workView: WorkView | null = isWorkView(view) ? view : null
   const workOpen = workView !== null
   const setupOpen = view === 'setup' && !!meta?.tool_catalog
@@ -74,13 +81,15 @@ export function Conversation({
 
   const [infoOpen, setInfoOpen] = useState(false)
   const [needsOpen, setNeedsOpen] = useState(false)
-  const [botPanel, setBotPanel] = useState<'list' | number | null>(initialBotThread ?? null)
-  const openBotThread = useCallback((id: number) => {
-    setBotPanel(id)
-    setInfoOpen(false)
-  }, [])
+  const [unreadOnly, setUnreadOnly] = useState(false)
+  const [messageMenu, setMessageMenu] = useState<{ message: ChatMessage; summary?: ReplyThreadSummary; anchor: MenuAnchor } | null>(null)
+  const [toast, setToast] = useState<{ tone: 'verify' | 'alarm'; text: string } | null>(null)
+  useEffect(() => {
+    if (!toast) return
+    const t = setTimeout(() => setToast(null), 2500)
+    return () => clearTimeout(t)
+  }, [toast])
   const closeAuxiliaryPanels = useCallback(() => {
-    setBotPanel(null)
     setInfoOpen(false)
   }, [])
 
@@ -106,12 +115,59 @@ export function Conversation({
     inputRef: input,
   })
 
+  // obj 902802 (L-27 C4): `?reply=<id>` drives the open reply thread. The URL
+  // wins on a mismatch (a reload, or the browser's Back/forward landing on a
+  // different value): open or close to match it, rather than re-asserting the
+  // in-memory pane. `openReplyThreadByParentId` is async (it fetches the
+  // thread from the server), so `hydratingReply` tracks the id we are
+  // currently fetching — the sync-out effect below must not treat that
+  // in-flight gap (lane.replyThread still null) as a local close and clobber
+  // the URL before the fetch lands.
+  const openReplyThreadByParentId = lane.openReplyThreadByParentId
+  const setReplyThread = lane.setReplyThread
+  const hydratingReply = useRef<number | null>(null)
+  const [hydrationSettled, setHydrationSettled] = useState(0)
+  useEffect(() => {
+    if (replyParam == null) {
+      if (lane.replyThread) setReplyThread(null)
+      return
+    }
+    if (lane.replyThread?.parent.id === replyParam) return
+    if (hydratingReply.current === replyParam) return
+    hydratingReply.current = replyParam
+    void openReplyThreadByParentId(replyParam).finally(() => {
+      hydratingReply.current = null
+      setHydrationSettled(n => n + 1)
+    })
+    // Only the URL's own change (or the lane settling) should re-run this; the
+    // sync-out effect below is what pushes a locally-opened thread to the URL.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [replyParam])
+
+  // Sync a locally-opened/closed reply thread (clicking "Reply in thread", a
+  // recent-activity row, or the panel's own Close/Back) out to the URL. Skip
+  // while a URL-driven hydration is still in flight for the current param —
+  // otherwise the pre-fetch null would clear `?reply=<id>` out from under it.
+  const replyThreadParentId = lane.replyThread?.parent.id ?? null
+  useEffect(() => {
+    if (hydratingReply.current != null) return
+    if (replyThreadParentId === (replyParam ?? null)) return
+    onReplyParam?.(replyThreadParentId)
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [replyThreadParentId, hydrationSettled])
+
   // Scroll pinning: open at newest message before paint, smooth-scroll new arrivals.
   const scrolledFor = useRef<string | null>(null)
   const hasThread = !!lane.thread
+  // obj 902646: a new reply in a thread moves its row to the bottom; follow it like a new message.
+  const newestThreadReply = lane.thread?.thread_activity?.reduce((max, a) => Math.max(max, a.last_reply.id), 0) ?? 0
   useLayoutEffect(() => {
     const el = scroller.current
     if (!el) return
+    if (unreadOnly) {
+      el.scrollTop = 0
+      return
+    }
     if (scrolledFor.current !== lane.msgKey) {
       if (!hasThread) return
       scrolledFor.current = lane.msgKey
@@ -119,7 +175,7 @@ export function Conversation({
       return
     }
     el.scrollTo({ top: el.scrollHeight, behavior: 'smooth' })
-  }, [lane.msgKey, hasThread, lane.thread?.messages.length, lane.pendingBubble, lane.outboxBubbles.length])
+  }, [lane.msgKey, hasThread, unreadOnly, lane.thread?.messages.length, lane.pendingBubble, lane.outboxBubbles.length, newestThreadReply])
 
   const wasAtEnd = useRef(true)
   const onListScroll = () => {
@@ -128,8 +184,9 @@ export function Conversation({
   }
   useLayoutEffect(() => {
     const el = scroller.current
-    if (el && wasAtEnd.current) el.scrollTop = el.scrollHeight
-  }, [compact, keyboard.height, lane.images.length])
+    if (el && !unreadOnly && wasAtEnd.current) el.scrollTop = el.scrollHeight
+  // obj 902646: opening the thread pane narrows the column and re-wraps the last rows; stay at the end.
+  }, [unreadOnly, compact, keyboard.height, lane.images.length, lane.replyThread?.threadId, lane.sideId])
 
   const renderMessage = (m: ChatMessage, t: ThreadResponse | null, key: string): ReactNode => {
     if (isNeedsYouMessage(m)) return <NeedsYouMessage m={m} agent={agent} />
@@ -148,13 +205,17 @@ export function Conversation({
         onSend={d => lane.draftAction(`/agent-chat/drafts/${d.id}/send`, undefined, 'post', key)}
         onDiscard={d => lane.draftAction(`/agent-chat/drafts/${d.id}/discard`, undefined, 'post', key)}
         onSave={(d, patch) => lane.draftAction(`/agent-chat/drafts/${d.id}`, patch, 'put', key)}
-        onOpenBotThread={openBotThread}
         onContinue={own && !lane.working && m.id === lane.continuableId ? () => void lane.send('Continue from where you stopped.', [], m.id) : undefined}
       />
     )
   }
 
-  const needsYou = needsYouNow(live?.counts)
+  // obj 902783 + L-27 A5+C4(A): the bot chat header and Work panel read the SAME
+  // live workspace-scoped true-blocker count as the nav badge and BotSidebar
+  // (open decisions + non-decision blockers such as Needs access, needs_secret,
+  // over_ceiling, approval_beyond_grant, blocker, and unstick_stage='person' loops),
+  // falling back to bot-status only before /decisions/queue/count loads.
+  const needsYou = needs.count !== null ? (needs.byBot[agent.slug] ?? 0) : needsYouNow(live?.counts)
   const readyForReview = live?.counts.review_only ?? 0
   const runs = live ? live.counts.running + live.counts.review + live.counts.queued : undefined
   const loopsCount = loopsOn === true && loopSummary ? loopSummary.active : undefined
@@ -181,8 +242,6 @@ export function Conversation({
         loopsOn={loopsOn}
         onPanel={panel}
         hasToolCatalog={!!meta?.tool_catalog}
-        botPanelOpen={botPanel !== null}
-        onToggleBotPanel={() => setBotPanel(p => (p === null ? 'list' : null))}
         spokenSupported={lane.spoken.supported}
         spokenOn={lane.spoken.on}
         onToggleSpoken={() => lane.spoken.setOn(!lane.spoken.on)}
@@ -192,18 +251,10 @@ export function Conversation({
         onOpenSide={openSide}
         canClear={!!lane.thread?.messages.length && !lane.working}
         onClear={() => void lane.clear()}
+        unreadThreadCount={lane.unreadThreads.length}
+        unreadOnly={unreadOnly}
+        onToggleUnreadOnly={() => setUnreadOnly(v => !v)}
       />
-
-      {botPanel !== null && (
-        <BotMessagesPanel
-          id="bot-messages-panel"
-          agent={agent}
-          agents={meta?.agents ?? [agent]}
-          conversationId={botPanel === 'list' ? null : botPanel}
-          onPick={id => setBotPanel(id === null ? 'list' : id)}
-          onClose={() => setBotPanel(null)}
-        />
-      )}
 
       {infoOpen && (
         <AgentInfoPanel
@@ -227,7 +278,9 @@ export function Conversation({
               <BotNeedsYouPanel
                 slug={agent.slug}
                 botName={agent.name}
+                workspace={loopsWorkspace}
                 onOpenRuns={() => { setNeedsOpen(false); panel({ view: 'work' }) }}
+                onChanged={() => { void needs.refresh() }}
               />
             </div>
           )}
@@ -236,13 +289,16 @@ export function Conversation({
             ref={scroller}
             onScroll={onListScroll}
             data-testid="chat-message-list"
-            className="relative min-h-0 flex-1 overflow-y-auto overflow-x-clip px-3 py-4 sm:px-6"
+            className={cn(
+              'relative min-h-0 flex-1 overflow-y-auto overflow-x-clip px-3 sm:px-6',
+              compact ? 'py-0' : 'py-4',
+            )}
             aria-live="polite"
           >
-            <div className="mx-auto flex max-w-[760px] flex-col gap-3">
+            <div className={cn('mx-auto flex max-w-[760px] flex-col gap-3', compact && 'py-1.5')}>
               {lane.loadError && <Alert tone="alarm">{lane.loadError}</Alert>}
               {!lane.thread && !lane.loadError && <MessagesSkeleton />}
-              {lane.thread && lane.thread.messages.length === 0 && !lane.pending && (
+              {lane.thread && !unreadOnly && lane.thread.messages.length === 0 && !lane.pending && (
                 <div className="flex flex-col items-center gap-4 py-10 text-center">
                   <AgentAvatar agent={agent} size="lg" />
                   <div className="space-y-1">
@@ -270,7 +326,48 @@ export function Conversation({
                   {agent.source === 'demo' && <p className="text-xs text-fg-2">Demo agent: the inbox, calendar and notes are made-up sample data.</p>}
                 </div>
               )}
-              {lane.thread && lane.timeline.map(item => {
+              {lane.thread && unreadOnly ? (
+                <div className="flex flex-col gap-3" data-testid="unread-threads-view">
+                  <div className="flex items-center justify-between gap-2 text-xs text-fg-2">
+                    <span>
+                      {lane.unreadThreads.length === 0
+                        ? 'No unread threads'
+                        : `${lane.unreadThreads.length} unread ${lane.unreadThreads.length === 1 ? 'thread' : 'threads'}`}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setUnreadOnly(false)}
+                      className="rounded-md px-1.5 py-0.5 font-medium text-accent-hover hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+                    >
+                      Show full conversation
+                    </button>
+                  </div>
+                  {lane.unreadThreads.length === 0 ? (
+                    <div
+                      data-testid="unread-threads-empty"
+                      className="flex flex-col items-center gap-3 rounded-lg border border-dashed border-line bg-surface-1/60 px-4 py-10 text-center"
+                    >
+                      <p className="text-sm font-medium text-fg-0">No unread threads</p>
+                      <p className="max-w-[36ch] text-xs text-fg-2">
+                        Threads with unread replies from {agent.name} will show up here.
+                      </p>
+                      <Button size="sm" variant="secondary" onClick={() => setUnreadOnly(false)}>
+                        Show full conversation
+                      </Button>
+                    </div>
+                  ) : (
+                    lane.unreadThreads.map(a => (
+                      <ThreadActivityRow
+                        key={`unread-thread-${a.thread_id}`}
+                        activity={a}
+                        agent={agent}
+                        open={lane.replyThread?.threadId === a.thread_id}
+                        onOpen={() => void lane.openReplyThreadById(a.parent_message_id, a.thread_id, lane.thread?.messages.find(x => x.id === a.parent_message_id))}
+                      />
+                    ))
+                  )}
+                </div>
+              ) : lane.thread && lane.timeline.map(item => {
                 if (item.kind === 'feed') {
                   return <FoldedActivity key={item.key} messages={item.messages} agent={agent} onOpenActivity={() => panel({ view: 'activity' })} />
                 }
@@ -285,20 +382,36 @@ export function Conversation({
                     />
                   )
                 }
+                if (item.kind === 'thread-activity') {
+                  const a = item.activity
+                  return (
+                    <ThreadActivityRow
+                      key={item.key}
+                      activity={a}
+                      agent={agent}
+                      open={lane.replyThread?.threadId === a.thread_id}
+                      onOpen={() => void lane.openReplyThreadById(a.parent_message_id, a.thread_id, lane.thread?.messages.find(x => x.id === a.parent_message_id))}
+                    />
+                  )
+                }
                 if (item.kind === 'threads') {
                   return <SideThreadLinks key={item.key} threads={item.threads} openId={lane.sideId} onOpen={openSide} />
                 }
                 const m = item.m
                 if (m.role !== 'user' && m.role !== 'assistant') return <div key={m.id} className="contents">{renderMessage(m, lane.thread, lane.msgKey)}</div>
                 const summary = lane.thread?.reply_threads?.[String(m.id)]
+                const pendingThreadId = lane.pendingAutoThreads[m.id]
+                const resolvedSummary = summary ?? (pendingThreadId !== undefined ? { thread_id: pendingThreadId, reply_count: 0, last_reply_at: null } : undefined)
                 return (
                   <ThreadableMessage
                     key={m.id}
                     m={m}
                     summary={summary}
+                    pendingThreadId={pendingThreadId}
                     open={lane.replyThread?.parent.id === m.id}
                     alwaysShowAction={noHover}
-                    onReply={() => void lane.openReplyThread(m, summary)}
+                    onReply={() => void lane.openReplyThread(m, resolvedSummary)}
+                    onOpenMenu={anchor => setMessageMenu({ message: m, summary: resolvedSummary, anchor })}
                   >
                     {renderMessage(m, lane.thread, lane.msgKey)}
                   </ThreadableMessage>
@@ -384,7 +497,13 @@ export function Conversation({
             queuedRowCount={lane.queuedRows.length}
             onStop={() => void lane.stop()}
             onDiscardQueued={n => void lane.discardQueued(n)}
-            onSend={() => void lane.send(lane.text)}
+            onSend={() => {
+              // obj 902802 (L-27 spec item 5): sending from Main while the
+              // "Unread threads" filter is showing would otherwise hide the
+              // message just sent (and its inline reply) behind that filter.
+              if (unreadOnly) setUnreadOnly(false)
+              void lane.send(lane.text)
+            }}
             dictation={lane.dictation}
             voiceDraft={lane.voiceDraft}
             onSilenceSpoken={lane.spoken.silence}
@@ -464,9 +583,48 @@ export function Conversation({
               Back
             </Button>
             <AgentAvatar agent={agent} size="sm" />
-            <h2 className="min-w-0 truncate text-heading text-primary">Setup · {agent.name}</h2>
+            <h2 className="min-w-0 truncate text-heading text-primary">Settings · {agent.name}</h2>
           </div>
           <BotSettingsPanel agent={agent} meta={meta} isAdmin={isAdmin} onSaved={a => onAgentChanged?.(a)} onClose={() => panel(null)} fill />
+        </div>
+      )}
+      {messageMenu && (
+        <ContextMenu
+          label="Message actions"
+          testId="message-action-menu"
+          anchor={messageMenu.anchor}
+          onClose={() => setMessageMenu(null)}
+          items={[
+            {
+              key: 'reply',
+              testId: 'message-action-reply',
+              label: 'Reply in thread',
+              icon: <MessageSquareReply className="h-4 w-4" />,
+              onSelect: () => {
+                const { message, summary } = messageMenu
+                setMessageMenu(null)
+                void lane.openReplyThread(message, summary)
+              },
+            },
+            {
+              key: 'copy',
+              testId: 'message-action-copy',
+              label: 'Copy',
+              icon: <Copy className="h-4 w-4" />,
+              onSelect: () => {
+                const text = messageMenu.message.content ?? ''
+                setMessageMenu(null)
+                void copyText(text).then(ok => setToast({ tone: ok ? 'verify' : 'alarm', text: ok ? 'Copied message' : 'Could not copy message' }))
+              },
+            },
+          ]}
+        />
+      )}
+      {toast && (
+        <div className="pointer-events-none fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-[calc(1rem+env(safe-area-inset-left))] z-[70] sm:bottom-[calc(1rem+env(safe-area-inset-bottom))]">
+          <Toast tone={toast.tone} onDismiss={() => setToast(null)}>
+            {toast.text}
+          </Toast>
         </div>
       )}
       {lane.confirmDialog}

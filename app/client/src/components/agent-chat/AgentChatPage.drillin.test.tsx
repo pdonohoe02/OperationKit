@@ -14,7 +14,11 @@ import { emptyWorkView } from './botHeaderTestUtils'
 
    jsdom does no layout, so the widths are asserted through the classes that
    decide them: below xl a hidden pane carries `hidden` and no `xl:block`
-   escape; the real-browser screenshots are in tests/smoke/drill-in/. */
+   escape; the real-browser screenshots are in tests/smoke/drill-in/.
+
+   obj 902575: the escape is now `split:` (lib/foldLayout.queries.ts
+   LIST_SPLIT_QUERY): 1280px as before, or any landscape window from 840px
+   (an unfolded foldable, an iPad on its side). */
 
 vi.mock('../../context/AuthContext', () => ({
   useAuth: () => ({ user: { id: 2, username: 'jordan', role: 'admin' }, loading: false }),
@@ -83,7 +87,7 @@ const cls = (el: Element) => el.className.split(/\s+/)
 /** The pane is off screen below 1280px. */
 const hiddenNarrow = (el: Element) => cls(el).includes('hidden')
 /** The pane comes back from 1280px. */
-const shownWide = (el: Element) => !cls(el).includes('hidden') || cls(el).includes('xl:block')
+const shownWide = (el: Element) => !cls(el).includes('hidden') || cls(el).includes('split:block')
 
 beforeEach(() => {
   try { window.localStorage.clear() } catch { /* no storage */ }
@@ -124,7 +128,7 @@ describe('Bots drill-in below 1280px (obj 902375)', () => {
     // A clear Back: the word, not only an arrow; gone from 1280px.
     expect(back().textContent?.trim()).toBe('Back')
     expect(back().getAttribute('aria-label')).toBe('Back to all agents')
-    expect(cls(back())).toContain('xl:hidden')
+    expect(cls(back())).toContain('split:hidden')
   })
 
   it('Back returns to the list by popping the entry the pick added', async () => {
@@ -192,7 +196,7 @@ describe('Bots on a wide screen (1280px and up)', () => {
   it('Hide bot list hides the list beside the chat; Show bot list brings it back, and the choice is kept', async () => {
     await mount(['/chat/alpha'])
     await until(() => !!conversation('Alpha'))
-    expect(cls(toggle())).toEqual(expect.arrayContaining(['hidden', 'xl:inline-flex']))
+    expect(cls(toggle())).toEqual(expect.arrayContaining(['hidden', 'split:inline-flex']))
     expect(toggle().getAttribute('aria-label')).toBe('Hide agent list')
     expect(shownWide(list())).toBe(true)
     toggle().click()

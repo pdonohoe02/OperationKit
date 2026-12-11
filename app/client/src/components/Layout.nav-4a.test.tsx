@@ -71,7 +71,7 @@ describe('Layout — Sprint 4a navigation', () => {
     expect(bar.querySelectorAll('button, a')).toHaveLength(0)
   })
 
-  it('an admin phone avatar menu: Settings, System, Agents, Workflows, then Log out (no Archive, no Admin heading)', () => {
+  it('an admin phone avatar menu: Settings, System, Agents, Automations, then Log out (no Archive, no Admin heading)', () => {
     mount(admin)
     const menu = openAccountMenu(1)
     expect(menuHrefs(menu)).toEqual(['/settings', '/system', '/agents'])
@@ -88,17 +88,17 @@ describe('Layout — Sprint 4a navigation', () => {
     expect(menu.textContent).not.toContain('Admin')
   })
 
-  it('the mobile avatar opens the same menu, plus Workflows for an admin (obj 902311)', () => {
+  it('the mobile avatar opens the same menu, plus Automations for an admin (obj 902311)', () => {
     mount(admin)
     const menu = openAccountMenu(1)
     expect(menuHrefs(menu)).toEqual(['/settings', '/system', '/agents'])
-    expect(menu.textContent).toContain('Workflows')
+    expect(menu.textContent).toContain('Automations')
   })
 
-  it("a member's phone menu has no Workflows row", () => {
+  it("a member's phone menu has no Automations row", () => {
     mount(member)
     const menu = openAccountMenu(1)
-    expect(menu.textContent).not.toContain('Workflows')
+    expect(menu.textContent).not.toContain('Automations')
   })
 
   // obj 902311 (Calm, Figma 32:1282): Needs you, Agents, Board, (Loops), Memory.
@@ -112,20 +112,20 @@ describe('Layout — Sprint 4a navigation', () => {
   })
 
   // obj 902311 (Calm, Figma 32:356) — Context is called Memory now (URL unchanged); old labels stay gone.
-  it('the desktop sidebar reads Needs you, Agents, Board, Memory, Workflows, Settings, then Admin: System, Agent setup', () => {
+  it('the desktop sidebar reads Needs you, Agents, Board, Memory, Automations, Settings, then Admin: System, Agent setup', () => {
     mount(admin)
     const bars = Array.from(host.querySelectorAll('nav[aria-label="Primary"]')) as HTMLElement[]
     expect(bars.length).toBe(2)
     // Only the nav rows (the sidebar also carries the brand link and the usage chip).
     const links = Array.from(bars[0].querySelectorAll('li > a'))
     expect(links.map(a => a.getAttribute('href'))).toEqual(['/needs-you', '/chat', '/', '/knowledge', '/jobs', '/settings', '/system', '/agents'])
-    expect(links.map(a => (a.textContent ?? '').trim())).toEqual(['Needs you', 'Agents', 'Board', 'Memory', 'Workflows', 'Settings', 'System', 'Agent setup'])
+    expect(links.map(a => (a.textContent ?? '').trim())).toEqual(['Needs you', 'Agents', 'Board', 'Memory', 'Automations', 'Settings', 'System', 'Agent setup'])
     const admin_ = bars[0].querySelector('[role="group"][aria-label="Admin"]') as HTMLElement
     expect(Array.from(admin_.querySelectorAll('a')).map(a => a.getAttribute('href'))).toEqual(['/system', '/agents'])
     expect(bars[0].textContent).not.toMatch(/Knowledge|Jobs|Context/)
   })
 
-  it("a member's sidebar has no Workflows and no Admin rows", () => {
+  it("a member's sidebar has no Automations and no Admin rows", () => {
     mount(member)
     const bar = host.querySelectorAll('nav[aria-label="Primary"]')[0] as HTMLElement
     expect(bar.querySelector('a[href="/jobs"]')).toBeNull()

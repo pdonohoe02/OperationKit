@@ -20,7 +20,7 @@ export function PageTransition({
   className?: string
 }) {
   return (
-    <div key={routeKey} className={`h-full cc-land ${className}`}>
+    <div key={routeKey} className={`h-full min-w-0 cc-land ${className}`}>
       {children}
     </div>
   )

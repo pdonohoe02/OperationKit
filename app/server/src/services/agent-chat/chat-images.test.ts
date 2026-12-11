@@ -23,7 +23,21 @@ process.env.KNOWLEDGE_BASE_DIR = TMP_KB
 
 const { initDb, getDb } = await import('../../db/index.js')
 const { findAgent, listMessages, runTurn } = await import('./engine.js')
-const { parseIncomingImages } = await import('./attachments.js')
+const { parseIncomingAttachments, parseIncomingImages } = await import('./attachments.js')
+
+function minimalPdf(text: string): Buffer {
+  const safe = text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')
+  const stream = `BT /F1 12 Tf 72 720 Td (${safe}) Tj ET`
+  return Buffer.from(
+    '%PDF-1.4\n' +
+    '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n' +
+    '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n' +
+    '3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n' +
+    `4 0 obj << /Length ${Buffer.byteLength(stream, 'latin1')} >> stream\n${stream}\nendstream endobj\n` +
+    '%%EOF\n',
+    'latin1',
+  )
+}
 
 const PNG_B64 =
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
@@ -168,5 +182,62 @@ describe('an attached screenshot reaches the model as image content', () => {
     expect(last.content).toMatch(/cannot look at images/)
     // The image is kept, not thrown away — the person can switch provider and retry.
     expect(listMessages(user, 'helper').find(r => r.role === 'user')!.images).toHaveLength(1)
+  })
+})
+
+describe('attached documents (PDF, CSV, TXT, MD) reach the model safely (obj 902815)', () => {
+  it('extracts PDF and CSV content, redacts secrets, and delivers text to the model', async () => {
+    const user = USER + 10
+    const secret = 'ghp_' + 'Z'.repeat(36)
+    const pdf = minimalPdf('Acme Q4 Renewal Quote is 48000 USD')
+    const csv = Buffer.from(`account,token\nAcme,${secret}\n`, 'utf8')
+    const docs = parseIncomingAttachments([
+      { name: 'quote.pdf', media_type: 'application/pdf', data: pdf.toString('base64') },
+      { name: 'accounts.csv', media_type: 'text/csv', data: csv.toString('base64') },
+    ])
+    const seen: Seen[] = []
+    const out = await runTurn({
+      userId: user,
+      username: 'casey-docs',
+      agent: { ...agent(), provider: 'anthropic' },
+      text: 'Summarize the attached quote.',
+      images: docs,
+      env: { ANTHROPIC_API_KEY: 'k', AGENT_CHAT_PROVIDER: 'anthropic' },
+      deps: { fetch: captureFetch(seen, { content: [{ type: 'text', text: 'The Acme renewal quote is $48,000.' }] }) },
+    })
+    expect(out.messages.at(-1)?.role).toBe('assistant')
+    expect(seen).toHaveLength(1)
+    const bodyStr = JSON.stringify(seen[0].body)
+    expect(bodyStr).toContain('Acme Q4 Renewal Quote is 48000 USD')
+    expect(bodyStr).toContain('[Attached document: quote.pdf')
+    expect(bodyStr).toContain('[Attached document: accounts.csv')
+    expect(bodyStr).not.toContain(secret)
+    expect(bodyStr).toContain('[REDACTED:')
+
+    // Metadata stored without raw bytes
+    const storedUser = listMessages(user, 'helper').find(r => r.role === 'user')!
+    expect(storedUser.images.map(a => ({ name: a.name, media_type: a.media_type }))).toEqual([
+      { name: 'quote.pdf', media_type: 'application/pdf' },
+      { name: 'accounts.csv', media_type: 'text/csv' },
+    ])
+  })
+
+  it('document-only attachments do NOT fail on a non-vision provider (supportsImages=false)', async () => {
+    const user = USER + 11
+    const md = Buffer.from('# Release Notes\nShipped L-27 Phase A4.', 'utf8')
+    const docs = parseIncomingAttachments([
+      { name: 'release.md', media_type: 'text/markdown', data: md.toString('base64') },
+    ])
+    const out = await runTurn({
+      userId: user,
+      username: 'casey-demo-doc',
+      agent: { ...agent(), provider: 'demo' },
+      text: 'What is in this markdown?',
+      images: docs,
+      env: {},
+    })
+    // Demo provider has supportsImages=false; a document attachment must NOT return the "cannot look at images" error.
+    expect(out.messages.some(m => m.role === 'error' && /cannot look at images/.test(m.content))).toBe(false)
+    expect(out.messages.at(-1)?.role).toBe('assistant')
   })
 })

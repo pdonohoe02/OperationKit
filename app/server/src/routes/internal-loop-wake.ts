@@ -42,6 +42,7 @@
  * 403 `loops_disabled` while `settings.loops_enabled` is off.
  */
 import type { Request, Response, Router } from 'express'
+import { completionNote, hostCardShippedNothing } from '../services/loops/complete-host.js'
 import type Database from 'better-sqlite3'
 import { getDb } from '../db/index.js'
 import { resolveCardSessionCaller, sandboxWakeOf, withSandboxCardGuard } from '../lib/card-session-scope.js'
@@ -444,8 +445,8 @@ export function registerInternalLoopWakeRoutes(router: Router): void {
     if (!loop) return
     try {
       const b = body(req)
-      const after = completeLoop(c.db, loop.id, { actor: c.actor, summary: b.summary, outcomes: b.outcomes })
-      res.json({ ok: true, ref: formatLoopId(after.id), state: after.state, url: loopUrl(after.id), note: `${formatLoopId(after.id)} now waits for a person to review and close it. You cannot close it yourself.` })
+      const after = completeLoop(c.db, loop.id, { actor: c.actor, summary: b.summary, outcomes: b.outcomes, fyi: b.fyi }, hostCardShippedNothing(c.db))
+      res.json({ ok: true, ref: formatLoopId(after.id), state: after.state, url: loopUrl(after.id), note: completionNote(formatLoopId(after.id), after.state) })
     } catch (err) {
       sendError(res, err)
     }

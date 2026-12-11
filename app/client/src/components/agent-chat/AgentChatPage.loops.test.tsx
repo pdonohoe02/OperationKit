@@ -244,13 +244,13 @@ describe('bot list loop labels and header (obj 902315, Operator\'s comment 2)', 
     expect(calls).toContain('/api/loops/summary')
   })
 
-  it('the chat header has ONE Work chip, "4 loops", and no second needs-you count from loops (obj 902441)', async () => {
+  it('the chat header has ONE Work chip, "4 loops", and ONE needs-you chip from the live decision split (obj 902441, obj 902783)', async () => {
     await mount('/chat/cto')
     expect(workChip().textContent).toBe('4 loops')
     // The old loop subtitle ("4 loops · 1 needs you · 1 ready for review") is gone:
-    // Needs you is one chip, counted from the bot's cards (bot-status), not from loops.
+    // Needs you is one chip matching the live open-decision count for this bot (not a duplicate loop subtitle).
     expect(host.querySelector('[data-testid="bot-header-loops"]')).toBeNull()
-    expect(host.querySelector('[data-testid="bot-needs-you-chip"]')).toBeNull()
+    expect(host.querySelector('[data-testid="bot-needs-you-chip"]')?.textContent).toBe('1 needs you')
   })
 
   it('with loops switched off the rows have no loop label', async () => {

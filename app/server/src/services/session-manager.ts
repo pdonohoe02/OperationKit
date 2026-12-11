@@ -59,7 +59,7 @@ export {
   isGitRepo,
   WORKTREE_GUARD_SCRIPT,
 } from './session-worktree.js'
-export { sendFollowUp, reopenObjective, recordFollowUpInJsonl, followUpSessionText } from './session-followup.js'
+export { sendFollowUp, sendFollowUpHeld, FollowUpQueuedError, reopenObjective, recordFollowUpInJsonl, followUpSessionText } from './session-followup.js'
 export { spawnPlannerSession, stopPlannerSession, spawnReviewerSession } from './session-subsessions.js'
 export {
   startSession,

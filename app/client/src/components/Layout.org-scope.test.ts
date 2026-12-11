@@ -7,12 +7,12 @@ vi.mock('../preview/BoardShell', () => ({ useBoardTheme: () => ({ theme: 'light'
 import { isOrgScopedPath } from './Layout'
 
 describe('isOrgScopedPath — where the top-bar org switcher shows (obj 900666)', () => {
-  it.each(['/', '/w/acme', '/o/42', '/archive', '/knowledge', '/knowledge/setup', '/jobs', '/agents'])(
+  it.each(['/', '/w/acme', '/o/42', '/archive', '/knowledge', '/knowledge/setup', '/jobs', '/agents', '/needs-you', '/chat', '/chat/abc', '/loops/12'])(
     'shows on %s (the page reads the org selection)', path => {
       expect(isOrgScopedPath(path)).toBe(true)
     },
   )
-  it.each(['/settings', '/settings/org', '/settings/workspaces', '/system', '/chat'])(
+  it.each(['/settings', '/settings/org', '/settings/workspaces', '/system'])(
     'hides on %s (the page ignores it)', path => {
       expect(isOrgScopedPath(path)).toBe(false)
     },

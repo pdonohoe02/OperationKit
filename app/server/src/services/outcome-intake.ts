@@ -20,6 +20,12 @@
  *                 under its concurrency ceiling, exactly like a worker's fan-out.
  *   - start       the caller's `startCard` — the route passes the board's own
  *                 Start (`runStatusChange` → working), so every start gate applies.
+ *   - loop        (obj 902704) while `loops_enabled` is on, the outcome card (and
+ *                 its children, by the usual parent-loop inheritance) is linked to
+ *                 the proposal's own `loop_id` when it is still usable, else a new
+ *                 loop is opened for it and owned by the proposing bot
+ *                 (`linkProposalLoop`, reusing `services/loops/create.ts` and
+ *                 `cards.ts`). Off = no loop is created or linked, same as before.
  */
 import type { Database } from 'better-sqlite3'
 import { initOutcomeIntakeSchema } from '../db/schema/outcome-intake.js'
@@ -36,7 +42,9 @@ import {
   type RuleScope,
 } from '../../../shared/outcome-intake.js'
 import { isRuleRevisitDue, normalizeRuleRevisit, normalizeRuleWhy } from '../../../shared/memory-log.js'
+import { formatLoopId } from '../../../shared/loops.js'
 import { registerFanout } from './fanout.js'
+import { createLoop, getLoop, linkCards, loopsEnabled, type LoopActor } from './loops/index.js'
 
 export interface ProposalRow {
   id: number
@@ -52,6 +60,11 @@ export interface ProposalRow {
   created_at: string
   updated_at: string
   decided_at: string | null
+  /** obj 902671: when the bot last revised it after the person's reply. NULL = never. */
+  revised_at: string | null
+  revision_count: number | null
+  /** The bot's one line on what the last revision changed. */
+  revision_note: string | null
 }
 
 interface RawRow extends Omit<ProposalRow, 'proposal' | 'child_ids'> {
@@ -206,6 +219,161 @@ export function discardProposal(db: Database, id: number): EditResult {
   return { ok: true, row: getProposal(db, id)! }
 }
 
+// ── reply and revise (obj 902671) ──
+
+/** Longest "what changed" line a revision keeps. */
+export const MAX_REVISION_NOTE_CHARS = 300
+
+export type ProposalRefusalCode = 'not_found' | 'wrong_chat' | 'not_pending' | 'invalid'
+export type ProposalLaneCheck = { ok: true; row: ProposalRow } | { ok: false; code: ProposalRefusalCode; error: string; errors?: string[] }
+
+/** Why a proposal that is no longer pending cannot be replied to or revised, in words a person can act on. */
+export function notPendingReason(status: ProposalStatus): string {
+  if (status === 'approved') return 'This proposed work was already approved and its cards are filed, so it can no longer be changed here. Change the cards themselves, or propose new work.'
+  if (status === 'discarded') return 'This proposed work was discarded, so it can no longer be changed. Propose it again as new work.'
+  return 'This proposed work is being approved right now, so it can no longer be changed.'
+}
+
+/**
+ * The ONE rule for "may this chat reply to / revise this proposal": it must be
+ * the proposal of this person, made by this bot, in this chat lane, and still
+ * pending. Someone else's proposal reads exactly like a missing one.
+ */
+export function proposalForLane(
+  db: Database,
+  id: number,
+  lane: { userId: number; agentSlug: string; threadId: number | null },
+): ProposalLaneCheck {
+  ensure(db)
+  const row = Number.isInteger(id) && id > 0 ? getProposal(db, id) : null
+  if (!row || row.user_id !== lane.userId) return { ok: false, code: 'not_found', error: `Proposed work ${id} was not found in this chat.` }
+  if (row.agent_slug !== lane.agentSlug) {
+    return { ok: false, code: 'wrong_chat', error: 'That proposed work was made by a different agent. Only the agent that proposed it can change it.' }
+  }
+  if ((row.thread_id ?? null) !== (lane.threadId ?? null)) {
+    return { ok: false, code: 'wrong_chat', error: 'That proposed work was made in a different chat. It can only be changed in the chat it was proposed in.' }
+  }
+  if (row.status !== 'pending') return { ok: false, code: 'not_pending', error: notPendingReason(row.status) }
+  return { ok: true, row }
+}
+
+/**
+ * Keep the person's hand edits as the proposal's current content when they
+ * reply to it, so the bot revises what they SEE. Unlike Save changes this does
+ * not refuse a draft with gaps (the reply may be asking the bot to fill them);
+ * Approve still checks everything. The person's own words (`outcome`) are kept
+ * when the draft sent none. Nothing is filed.
+ */
+export function saveReplyDraft(db: Database, id: number, raw: unknown): ProposalRow | null {
+  ensure(db)
+  const row = getProposal(db, id)
+  if (!row || row.status !== 'pending') return row
+  const o = raw && typeof raw === 'object' ? (raw as Record<string, unknown>) : null
+  if (!o || !o.card || typeof o.card !== 'object') return row
+  const p = normalizeProposal(o).proposal
+  if (!p.outcome) p.outcome = row.proposal.outcome
+  // A reply draft never changes which loop the proposal attaches to.
+  p.loop_id = row.proposal.loop_id
+  db.prepare("UPDATE outcome_proposals SET proposal_json = ?, updated_at = datetime('now') WHERE id = ? AND status = 'pending'").run(JSON.stringify(p), id)
+  return getProposal(db, id)
+}
+
+/** The fields a revision may replace. A field left out keeps what the proposal holds now (the person's hand edits included). */
+export interface ProposalChanges {
+  title?: unknown
+  brief?: unknown
+  done_when?: unknown
+  criteria?: unknown
+  stop_conditions?: unknown
+  children?: unknown
+  standing_rules?: unknown
+}
+
+export type ReviseResult = { ok: true; row: ProposalRow; changed: string[] } | { ok: false; code: ProposalRefusalCode; error: string; errors?: string[] }
+
+const given = (v: unknown): boolean => v !== undefined && v !== null
+
+/**
+ * Replace the content of a PENDING proposal in place (same row, same id, same
+ * chat card). Only the bot that made it, in the chat it made it in. The
+ * person's own words (`outcome`) and their choice of which saved rules apply
+ * (`skip_rule_ids`) are never the bot's to change. Status stays `pending`:
+ * a revision files nothing and is never an approval.
+ */
+export function reviseProposal(
+  db: Database,
+  id: number,
+  lane: { userId: number; agentSlug: string; threadId: number | null },
+  changes: ProposalChanges,
+  note: unknown,
+): ReviseResult {
+  const check = proposalForLane(db, id, lane)
+  if (!check.ok) return check
+  const cur = check.row.proposal
+  const changed: string[] = []
+  const pick = <T,>(key: keyof ProposalChanges, current: T): unknown => {
+    if (!given(changes[key])) return current
+    changed.push(key)
+    return changes[key]
+  }
+  const n = normalizeProposal({
+    outcome: cur.outcome,
+    card: {
+      title: pick('title', cur.card.title),
+      brief: pick('brief', cur.card.brief),
+      done_when: pick('done_when', cur.card.done_when),
+      criteria: pick('criteria', cur.card.criteria),
+      stop_conditions: pick('stop_conditions', cur.card.stop_conditions),
+    },
+    children: pick('children', cur.children),
+    suggested_rules: pick('standing_rules', cur.suggested_rules),
+    skip_rule_ids: cur.skip_rule_ids,
+    // A revision never changes which loop the proposal attaches to.
+    loop_id: cur.loop_id,
+  })
+  if (changed.length === 0) return { ok: false, code: 'invalid', error: 'No change was given. Send at least one field to change.' }
+  if (!n.ok) return { ok: false, code: 'invalid', error: n.errors.join('; '), errors: n.errors }
+  const line = typeof note === 'string' ? note.replace(/\s+/g, ' ').trim().slice(0, MAX_REVISION_NOTE_CHARS).trim() : ''
+  const done = db
+    .prepare(
+      "UPDATE outcome_proposals SET proposal_json = ?, revised_at = datetime('now'), revision_count = COALESCE(revision_count, 0) + 1, revision_note = ?, updated_at = datetime('now') WHERE id = ? AND status = 'pending'",
+    )
+    .run(JSON.stringify(n.proposal), line || null, id)
+  // The person pressed Approve or Discard between the check and the write: their click wins.
+  if (done.changes === 0) {
+    const now = getProposal(db, id)
+    return { ok: false, code: 'not_pending', error: notPendingReason(now?.status ?? 'approving') }
+  }
+  return { ok: true, row: getProposal(db, id)!, changed }
+}
+
+/**
+ * What the bot is told when the person replies to a proposal: the proposal's id
+ * and its content AS IT STANDS NOW (their hand edits included), plus the rules
+ * of a revision. Server-written; the person's words follow it.
+ */
+export function proposalReplyContext(row: ProposalRow | null, id: number): string {
+  if (!row) return `[Reply to proposed work ${id}. That proposal no longer exists, so it cannot be changed. Say so.]`
+  if (row.status !== 'pending') return `[Reply to proposed work ${id}. ${notPendingReason(row.status)} Do not call revise_proposed_outcome; say so in one line.]`
+  const p = row.proposal
+  const content = {
+    title: p.card.title,
+    brief: p.card.brief,
+    done_when: p.card.done_when,
+    criteria: p.card.criteria,
+    stop_conditions: p.card.stop_conditions,
+    children: p.children,
+    standing_rules: p.suggested_rules,
+  }
+  return [
+    `[Reply to proposed work ${id}, added by the server. I am replying to the proposed work you showed me in this chat (proposal_id ${id}). It is still waiting for my approval.`,
+    'This is its content as it stands NOW, including edits I made by hand in its fields:',
+    JSON.stringify(content, null, 1),
+    `Revise that SAME proposal with revise_proposed_outcome (proposal_id ${id}): send only the fields my reply asks to change, and leave every other field out so it stays exactly as it is above. To change one item of a list (criteria, children, stop_conditions, standing_rules), send that whole list with the other items copied unchanged. Do not call propose_outcome again for this, and do not file cards.`,
+    'My reply is NOT an approval: nothing is filed until I press "Approve and start" myself. If my reply is a question, just answer it.]',
+  ].join('\n')
+}
+
 // ── approve ──
 
 /** One card filed through the chat bot's own create path. */
@@ -233,8 +401,50 @@ export interface ApproveDeps {
 }
 
 export type ApproveResult =
-  | { ok: true; row: ProposalRow; cardId: number; childIds: number[]; started: boolean; startNote: string }
+  | { ok: true; row: ProposalRow; cardId: number; childIds: number[]; started: boolean; startNote: string; loopId: number | null; loopRef: string | null }
   | { ok: false; code: 'not_found' | 'not_pending' | 'invalid' | 'duplicate' | 'refused'; error: string; errors?: string[]; duplicate?: { id: number; title: string; status: string } }
+
+/**
+ * Every card started from chat belongs to an open loop (obj 902704). The
+ * proposal's own `loop_id` when it is still a usable open loop in this
+ * workspace, else a new loop opened for the outcome, owned by the bot that
+ * proposed it. Reuses the loop service's own create/link functions (never a
+ * parallel write) so idempotency, timeline events and visibility stay exactly
+ * as they are for `start_loop` / `link_loop_cards`.
+ */
+function linkProposalLoop(db: Database, row: ProposalRow, p: OutcomeProposal, cardId: number): { loopId: number; note: string | null } {
+  const actor: LoopActor = { type: 'bot', slug: row.agent_slug, actsForUserId: row.user_id }
+  const origin = {
+    originKind: 'chat' as const,
+    originRef: row.thread_id != null ? `chat:${row.thread_id}` : null,
+    originExcerpt: p.outcome,
+    requestedByUserId: row.user_id,
+  }
+  const openNew = (): number =>
+    createLoop(db, {
+      actor,
+      workspace: row.workspace,
+      title: p.card.title.slice(0, 200),
+      goal: (p.card.done_when || p.card.title).slice(0, 2000),
+      cardIds: [cardId],
+      includeChildren: false,
+      ...origin,
+    }).loop.id
+  if (p.loop_id != null) {
+    try {
+      const loop = getLoop(db, p.loop_id)
+      if (!loop) throw new Error(`Loop ${formatLoopId(p.loop_id)} no longer exists`)
+      if (loop.workspace !== row.workspace) throw new Error(`Loop ${formatLoopId(p.loop_id)} is in a different workspace`)
+      linkCards(db, loop.id, [cardId], { actor, includeChildren: false })
+      return { loopId: loop.id, note: null }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      const loopId = openNew()
+      return { loopId, note: `Loop ${formatLoopId(p.loop_id)} could not be used (${msg}); opened ${formatLoopId(loopId)} instead.` }
+    }
+  }
+  return { loopId: openNew(), note: null }
+}
 
 /**
  * File and start an approved breakdown. `raw` is the proposal AS THE PERSON
@@ -289,6 +499,21 @@ export async function approveProposal(
     }
   }
   const cardId = parent.id
+  const problems: string[] = []
+
+  // (1b) Every card started from chat belongs to an open loop (obj 902704).
+  // Children inherit it automatically once the parent is linked (linkInheritedLoop,
+  // the same mechanism every card insert path uses), so this must run BEFORE (3).
+  let loopId: number | null = null
+  if (loopsEnabled(db)) {
+    try {
+      const linked = linkProposalLoop(db, row, p, cardId)
+      loopId = linked.loopId
+      if (linked.note) problems.push(linked.note)
+    } catch (err) {
+      problems.push(`the outcome card could not be linked to a loop (${err instanceof Error ? err.message : String(err)})`)
+    }
+  }
 
   // (2) Standing rules: save the ones the person kept ticked, then freeze every
   // rule that applies into the criteria (the reviewer grades them by id).
@@ -302,7 +527,6 @@ export async function approveProposal(
   // (3) Children, under the outcome card. The person approved each one, so a
   // look-alike elsewhere on the board never holds a child back half-filed.
   const childIds: number[] = []
-  const problems: string[] = []
   p.children.forEach((c, i) => {
     try {
       const out = deps.fileCard({
@@ -366,7 +590,7 @@ export async function approveProposal(
   if (problems.length > 0) startNote += ` Problems: ${problems.join('; ')}.`
   db.prepare('UPDATE outcome_proposals SET start_note = ? WHERE id = ?').run(startNote, id)
 
-  return { ok: true, row: getProposal(db, id)!, cardId, childIds, started, startNote }
+  return { ok: true, row: getProposal(db, id)!, cardId, childIds, started, startNote, loopId, loopRef: loopId != null ? formatLoopId(loopId) : null }
 }
 
 /**
@@ -379,7 +603,9 @@ export const OUTCOME_INTAKE_PROMPT_LINE =
   'one card in their words, a checkable done_when, acceptance criteria a reviewer can test, and child cards only for independent parts. ' +
   'They approve or edit it in this chat, and their click files and starts the work. Never ask them to pick skills, tools or knowledge folders; ' +
   'ask at most one short question first, and only if the outcome is unclear. A rule they want on every card ("screenshots on every PR") goes in standing_rules, never a skill file. ' +
-  'For a small, fully specified job they ask you to file directly, create_objective is still fine.'
+  'For a small, fully specified job they ask you to file directly, create_objective is still fine. ' +
+  'When they reply to a breakdown that is still waiting (or ask to change it), revise that same one with revise_proposed_outcome and say in one line what changed; never propose a second copy, and never treat their reply as approval. ' +
+  'While loops are on: every card started from chat belongs to an open loop. Pass loop_id on propose_outcome to attach the breakdown to an open loop you already own for this work; leave it out and approval opens and links a new loop automatically. A loop is for work, never for a question you just answered.'
 
 // ── standing rules on every card in the workspace ──
 

@@ -7,6 +7,7 @@
 import fs from 'fs'
 import path from 'path'
 import { getDb } from '../db/index.js'
+import { replaceSessionSkillLoads } from './skill-usage-record.js'
 import { captureDocPattern, captureLayout, type CaptureLayout } from '../lib/vault-layout.js'
 import { broadcast } from '../ws/index.js'
 import { logActivity } from './activity-log.js'
@@ -171,6 +172,16 @@ async function processExtraction(item: QueueItem): Promise<void> {
     JSON.stringify(intel.subagentsSpawned),
     JSON.stringify(intel.modelUsage),
   )
+
+  // Skill usage (obj 902574): one row per SKILL.md load in this transcript, with
+  // the event's own time. Replaces this session's rows, so re-extraction after a
+  // follow-up never double-counts. Telemetry only: a failure here never stops
+  // the extraction.
+  try {
+    replaceSessionSkillLoads(db, { sessionId, objectiveId, loads: intel.skillLoads ?? [], sessionEndedAt: endedAt })
+  } catch (err) {
+    console.warn(`[skill-usage] could not record loads for ${sessionId}:`, err instanceof Error ? err.message : err)
+  }
 
   // Keep the denormalized objectives.last_activity_at fresh (obj 700850). This is
   // the same code path that writes the session_intel row, so the board's recency

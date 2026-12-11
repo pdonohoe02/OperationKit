@@ -101,6 +101,7 @@ export function WorkflowsPanel({
   onDetailsSaved,
   newOpen: newOpenProp,
   onNewOpenChange,
+  listHidden = false,
 }: {
   flows: FlowSummary[]
   flowsEnabled: boolean
@@ -123,6 +124,10 @@ export function WorkflowsPanel({
       from its header primary, so the panel shows no button of its own. */
   newOpen?: boolean
   onNewOpenChange?: (open: boolean) => void
+  /** obj 902559: the Workflows page lists every automation (workflows included) in
+      its own list, so it hides this table and keeps only the dialog and the chosen
+      workflow's detail. */
+  listHidden?: boolean
 }) {
   const [newOpenLocal, setNewOpenLocal] = useState(false)
   const controlled = newOpenProp !== undefined
@@ -190,7 +195,7 @@ export function WorkflowsPanel({
         </Alert>
       )}
 
-      <section className="space-y-2">
+      {!listHidden && <section className="space-y-2">
         {/* Standalone, the panel carries its own create button. On the
             Workflows page the header owns it and the title already says
             "Workflows", so neither the button nor a repeat eyebrow shows. */}
@@ -213,7 +218,7 @@ export function WorkflowsPanel({
         </div>}
         <p className="max-w-3xl text-sm leading-snug text-fg-2">
           A workflow is a chain of steps that runs on a schedule or a trigger, with no bot session per run. The model is used only where a
-          workflow has an LLM step. A single instruction that repeats (like weekly research) is a scheduled task, listed under Runs; a strategy is the goal card either one can report to. Each one has a home card on the board. Pick a row to see its flow chart.
+          workflow has an LLM step. A single instruction that repeats (like weekly research) is a scheduled task. Each one has a home card on the board. Pick a row to see its flow chart.
         </p>
         <DataTable
           columns={columns}
@@ -229,7 +234,7 @@ export function WorkflowsPanel({
             description: 'Start one with New workflow: describe the goal and a builder bot drafts and self-tests it. Bots and outside agents can do the same over the API or MCP.',
           }}
         />
-      </section>
+      </section>}
 
       <NewWorkflowDialog
         open={newOpen}

@@ -53,7 +53,7 @@ function ServerKbSetup({ workspace, pollMs }: { workspace: string; pollMs?: numb
     return (
       <PageContainer>
         <Intro />
-        {loading ? <Skeleton className="h-40 w-full" /> : <Alert tone="amber" title="No workspace">You need access to a workspace to set up its Context.</Alert>}
+        {loading ? <Skeleton className="h-40 w-full" /> : <Alert tone="amber" title="No workspace">You need access to a workspace to set up its Memory.</Alert>}
       </PageContainer>
     )
   }
@@ -75,8 +75,8 @@ function ServerKbSetup({ workspace, pollMs }: { workspace: string; pollMs?: numb
 function Intro({ actions }: { actions?: ReactNode }) {
   return (
     <PageHeader
-      title="Set up your Context"
-      breadcrumbs={[{ label: 'Context', href: '/knowledge' }, { label: 'Setup' }]}
+      title="Set up your Memory"
+      breadcrumbs={[{ label: 'Memory', href: '/knowledge' }, { label: 'Setup' }]}
       description="Drop in your existing documents, spreadsheets, decks and notes. The setup agent reads each one and files what it finds into people, companies, projects, decisions, processes, products and a glossary."
       actions={actions}
     />
@@ -575,7 +575,7 @@ function SummaryState({
           // The kit's border-danger/30 tint is not generated (var() colors take no alpha), so mix it here.
           className="border-[color:color-mix(in_srgb,var(--ok-alarm)_40%,transparent)] bg-[color:color-mix(in_srgb,var(--ok-alarm)_8%,transparent)]"
         >
-          <p>These were taken out before the files were read and are not in your Context. Change them where they are used — they were sitting in plain files.</p>
+          <p>These were taken out before the files were read and are not in your Memory. Change them where they are used — they were sitting in plain files.</p>
           <ul className="mt-1.5 space-y-1" data-testid="secrets-list">
             {secrets.map(x => (
               <li key={x.path}>
@@ -639,7 +639,7 @@ function QuestionsPanel({ questions, kb, onAnswered }: { questions: OpenQuestion
         actions={<HelpCircle className="h-4 w-4 text-fg-3" aria-hidden="true" />}
       />
       <CardBody className="space-y-3">
-        <p className="text-sm text-fg-2">The bot was not sure about these. Your answers go into your Context. They are also in your decision queue.</p>
+        <p className="text-sm text-fg-2">The bot was not sure about these. Your answers go into your Memory. They are also in your decision queue.</p>
         {questions === null ? <SkeletonText lines={3} /> : open.length === 0 ? (
           <p className="text-sm text-fg-3">Nothing to answer right now.</p>
         ) : open.map(q => <QuestionRow key={q.id} q={q} kb={kb} onAnswered={onAnswered} />)}

@@ -88,7 +88,7 @@ export function googleConnectorId(email: string): string {
 
 // ── Authenticated calls ──
 
-interface Authed {
+export interface Authed {
   call(url: string, init?: RequestInit): Promise<Response>
 }
 
@@ -246,6 +246,140 @@ export function gmailBodyText(m: GmailMessage): string {
   return text.length > 20_000 ? `${text.slice(0, 20_000)}\n…(truncated)` : text
 }
 
+// ── Read-only Gmail search + thread read (obj 902821) ──
+//
+// For the card-session broker's `search_and_read_only` mode. Every request goes
+// through `gmailReadOnly`, which lets through ONLY a GET on `messages` or
+// `threads`: a send, delete, trash, label change, draft or settings call cannot
+// leave this module even if a caller asked for one.
+
+export class GmailReadOnlyRefusal extends Error {}
+export class GmailArgError extends Error {}
+
+/** Wrap a client so that only read-only Gmail message / thread GETs pass. */
+export function gmailReadOnly(api: Authed): Authed {
+  return {
+    async call(url, init = {}) {
+      const method = String(init.method ?? 'GET').toUpperCase()
+      let path = ''
+      try {
+        const u = new URL(url)
+        path = `${u.origin}${u.pathname}`
+      } catch {
+        path = ''
+      }
+      const rest = path.startsWith(`${GMAIL_API}/`) ? path.slice(GMAIL_API.length + 1) : null
+      const okPath = rest !== null && /^(messages|threads)(\/[A-Za-z0-9_-]+)?$/.test(rest)
+      if (method !== 'GET' || init.body != null || !okPath) {
+        throw new GmailReadOnlyRefusal('Refused: this Gmail connection is read-only (search and read). Nothing was sent, changed or deleted.')
+      }
+      return api.call(url, { headers: init.headers, method: 'GET' })
+    },
+  }
+}
+
+const GMAIL_ID = /^[A-Za-z0-9_-]{1,100}$/
+/** Cap on the text of one thread read, so one long thread cannot flood a turn. */
+const MAX_THREAD_TEXT = 200_000
+const MAX_THREAD_MESSAGES = 100
+
+export interface GmailSearchHit {
+  thread_id: string
+  message_id: string
+  subject: string
+  from: string
+  to: string
+  date: string
+  snippet: string
+}
+
+function isoDate(m: GmailMessage): string {
+  const ms = Number(m.internalDate)
+  return Number.isFinite(ms) && ms > 0 ? new Date(ms).toISOString() : header(m, 'Date')
+}
+
+/**
+ * `users.messages.list(q=…)`: the query is passed to Gmail as written (after:,
+ * before:, from:, to:, newer_than:, free text, OR, quoted phrases).
+ */
+export async function gmailSearch(api: Authed, args: Record<string, unknown>): Promise<{ query: string; count: number; messages: GmailSearchHit[] }> {
+  const ro = gmailReadOnly(api)
+  const query = typeof args.query === 'string' ? args.query.trim() : ''
+  if (!query) throw new GmailArgError('query is required.')
+  if (query.length > 1000 || /[\r\n]/.test(query)) throw new GmailArgError('query must be one line of at most 1,000 characters.')
+  const n = Number(args.max_results)
+  const max = Number.isFinite(n) ? Math.min(50, Math.max(1, Math.floor(n))) : 20
+  const q = new URLSearchParams({ q: query, maxResults: String(max) })
+  const list = await json<{ messages?: { id: string; threadId?: string }[] }>(await ro.call(`${GMAIL_API}/messages?${q}`), 'search')
+  const meta = new URLSearchParams([['format', 'metadata'], ['metadataHeaders', 'From'], ['metadataHeaders', 'To'], ['metadataHeaders', 'Subject'], ['metadataHeaders', 'Date']])
+  const rows = await Promise.all((list.messages ?? []).slice(0, max).map(async ({ id, threadId }): Promise<GmailSearchHit | null> => {
+    if (!GMAIL_ID.test(String(id))) return null
+    const res = await ro.call(`${GMAIL_API}/messages/${encodeURIComponent(id)}?${meta}`)
+    if (!res.ok) return null
+    const m = (await res.json()) as GmailMessage
+    return {
+      thread_id: m.threadId ?? threadId ?? '',
+      message_id: m.id ?? id,
+      subject: header(m, 'Subject') || '(no subject)',
+      from: header(m, 'From'),
+      to: header(m, 'To'),
+      date: isoDate(m),
+      snippet: (m.snippet ?? '').replace(/\s+/g, ' ').slice(0, 200),
+    }
+  }))
+  const messages = rows.filter((m): m is GmailSearchHit => m !== null)
+  return { query, count: messages.length, messages }
+}
+
+export interface GmailThreadMessage {
+  /** Gmail's id for the message (usable with gmail_read_message). */
+  id: string
+  from: string
+  to: string
+  cc: string
+  date: string
+  subject: string
+  /** The `Message-ID` mail header. */
+  message_id: string
+  /** The `In-Reply-To` mail header. */
+  in_reply_to: string
+  body: string
+}
+
+/** `users.threads.get(format=full)`: every message's headers and plain-text body (HTML-only mail is stripped to text). */
+export async function gmailReadThread(api: Authed, args: Record<string, unknown>): Promise<{ thread_id: string; message_count: number; truncated: boolean; messages: GmailThreadMessage[] }> {
+  const ro = gmailReadOnly(api)
+  const threadId = typeof args.thread_id === 'string' ? args.thread_id.trim() : ''
+  if (!threadId) throw new GmailArgError('thread_id is required.')
+  if (!GMAIL_ID.test(threadId)) throw new GmailArgError('thread_id is not a valid Gmail thread id.')
+  const res = await ro.call(`${GMAIL_API}/threads/${encodeURIComponent(threadId)}?format=full`)
+  if (res.status === 404 || res.status === 400) throw new GmailArgError('No such thread.')
+  const t = await json<{ id?: string; messages?: GmailMessage[] }>(res, 'thread read')
+  const all = t.messages ?? []
+  let budget = MAX_THREAD_TEXT
+  let truncated = all.length > MAX_THREAD_MESSAGES
+  const messages = all.slice(0, MAX_THREAD_MESSAGES).map((m): GmailThreadMessage => {
+    let body = gmailBodyText(m)
+    if (body.length > budget) {
+      body = budget > 0 ? `${body.slice(0, budget)}\n…(truncated)` : '…(truncated: thread too long)'
+      truncated = true
+    }
+    budget = Math.max(0, budget - body.length)
+    return {
+      id: m.id,
+      from: header(m, 'From'),
+      to: header(m, 'To'),
+      cc: header(m, 'Cc'),
+      date: isoDate(m),
+      subject: header(m, 'Subject') || '(no subject)',
+      message_id: header(m, 'Message-ID'),
+      in_reply_to: header(m, 'In-Reply-To'),
+      body,
+    }
+  })
+  return { thread_id: t.id ?? threadId, message_count: all.length, truncated, messages }
+}
+
 function summaryOf(m: GmailMessage): MailSummary {
   const ms = Number(m.internalDate)
   return {
@@ -365,6 +499,18 @@ function calendarConnector(use: GoogleUse, email: string): CalendarConnector {
       }))
     },
   }
+}
+
+/**
+ * An authed Google API client for ONE person, for the card-session broker's
+ * Drive / Docs / Sheets / Slides / Calendar / Forms tools (obj 902591,
+ * services/google-workspace-api.ts). Same token path as the chat connectors:
+ * the owner's "Who can use it" rule is re-checked on every token use, and the
+ * token stays inside this module. The caller checks the rule and the grant's
+ * scopes before using it.
+ */
+export function googleApiClient(use: GoogleUse): Authed {
+  return authed(use.userId, actorOf(use), { agent: use.agent, workspace: use.workspace })
 }
 
 // ── Resolution ──

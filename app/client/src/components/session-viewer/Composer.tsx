@@ -93,8 +93,8 @@ export function Composer({
   }
 
   return (
-    <div className="border-t border-line bg-surface-2">
-      <div className="mx-auto max-w-4xl px-3 py-3">
+    <div className="session-composer-box border-t border-line bg-surface-2">
+      <div className="session-composer-inner mx-auto max-w-4xl px-3 py-3">
         {/* Attached files chips */}
         {attachedFiles.length > 0 && (
           <div className="mb-2 flex flex-wrap gap-1.5">
@@ -159,7 +159,7 @@ export function Composer({
         )}
         <div
           {...dropProps}
-          className={`flex items-end gap-2 rounded-lg border bg-surface-0 px-2 py-1.5 transition-colors ${
+          className={`session-composer-row flex items-end gap-2 rounded-lg border bg-surface-0 px-2 py-1.5 transition-colors ${
             isDragging
               ? 'border-dashed border-accent bg-accent/5'
               : 'border-line focus-within:border-accent'
@@ -207,9 +207,9 @@ export function Composer({
             }
             disabled={inputDisabled}
             rows={1}
-            className="min-w-0 flex-1 resize-none bg-transparent py-1.5 font-sans text-lg text-fg-0 placeholder-fg-3 focus:outline-none disabled:opacity-50 sm:text-base"
+            className="session-composer-input min-w-0 flex-1 resize-none bg-transparent py-1.5 font-sans text-lg text-fg-0 placeholder-fg-3 focus:outline-none disabled:opacity-50 sm:text-base"
           />
-          <div className="flex shrink-0 items-center gap-1.5">
+          <div className="session-composer-actions flex shrink-0 items-center gap-1.5">
             {isActive && (
               <Button
                 size="sm"

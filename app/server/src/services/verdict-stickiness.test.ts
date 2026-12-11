@@ -59,6 +59,81 @@ describe('decidePassOverFail', () => {
   it('a pass with no criteria lines after a fail with criteria is a partial pass', () => {
     expect(decidePassOverFail({ verdict: 'fail', criteria_results: rubric([['ac1', 'fail']]) }, '[]').hold).toBe(true)
   })
+
+  describe('compound criterion ids (obj 902707)', () => {
+    it('#902704 regression: prior fail `c1/c2` + a full re-review passing c1 and c2 separately overwrites the fail', () => {
+      const d = decidePassOverFail(
+        { verdict: 'fail', criteria_results: rubric([['c1/c2', 'fail']]) },
+        rubric([['c1', 'pass'], ['c2', 'pass'], ['c3', 'pass'], ['c4', 'pass'], ['c5', 'pass'], ['touched-area-health', 'pass']]),
+      )
+      expect(d).toEqual({ hold: false, unchecked: [], reason: '' })
+    })
+
+    it('partial compound coverage: prior fail `c1/c2` with only c1 re-checked still holds, naming c2', () => {
+      const d = decidePassOverFail(
+        { verdict: 'fail', criteria_results: rubric([['c1/c2', 'fail']]) },
+        rubric([['c1', 'pass']]),
+      )
+      expect(d.hold).toBe(true)
+      expect(d.unchecked).toEqual(['c2'])
+    })
+
+    it('alternate separators: comma, plus, ampersand and a three-way slash all expand', () => {
+      expect(decidePassOverFail(
+        { verdict: 'fail', criteria_results: rubric([['c1, c2', 'fail']]) },
+        rubric([['c1', 'pass'], ['c2', 'pass']]),
+      ).hold).toBe(false)
+      expect(decidePassOverFail(
+        { verdict: 'fail', criteria_results: rubric([['c1+c2', 'fail']]) },
+        rubric([['c1', 'pass'], ['c2', 'pass']]),
+      ).hold).toBe(false)
+      expect(decidePassOverFail(
+        { verdict: 'fail', criteria_results: rubric([['c1 & c2', 'fail']]) },
+        rubric([['c1', 'pass'], ['c2', 'pass']]),
+      ).hold).toBe(false)
+      expect(decidePassOverFail(
+        { verdict: 'fail', criteria_results: rubric([['c1 and c2', 'fail']]) },
+        rubric([['c1', 'pass'], ['c2', 'pass']]),
+      ).hold).toBe(false)
+      const threeWay = decidePassOverFail(
+        { verdict: 'fail', criteria_results: rubric([['c1/c2/c3', 'fail']]) },
+        rubric([['c1', 'pass'], ['c2', 'pass']]),
+      )
+      expect(threeWay.hold).toBe(true)
+      expect(threeWay.unchecked).toEqual(['c3'])
+    })
+
+    it('reverse direction: prior separate fails c1 and c2 are both satisfied by a current compound pass c1/c2', () => {
+      const d = decidePassOverFail(
+        { verdict: 'fail', criteria_results: rubric([['c1', 'fail'], ['c2', 'fail']]) },
+        rubric([['c1/c2', 'pass']]),
+      )
+      expect(d).toEqual({ hold: false, unchecked: [], reason: '' })
+    })
+
+    it('case normalization: C1 (prior fail) matches a current c1 pass', () => {
+      const d = decidePassOverFail(
+        { verdict: 'fail', criteria_results: rubric([['C1', 'fail']]) },
+        rubric([['c1', 'pass']]),
+      )
+      expect(d.hold).toBe(false)
+    })
+
+    it('hyphenated slug ids (touched-area-health, ac-1) are never split', () => {
+      const healthHold = decidePassOverFail(
+        { verdict: 'fail', criteria_results: rubric([['touched-area-health', 'fail']]) },
+        rubric([['touched-area', 'pass'], ['health', 'pass']]),
+      )
+      expect(healthHold.hold).toBe(true)
+      expect(healthHold.unchecked).toEqual(['touched-area-health'])
+
+      const healthPass = decidePassOverFail(
+        { verdict: 'fail', criteria_results: rubric([['touched-area-health', 'fail'], ['ac-1', 'fail']]) },
+        rubric([['touched-area-health', 'pass'], ['ac-1', 'pass']]),
+      )
+      expect(healthPass).toEqual({ hold: false, unchecked: [], reason: '' })
+    })
+  })
 })
 
 describe('criterionStatuses', () => {

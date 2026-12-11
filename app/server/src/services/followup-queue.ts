@@ -154,6 +154,44 @@ export function enqueueFollowUp(
   return Number(r.lastInsertRowid)
 }
 
+/**
+ * obj 902752 — what every follow-up caller must do when `sendFollowUp`
+ * (`sendFollowUpHeld`) throws `FollowUpQueuedError`: every seat of the card's
+ * engine is busy right now (e.g. an exclusive `cli_login` seat like
+ * Antigravity/Codex already in use elsewhere), and `sendFollowUp` has already
+ * called `enqueueSession` so the account-router's drain will re-try once one
+ * frees up. Two things still need doing here, or the card is stranded:
+ *  1. Park the message (`followup_queue`) instead of losing it — the next real
+ *     start claims it via `start-handoff.ts`.
+ *  2. If the card is sitting in `working` with nothing live behind it, move it
+ *     OFF `working`. `working` is the one status here NOT already in
+ *     `FRESH_START_FROM` (`lib/working-start.ts`) — the drain's later
+ *     `PATCH …/status {status:'working'}` is a `working → working` no-op
+ *     (`workingStartAction`) that never spawns anything, and
+ *     `findUnansweredFollowUps`'s retry net eventually gives up with "the
+ *     agent did not start". `review` IS in `FRESH_START_FROM`, so the same
+ *     PATCH becomes a real `fresh_start`.
+ * Returns true when the card's status was moved (it was `working`).
+ */
+export function recoverSeatBusyFollowUp(
+  db: Database.Database,
+  objective: { id: number; status: string },
+  queuedSessionId: string,
+  message: string,
+  sender?: MessageSender,
+): boolean {
+  try {
+    enqueueFollowUp(db, objective.id, queuedSessionId, message, sender)
+  } catch (err) {
+    console.error(`[followup-queue] followup_queue write failed for seat-busy objective ${objective.id}:`, err)
+  }
+  if (objective.status === 'working') {
+    db.prepare("UPDATE objectives SET status = 'review', updated_at = datetime('now') WHERE id = ?").run(objective.id)
+    return true
+  }
+  return false
+}
+
 function rowToQueued(r: {
   id: number; objective_id: number; session_id: string; message: string; sender_json: string | null; created_at: string
 }): QueuedFollowUp {

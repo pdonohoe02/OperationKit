@@ -194,6 +194,7 @@ describe('buildSpawnEnv — attribution rides on the spawn env, flags OFF (decou
       // credential). Deliberate addition to the key contract; the connected
       // branch is proven in session-google-credential.test.ts.
       'GOOGLE_WORKSPACE_CONNECTION',
+      'GOOGLE_WORKSPACE_ABSENT_REASON', // obj 902591
       'WORKSPACE_MCP_CREDENTIALS_DIR',
       'CC_ACTING_USER_ID',
     ])

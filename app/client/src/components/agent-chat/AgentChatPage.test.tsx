@@ -145,7 +145,7 @@ describe('AgentChatPage', () => {
     paste(box, [pngFile()])
     await settle()
 
-    const preview = host.querySelector('ul[aria-label="Attached images"] img') as HTMLImageElement
+    const preview = host.querySelector('ul[aria-label="Attached files"] img') as HTMLImageElement
     expect(preview).toBeTruthy()
     expect(preview.src).toContain('data:image/png;base64,')
     // A screenshot on its own is enough to send.
@@ -161,7 +161,7 @@ describe('AgentChatPage', () => {
     expect(images[0].media_type).toBe('image/png')
     expect(images[0].data).toBe(`data:image/png;base64,${PNG_B64}`)
     // The attachment strip is cleared once the message is away.
-    expect(host.querySelector('ul[aria-label="Attached images"]')).toBeNull()
+    expect(host.querySelector('ul[aria-label="Attached files"]')).toBeNull()
   })
 
   it('pasting plain text still types into the box', async () => {
@@ -170,24 +170,25 @@ describe('AgentChatPage', () => {
     const box = host.querySelector('#agent-chat-input') as HTMLTextAreaElement
     paste(box, [])
     await settle()
-    expect(host.querySelector('ul[aria-label="Attached images"]')).toBeNull()
+    expect(host.querySelector('ul[aria-label="Attached files"]')).toBeNull()
   })
 
-  it('the attach button takes a picked file, and a non-image is refused with a reason', async () => {
+  it('the attach button takes images and supported documents, and an unsupported file is refused with a reason', async () => {
     await mount('/chat/demo-assistant')
     await settle()
     const picker = host.querySelector('[data-testid="agent-chat-file-input"]') as HTMLInputElement
 
-    Object.defineProperty(picker, 'files', { value: [new File(['nope'], 'notes.txt', { type: 'text/plain' })], configurable: true })
+    Object.defineProperty(picker, 'files', { value: [new File(['<svg/>'], 'bad.svg', { type: 'image/svg+xml' })], configurable: true })
     picker.dispatchEvent(new Event('change', { bubbles: true }))
     await settle()
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain('not an image')
-    expect(host.querySelector('ul[aria-label="Attached images"]')).toBeNull()
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('not a supported file')
+    expect(host.querySelector('ul[aria-label="Attached files"]')).toBeNull()
 
-    Object.defineProperty(picker, 'files', { value: [pngFile('shot.png')], configurable: true })
+    Object.defineProperty(picker, 'files', { value: [pngFile('shot.png'), new File(['hello'], 'notes.txt', { type: 'text/plain' })], configurable: true })
     picker.dispatchEvent(new Event('change', { bubbles: true }))
     await settle()
-    expect(host.querySelectorAll('ul[aria-label="Attached images"] img')).toHaveLength(1)
+    expect(host.querySelectorAll('ul[aria-label="Attached files"] img')).toHaveLength(1)
+    expect(host.querySelectorAll('ul[aria-label="Attached files"] [data-attachment-kind="document"]')).toHaveLength(1)
   })
 
   it('an attached image can be removed before sending', async () => {
@@ -199,7 +200,7 @@ describe('AgentChatPage', () => {
     expect(remove).toBeTruthy()
     remove.click()
     await settle()
-    expect(host.querySelector('ul[aria-label="Attached images"]')).toBeNull()
+    expect(host.querySelector('ul[aria-label="Attached files"]')).toBeNull()
   })
 
   // obj 902315 (Operator's comment 7, Figma 65:3184 / 65:2929): drag a file over the
@@ -221,7 +222,7 @@ describe('AgentChatPage', () => {
     drag(box, 'dragenter')
     await settle()
     expect(box.getAttribute('data-state')).toBe('drop')
-    expect(host.querySelector('[data-testid="chat-drop-zone"]')!.textContent).toContain('Drop files here to attach them to this message')
+    expect(host.querySelector('[data-testid="chat-drop-zone"]')!.textContent).toContain('Drop images or documents here (PNG, JPEG, GIF, WebP, PDF, CSV, TXT, MD)')
     expect(box.className).toContain('border-dashed')
 
     drag(box, 'drop', [pngFile('pricing.png')])
@@ -234,7 +235,7 @@ describe('AgentChatPage', () => {
     expect(([...host.querySelectorAll('button')].find(b => b.textContent === 'Send' && b.getAttribute('type') === 'submit') as HTMLButtonElement).disabled).toBe(false)
   })
 
-  it('a drag that leaves the box clears the drop zone, and a dropped non-image is refused with a reason', async () => {
+  it('a drag that leaves the box clears the drop zone, a dropped PDF attaches as a document chip, and unsupported files are refused', async () => {
     await mount('/chat/demo-assistant')
     await settle()
     const box = host.querySelector('[data-testid="chat-composer"]') as HTMLElement
@@ -243,11 +244,21 @@ describe('AgentChatPage', () => {
     drag(box, 'dragleave')
     await settle()
     expect(box.getAttribute('data-state')).toBe('idle')
+
     drag(box, 'dragenter')
-    drag(box, 'drop', [new File(['%PDF'], 'pricing-v2.pdf', { type: 'application/pdf' })])
+    drag(box, 'drop', [new File(['%PDF-1.4\n'], 'pricing-v2.pdf', { type: 'application/pdf' })])
     await settle()
-    expect(host.querySelector('[role="alert"]')?.textContent).toContain('pricing-v2.pdf is not an image')
-    expect(host.querySelector('[data-testid="attached-file"]')).toBeNull()
+    const pdfChip = host.querySelector('[data-testid="attached-file"]') as HTMLElement
+    expect(pdfChip).toBeTruthy()
+    expect(pdfChip.getAttribute('data-attachment-kind')).toBe('document')
+    expect(pdfChip.textContent).toContain('pricing-v2.pdf')
+    expect(pdfChip.textContent).toContain('PDF')
+    expect(host.querySelector('[role="alert"]')).toBeNull()
+
+    drag(box, 'dragenter')
+    drag(box, 'drop', [new File(['<svg/>'], 'evil.svg', { type: 'image/svg+xml' })])
+    await settle()
+    expect(host.querySelector('[role="alert"]')?.textContent).toContain('evil.svg is not a supported file')
   })
 
   it('renders the image on a sent message as a thumbnail that opens full size at its own owner-checked route', async () => {

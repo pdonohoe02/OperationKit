@@ -17,6 +17,7 @@ import {
   batchSender,
   deliverQueuedFollowUps,
   transcriptMtimeMs,
+  recoverSeatBusyFollowUp,
   FOLLOWUP_DELIVERY_EVENT_TYPE,
   DEFAULT_STALE_MINUTES,
   type DeliverFn,
@@ -206,5 +207,33 @@ describe('deliverQueuedFollowUps', () => {
     fs.writeFileSync(f, '{}\n')
     expect(typeof transcriptMtimeMs(f)).toBe('number')
     expect(transcriptMtimeMs(path.join(tmp, 'missing.jsonl'))).toBeNull()
+  })
+})
+
+describe('recoverSeatBusyFollowUp (obj 902752)', () => {
+  function withObjectivesTable() {
+    db.exec("CREATE TABLE objectives (id INTEGER PRIMARY KEY, status TEXT, updated_at TEXT)")
+  }
+
+  it('parks the message and moves a working card to review (so the drain fresh_starts it)', () => {
+    withObjectivesTable()
+    db.prepare("INSERT INTO objectives (id, status, updated_at) VALUES (900412, 'working', datetime('now'))").run()
+    const moved = recoverSeatBusyFollowUp(db, { id: 900412, status: 'working' }, SID, 'keep going', casey)
+    expect(moved).toBe(true)
+    const row = db.prepare('SELECT status FROM objectives WHERE id = ?').get(900412) as { status: string }
+    expect(row.status).toBe('review')
+    const pending = listPendingFollowUps(db, 900412)
+    expect(pending).toHaveLength(1)
+    expect(pending[0]).toMatchObject({ session_id: SID, message: 'keep going', sender: casey })
+  })
+
+  it('leaves status alone when the card was not working (e.g. already review)', () => {
+    withObjectivesTable()
+    db.prepare("INSERT INTO objectives (id, status, updated_at) VALUES (900413, 'review', datetime('now'))").run()
+    const moved = recoverSeatBusyFollowUp(db, { id: 900413, status: 'review' }, SID, 'keep going')
+    expect(moved).toBe(false)
+    const row = db.prepare('SELECT status FROM objectives WHERE id = ?').get(900413) as { status: string }
+    expect(row.status).toBe('review')
+    expect(listPendingFollowUps(db, 900413)).toHaveLength(1)
   })
 })

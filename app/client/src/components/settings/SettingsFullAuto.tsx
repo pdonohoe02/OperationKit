@@ -20,6 +20,7 @@ import { api } from '../../lib/api'
 import { Alert, Badge, Button, Card, Skeleton } from '../ui'
 import { Switch } from '../ui/Switch'
 import { errText, formatDateTime } from '../../lib/format'
+import { DeliveryLoopSection } from './DeliveryLoopSection'
 
 export interface FullAutoMergeGrant {
   id: number
@@ -154,7 +155,7 @@ export function SettingsFullAuto() {
                 )}
               </div>
               {w.bots.length === 0 ? (
-                <p className="text-sm text-fg-3">No bot works in this workspace yet. Give a bot this workspace in Bots → the bot → Settings → Workspace access.</p>
+                <p className="text-sm text-fg-3">No agent works in this workspace yet. Give an agent this workspace in Agents → the agent → Settings → Workspace access.</p>
               ) : (
                 <ul className="divide-y divide-line rounded-md border border-line" aria-label={`Full Auto by bot in ${w.name}`}>
                   {w.bots.map(b => (
@@ -200,6 +201,8 @@ export function SettingsFullAuto() {
           </p>
         </Card>
       )}
+
+      {state?.can_manage && <DeliveryLoopSection />}
     </div>
   )
 }

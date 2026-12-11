@@ -143,4 +143,30 @@ describe('boardLaneOf', () => {
   it('a delegator with workers in flight is in Working', () => {
     expect(boardLaneOf(o('queue', { delegate_mode: 1 }), [{ status: 'working' }])).toBe('working')
   })
+
+  it('L-27 A5: top-level review cards with an open answerable decision sit in orange Needs you even when ai_review_verdict is pass or null', () => {
+    expect(reviewNeedsPerson(o('review', { ai_review_verdict: 'pass', has_open_decision: true }))).toBe(true)
+    expect(boardLaneOf(o('review', { ai_review_verdict: 'pass', has_open_decision: true }))).toBe('needs')
+    expect(reviewNeedsPerson(o('review', { ai_review_verdict: null, has_open_decision: true }))).toBe(true)
+    expect(boardLaneOf(o('review', { ai_review_verdict: null, has_open_decision: true }))).toBe('needs')
+    expect(boardLaneOf(o('review', { ai_review_verdict: 'pass', has_open_decision: false }))).toBe('ready')
+  })
+
+  it('L-27 A5: bot-handled review_retry failures stay out of human orange Needs you unless another real human ask exists', () => {
+    // Bot-owned card with ai_review_verdict='fail' and no human blocker -> bot handles review_retry (Working, not orange Needs you).
+    expect(reviewNeedsPerson(o('review', { ai_review_verdict: 'fail', owner_bot: 'operation-kit-dev' }))).toBe(false)
+    expect(boardLaneOf(o('review', { ai_review_verdict: 'fail', owner_bot: 'operation-kit-dev' }))).toBe('working')
+    expect(boardLaneOf(o('review', { ai_review_verdict: 'fail', bot_owner: 'example-cto' }))).toBe('working')
+    expect(boardLaneOf(o('review', {
+      ai_review_verdict: 'fail',
+      current_owner: { bot: null, handed_off_from_bot: 'operation-kit-dev' },
+    }))).toBe('working')
+
+    // A real human blocker or open decision on that same bot-owned card still puts it in orange Needs you.
+    expect(boardLaneOf(o('review', { ai_review_verdict: 'fail', owner_bot: 'operation-kit-dev', has_open_decision: true }))).toBe('needs')
+    expect(boardLaneOf(o('review', { ai_review_verdict: 'fail', owner_bot: 'operation-kit-dev', needs_secret: [{ name: 'API_KEY' }] }))).toBe('needs')
+
+    // A human-owned card with ai_review_verdict='fail' still stays in orange Needs you.
+    expect(boardLaneOf(o('review', { ai_review_verdict: 'fail', owner_bot: null, agent_context: 'general' }))).toBe('needs')
+  })
 })

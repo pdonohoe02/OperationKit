@@ -33,6 +33,7 @@ import { evaluateAutoMerge } from './auto-merge.js'
 import { holdForOpenPr } from './pr-merge-hold.js'
 
 import { kickStandingMerge } from './standing-merge.js'
+import { kickDeliveryLoop } from './delivery-loop/sweep.js'
 import { TRANSCRIPT_DIR } from '../config.js'
 import { deriveWorktreeBranchName } from './branch-scope.js'
 import { appendTranscriptSync, readReviewShotSync } from './jail-path-guard.js'
@@ -1055,6 +1056,9 @@ export async function pollAIReviewSessions(): Promise<void> {
       // without asking me each time" on. A no-op without such a grant; never
       // reads auto_merge_enabled. All guards are mergeUnderGrant's.
       if (passed.status === 'review') kickStandingMerge(passed.id)
+      // obj 902598: the delivery loop (independent review, guarded merge). A no-op
+      // while delivery_loop_enabled is off or off the host.
+      if (passed.status === 'review') kickDeliveryLoop(passed.id)
     } else if (unverifiableRetry?.ok) {
       // obj 902430: the reviewer could not check the work. That is its tooling,
       // not the work, so the card got ONE automatic re-review (same card, even

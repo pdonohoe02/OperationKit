@@ -179,5 +179,7 @@ export function pendingTotal(agents: ChatAgentInfo[], state: SidebarState | null
  * (with no new reply since): that is a choice, not something to undo.
  */
 export function shouldAutoRead(b: SidebarBot | undefined, visible: boolean): boolean {
-  return !!b && visible && b.unread_count > 0 && !b.marked_unread
+  // obj 902646: replies in reply threads are read by opening the THREAD, so they do not count here
+  // (opening the bot cannot clear them, and asking again would loop).
+  return !!b && visible && b.unread_count - (b.thread_unread_count ?? 0) > 0 && !b.marked_unread
 }

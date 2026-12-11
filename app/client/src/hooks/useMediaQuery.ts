@@ -1,7 +1,10 @@
 import { useEffect, useState } from 'react'
 
-/** The board's mobile stack breakpoint (`max-width: 767px`). */
-export const BOARD_MOBILE_QUERY = '(max-width: 767px)'
+/** The board shows one lane at a time under tabs on a phone-width window: below
+    Tailwind's `sm` (640px), the same line where the app's nav leaves the bottom bar.
+    obj 902678: it was 767px, so a 669px-wide window (an unfolded foldable held
+    upright) got the single phone lane stretched across it instead of columns. */
+export const BOARD_MOBILE_QUERY = '(max-width: 639px)'
 
 // jsdom (and very old browsers) have no matchMedia: treat every query as false.
 const canMatch = () => typeof window !== 'undefined' && typeof window.matchMedia === 'function'

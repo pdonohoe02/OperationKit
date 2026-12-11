@@ -10,6 +10,7 @@ import { filesFromIntel, mergeAttachments, type TouchedFile } from '../lib/touch
 import { SessionViewer } from '../components/SessionViewer'
 import { ObjectiveModal } from '../components/ObjectiveModal'
 import { FileRail } from './FileRail'
+import { FilePreviewModal } from './FilePreviewModal'
 import { SubCardsDisclosure, SubObjectiveRail } from './SubObjectiveRail'
 import { SubCardPopup } from './SubCardPopup'
 import { FileQuestion, TriangleAlert } from 'lucide-react'
@@ -36,6 +37,7 @@ export function PreviewWorkspace({ workspaces }: { workspaces: Workspace[] }) {
   const [error, setError] = useState<{ message: string; notFound: boolean } | null>(null)
   const [designMode, setDesignMode] = useState(false)
   const [editing, setEditing] = useState(false)
+  const [previewFile, setPreviewFile] = useState<TouchedFile | null>(null)
   // obj 901083: the sub-card open in a pop-up over this card (null = none).
   // Kept as an id so the pop-up follows live updates to the sub-card's row.
   const [peekId, setPeekId] = useState<number | null>(null)
@@ -57,6 +59,7 @@ export function PreviewWorkspace({ workspaces }: { workspaces: Workspace[] }) {
     setDetail(null)
     setDesignMode(false)
     setPeekId(null)
+    setPreviewFile(null)
     api.get<Objective>(`/objectives/${objectiveId}`)
       .then(row => { if (!cancelled) setDetail(row) })
       .catch(err => {
@@ -158,7 +161,8 @@ export function PreviewWorkspace({ workspaces }: { workspaces: Workspace[] }) {
           onEdit={() => setEditing(true)}
         />
       </div>
-      {!designMode && <FileRail files={files} />}
+      {!designMode && <FileRail files={files} onOpen={setPreviewFile} />}
+      <FilePreviewModal objectiveId={objective.id} file={previewFile} onClose={() => setPreviewFile(null)} />
       {peek && (
         <SubCardPopup
           objective={peek}

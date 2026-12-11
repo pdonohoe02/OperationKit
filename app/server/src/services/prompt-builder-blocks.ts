@@ -7,6 +7,7 @@
 import fs from 'fs'
 import type { Objective, AcceptanceCriterion } from '@operationkit/shared'
 import { getDb } from '../db/index.js'
+import { AI_WORKSPACE_DIR, PROJECTS_DIR } from '../config.js'
 import { isUiInjectionActive, repoHasE2eSuite } from './design-context.js'
 import { resolveWriteWorkspace } from './workspaces.js'
 import { resolveOwnerName } from '../lib/install-defaults.js'
@@ -39,14 +40,16 @@ import { frameAndScan } from './injection-telemetry.js'
 // This is deliberately NOT symmetric: the WORKER keeps full read/write on its own
 // scratch (buildPrompt still hands it the path), and delegator wake / parent flows
 // are untouched. The mask applies to the reviewer edge only.
-export const DEFAULT_OBJECTIVE_MEMORY_ROOT = '/home/operator/ai-workspace/objective-memory'
+// obj 902604: derived from config (AI_WORKSPACE_DIR), so the operator host keeps its
+// path and every other install gets its own.
+export const DEFAULT_OBJECTIVE_MEMORY_ROOT = `${AI_WORKSPACE_DIR}/objective-memory`
 
 /**
  * The objective-memory root, resolved **per call**.
  *
  * Env-overridable (`CC_OBJECTIVE_MEMORY_ROOT`) only so the suite can exercise the
  * artifact-PUBLISHED branch: on the host the default is real and writable, on a CI runner
- * there is no `/home/operator` at all, so a test that must `mkdir` there fails for reasons
+ * there is no install home at all, so a test that must `mkdir` there fails for reasons
  * unrelated to the code under test. Unset in production ⇒ the default, unchanged.
  *
  * Resolved LAZILY, and that detail is load-bearing. `import` is hoisted above every other
@@ -282,7 +285,7 @@ export function buildReviewerArtifactBlock(objective: Objective): string {
 function delegatorScratchPointer(id: number): string {
   return jailEnabled()
     ? 'read and saved through the memory route under "Objective Memory"'
-    : `/home/operator/ai-workspace/objective-memory/${id}/NOTES.md`
+    : objectiveScratchPath(id)
 }
 
 export function buildDelegatorBlock(objective: Objective): string[] {
@@ -318,12 +321,12 @@ export function buildDelegatorBlock(objective: Objective): string[] {
     '  Do NOT write a criterion whose proof is a FUTURE wall-clock event the worker session cannot reach (e.g. "prove the cron fired on its next natural tick" when that tick is minutes or hours out). The worker has no way to schedule a delayed start, so such a criterion is unmeetable by construction and fails the worker for a bar it could never clear. Grade the reachable intent instead — scheduler entry installed, one manual run\'s real stdout and exit code, config verified — and if confirming the natural firing genuinely matters, plan it as a SEPARATE follow-up verification objective to start after the fire time, not as a bar the setup session must block on.',
     ...(isUiInjectionActive(objective)
       ? [
-          '  REQUIRED (UI): if a worker targets a registered frontend repo (see /home/operator/projects/.design-registry.json), you MUST attach the 5-criterion ds-conformance acceptance criteria (ds-tokens-only, ds-primitives, ds-renders-conformant, ds-interaction-states, ds-a11y-contrast) so taste is a gradable bar. Drop-in template: /home/operator/ai-workspace/skills/devops/ds-conformance-criteria.md. (Add the ds-no-contract-drift headline criterion for visual-only wire/re-skin tasks.) If you forget, the objectives API auto-appends them as a safety net — but attach them explicitly so you design the bar deliberately.',
+          `  REQUIRED (UI): if a worker targets a registered frontend repo (see ${PROJECTS_DIR}/.design-registry.json), you MUST attach the 5-criterion ds-conformance acceptance criteria (ds-tokens-only, ds-primitives, ds-renders-conformant, ds-interaction-states, ds-a11y-contrast) so taste is a gradable bar. Drop-in template: ${AI_WORKSPACE_DIR}/skills/devops/ds-conformance-criteria.md. (Add the ds-no-contract-drift headline criterion for visual-only wire/re-skin tasks.) If you forget, the objectives API auto-appends them as a safety net — but attach them explicitly so you design the bar deliberately.`,
         ]
       : []),
     ...(repoHasE2eSuite(objective.project)
       ? [
-          '  REQUIRED (QA): this repo ships a Playwright/E2E suite, so any worker doing user-facing work MUST attach the production-worthy QA acceptance criteria (qa-smoke, qa-role-matrix, qa-error-state) — a page-loads-only pass is NOT shippable and must fail the gate. Drop-in template: /home/operator/ai-workspace/skills/devops/qa-conformance-criteria.md; contract: ~/ai-workspace/skills/qa-enforcement/SKILL.md ("Production-Worthy Gate Contract"). If you forget, the objectives API auto-appends them as a safety net — but attach them explicitly so you design the bar deliberately.',
+          `  REQUIRED (QA): this repo ships a Playwright/E2E suite, so any worker doing user-facing work MUST attach the production-worthy QA acceptance criteria (qa-smoke, qa-role-matrix, qa-error-state) — a page-loads-only pass is NOT shippable and must fail the gate. Drop-in template: ${AI_WORKSPACE_DIR}/skills/devops/qa-conformance-criteria.md; contract: ~/ai-workspace/skills/qa-enforcement/SKILL.md ("Production-Worthy Gate Contract"). If you forget, the objectives API auto-appends them as a safety net — but attach them explicitly so you design the bar deliberately.`,
         ]
       : []),
     '- Start a worker (queue -> working spawns its session):',

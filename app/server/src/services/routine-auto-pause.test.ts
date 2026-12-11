@@ -21,9 +21,10 @@ delete process.env.CC_ROUTINE_AUTO_PAUSE_FAILURES
 const { initDb, getDb } = await import('../db/index.js')
 const { fireRoutine } = await import('./routine-scheduler.js')
 const { _setScriptExecutorForTests } = await import('./routine-script.js')
-const { reconcileAiRunOutcomes, resumeRoutine, autoPauseThreshold, classifyAiFireResult } = await import(
-  './routine-auto-pause.js'
-)
+const {
+  reconcileAiRunOutcomes, resumeRoutine, autoPauseThreshold, classifyAiFireResult,
+  recordRoutineFailure, routineOwnerBotSlug, notifyOwningBotOfAutoPause,
+} = await import('./routine-auto-pause.js')
 const { _resetDedupForTests } = await import('./notifier.js')
 
 let seq = 0
@@ -259,6 +260,71 @@ describe('auto-pause after K consecutive failures', () => {
     const act = getDb().prepare("SELECT metadata FROM activity_log WHERE title LIKE '%resumed%'").get() as { metadata: string }
     expect(JSON.parse(act.metadata)).toMatchObject({ kind: 'routine_resumed', actor: 'test' })
     expect(resumeRoutine(999999)).toBe(false)
+  })
+})
+
+describe('obj 902818 — the owning bot is told its own routine went dark', () => {
+  it('routineOwnerBotSlug reads the high-agency:<slug> convention, and nothing else', () => {
+    expect(routineOwnerBotSlug('high-agency:dev-bot')).toBe('dev-bot')
+    expect(routineOwnerBotSlug('high-agency:Example CTO')).toBe('Example CTO')
+    expect(routineOwnerBotSlug('code-health:17')).toBeNull()
+    expect(routineOwnerBotSlug('r-42')).toBeNull()
+    expect(routineOwnerBotSlug('high-agency:')).toBeNull()
+  })
+
+  it('posts ONE deduplicated chat line to the owning bot naming the routine, the count, the reason and the Runs link', async () => {
+    const userId = Number(getDb().prepare("INSERT INTO users (username, password_hash, role) VALUES ('owner', 'x', 'admin')").run().lastInsertRowid)
+    const r = seedRoutine({ kind: 'script', script_command: 'x', max_consecutive_failures: 1 })
+    const slug = `dev-bot-${r.id}`
+    getDb().prepare('UPDATE routines SET name = ? WHERE id = ?').run(`high-agency:${slug}`, r.id)
+    const deps = { installedChatBots: () => [{ slug }], personFor: () => userId }
+    await recordRoutineFailure(r.id, 'exit 7', deps)
+    const rows = getDb().prepare('SELECT * FROM agent_chat_messages WHERE user_id = ? AND agent_slug = ?').all(userId, slug) as {
+      content: string
+      meta: string
+    }[]
+    expect(rows).toHaveLength(1)
+    expect(rows[0].content).toContain(`'high-agency:${slug}' auto-paused after 1 consecutive failures`)
+    expect(rows[0].content).toContain('/jobs?view=runs')
+    expect(JSON.parse(rows[0].meta)).toMatchObject({ kind: 'routine_auto_paused', routine_id: r.id, consecutive_failures: 1 })
+
+    // A retried call for the SAME pause (same stored auto_paused_at) never doubles the notice.
+    const row = load(r.id)
+    notifyOwningBotOfAutoPause(row, 'operationkit', 1, 'auto-paused: 1 failures, last error exit 7', row.auto_paused_at as string, deps)
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_chat_messages WHERE user_id = ? AND agent_slug = ?').get(userId, slug)).toEqual({ n: 1 })
+  })
+
+  it('a routine with no owning bot (no high-agency: prefix) posts nothing, and never throws', async () => {
+    const r = seedRoutine({ kind: 'script', script_command: 'x', max_consecutive_failures: 1 })
+    const before = (getDb().prepare('SELECT COUNT(*) AS n FROM agent_chat_messages').get() as { n: number }).n
+    await expect(recordRoutineFailure(r.id, 'exit 7')).resolves.toMatchObject({ paused: true })
+    expect((getDb().prepare('SELECT COUNT(*) AS n FROM agent_chat_messages').get() as { n: number }).n).toBe(before)
+  })
+
+  it('a bot/workspace lookup failure never breaks auto-pause itself', async () => {
+    const r = seedRoutine({ kind: 'script', script_command: 'x', max_consecutive_failures: 1 })
+    getDb().prepare('UPDATE routines SET name = ? WHERE id = ?').run(`high-agency:dev-bot-${r.id}`, r.id)
+    const throwingDeps = {
+      installedChatBots: () => { throw new Error('agent files unreadable') },
+      personFor: () => null,
+    }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    try {
+      const res = await recordRoutineFailure(r.id, 'exit 7', throwingDeps)
+      expect(res).toMatchObject({ paused: true })
+      expect(load(r.id).enabled).toBe(0)
+      expect(warn.mock.calls.some(c => String(c[0]).includes('could not notify the owning bot'))).toBe(true)
+    } finally {
+      warn.mockRestore()
+    }
+  })
+
+  it('no installed bot matching the slug, or no qualifying person, posts nothing (not an error)', async () => {
+    const r = seedRoutine({ kind: 'script', script_command: 'x', max_consecutive_failures: 1 })
+    getDb().prepare('UPDATE routines SET name = ? WHERE id = ?').run(`high-agency:ghost-bot-${r.id}`, r.id)
+    const before = (getDb().prepare('SELECT COUNT(*) AS n FROM agent_chat_messages').get() as { n: number }).n
+    await recordRoutineFailure(r.id, 'exit 7', { installedChatBots: () => [{ slug: `dev-bot-${r.id}` }], personFor: () => null })
+    expect((getDb().prepare('SELECT COUNT(*) AS n FROM agent_chat_messages').get() as { n: number }).n).toBe(before)
   })
 })
 

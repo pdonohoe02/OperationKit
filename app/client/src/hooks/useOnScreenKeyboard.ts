@@ -47,6 +47,9 @@ export function summonsKeyboard(el: Element | null): boolean {
   return el instanceof HTMLElement && el.isContentEditable === true
 }
 
+/** Scale above this means the user (or browser) is zoomed in; never confuse zoom with a keyboard. */
+export const ZOOM_SCALE_EPSILON = 1.02
+
 export interface KeyboardFacts {
   touch: boolean
   /** A text field has focus. */
@@ -57,16 +60,32 @@ export interface KeyboardFacts {
   layoutHeight: number
   /** Visible height (`visualViewport.height`), or null when the API is missing. */
   visibleHeight: number | null
+  /** Visual viewport zoom scale (`visualViewport.scale`), defaults to 1. */
+  scale?: number
+  /** Whether the keyboard was already open on the previous read (smooths close animation after blur). */
+  wasOpen?: boolean
 }
 
 /** The one rule, kept pure so it can be tested without a browser. */
 export function deriveKeyboard(f: KeyboardFacts): OnScreenKeyboard {
   if (!f.touch) return CLOSED
-  const covered = f.visibleHeight !== null && f.layoutHeight - f.visibleHeight >= KEYBOARD_MIN_PX
+  const zoomed = (f.scale ?? 1) > ZOOM_SCALE_EPSILON
+  // Only treat a visualViewport height drop as the on-screen keyboard when a
+  // text field is focused (or the keyboard was already open and is animating
+  // closed while unzoomed). Otherwise Safari's dynamic toolbars or zoom
+  // rounding can shrink the shell and hide navigation when tapping buttons.
+  const canBeCovered = f.focused || (!!f.wasOpen && !zoomed)
+  const covered =
+    canBeCovered &&
+    f.visibleHeight !== null &&
+    f.visibleHeight > 0 &&
+    f.layoutHeight - f.visibleHeight >= KEYBOARD_MIN_PX
   return {
     touch: true,
     open: covered || (f.focused && !f.dismissed),
-    height: covered ? Math.round(f.visibleHeight as number) : null,
+    height: covered
+      ? Math.max(0, Math.min(Math.round(f.visibleHeight as number), Math.round(f.layoutHeight)))
+      : null,
   }
 }
 
@@ -90,13 +109,26 @@ function attach() {
 
   const read = () => {
     const focused = summonsKeyboard(document.activeElement)
+    const scale = vv?.scale || 1
     // A pinch-zoom also shrinks the visual viewport; scale puts it back in layout px.
-    const visibleHeight = vv ? vv.height * (vv.scale || 1) : null
-    const covered = visibleHeight !== null && window.innerHeight - visibleHeight >= KEYBOARD_MIN_PX
+    const visibleHeight = vv ? vv.height * scale : null
+    const covered =
+      (focused || (state.open && scale <= ZOOM_SCALE_EPSILON)) &&
+      visibleHeight !== null &&
+      visibleHeight > 0 &&
+      window.innerHeight - visibleHeight >= KEYBOARD_MIN_PX
     if (!focused) { dismissed = false; sawCovered = false }
     else if (covered) { sawCovered = true; dismissed = false }
     else if (sawCovered) dismissed = true
-    const next = deriveKeyboard({ touch: !!mq?.matches, focused, dismissed, layoutHeight: window.innerHeight, visibleHeight })
+    const next = deriveKeyboard({
+      touch: !!mq?.matches,
+      focused,
+      dismissed,
+      layoutHeight: window.innerHeight,
+      visibleHeight,
+      scale,
+      wasOpen: state.open,
+    })
     if (closeTimer) { clearTimeout(closeTimer); closeTimer = null }
     // Opening is immediate; closing waits a beat. Tapping Send can blur the
     // box, and chrome that springs back mid-tap moves the button from under
@@ -106,9 +138,11 @@ function attach() {
   }
 
   const onFocusIn = () => { dismissed = false; sawCovered = false; read() }
+  const onOrientationChange = () => { if (!summonsKeyboard(document.activeElement)) { dismissed = false; sawCovered = false }; read() }
   document.addEventListener('focusin', onFocusIn)
   document.addEventListener('focusout', read)
   window.addEventListener('resize', read)
+  window.addEventListener('orientationchange', onOrientationChange)
   vv?.addEventListener('resize', read)
   vv?.addEventListener('scroll', read)
   mq?.addEventListener?.('change', read)
@@ -117,6 +151,7 @@ function attach() {
     document.removeEventListener('focusin', onFocusIn)
     document.removeEventListener('focusout', read)
     window.removeEventListener('resize', read)
+    window.removeEventListener('orientationchange', onOrientationChange)
     vv?.removeEventListener('resize', read)
     vv?.removeEventListener('scroll', read)
     mq?.removeEventListener?.('change', read)

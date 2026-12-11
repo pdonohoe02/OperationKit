@@ -65,6 +65,10 @@ export interface BackendResult {
   slotLabel?: string
   /** obj 901395: seats this request was moved off before `slot` answered, in order. Empty/absent = first seat answered. */
   moved?: SeatAttempt[]
+  /** obj 902573: the model name the API actually answered with (e.g. a dated snapshot behind an alias), when the stream said. */
+  servedModel?: string | null
+  /** obj 902573: the Claude Code CLI version that ran the turn, from the stream's init event. */
+  cliVersion?: string | null
 }
 
 /** One seat a request tried and left (obj 901395). `label` is safe to show a person. */
@@ -213,6 +217,9 @@ interface StreamState {
   /** The CLI found no credential at all ("Not logged in · Please run /login"). */
   notLoggedIn: string | null
   ttftMs: number | null
+  /** obj 902573: model the API answered with / CLI version, read from stream events already received. */
+  servedModel: string | null
+  cliVersion: string | null
 }
 
 // "Not logged in · Please run /login" — the CLI started with NO credential: no
@@ -235,8 +242,17 @@ export function applyStreamLine(line: string, st: StreamState, startedAt: number
   } catch {
     return
   }
+  if (ev.type === 'system' && ev.subtype === 'init') {
+    if (typeof ev.claude_code_version === 'string') st.cliVersion = ev.claude_code_version
+    if (typeof ev.model === 'string' && !st.servedModel) st.servedModel = ev.model
+    return
+  }
   if (ev.type === 'stream_event') {
     const e = ev.event
+    if (e?.type === 'message_start' && typeof e.message?.model === 'string') {
+      st.servedModel = e.message.model
+      return
+    }
     if (e?.type === 'content_block_delta' && e.delta?.type === 'text_delta' && typeof e.delta.text === 'string') {
       if (st.ttftMs === null) st.ttftMs = Date.now() - startedAt
       st.sawDelta = true
@@ -290,7 +306,7 @@ export function applyStreamLine(line: string, st: StreamState, startedAt: number
 }
 
 function newState(): StreamState {
-  return { text: '', sawDelta: false, fallbackText: '', usage: null, stopReason: null, costUsd: 0, resultError: null, rateLimited: null, authFailed: null, notLoggedIn: null, ttftMs: null }
+  return { text: '', sawDelta: false, fallbackText: '', usage: null, stopReason: null, costUsd: 0, resultError: null, rateLimited: null, authFailed: null, notLoggedIn: null, ttftMs: null, servedModel: null, cliVersion: null }
 }
 
 /**
@@ -401,7 +417,7 @@ export function runClaudeTurn(
       settled = true
       clearTimeout(timer)
       req.signal?.removeEventListener('abort', onAbort)
-      resolve({ text: st.text, usage: st.usage, stopReason: st.stopReason, slot: account.id, costUsd: st.costUsd, ttftMs: st.ttftMs })
+      resolve({ text: st.text, usage: st.usage, stopReason: st.stopReason, slot: account.id, costUsd: st.costUsd, ttftMs: st.ttftMs, servedModel: st.servedModel, cliVersion: st.cliVersion })
     })
 
     proc.stdin.end(buildClaudeStdin(req.prompt, images))

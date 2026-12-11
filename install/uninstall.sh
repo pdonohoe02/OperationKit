@@ -70,6 +70,8 @@ fi
 
 step "Nightly backup job"
 if [ -f /etc/cron.d/operationkit-backup ]; then run rm -f /etc/cron.d/operationkit-backup; log "removed (re-install adds it back)"; else log "none"; fi
+# obj 902559: the read-only refresher of the Workflows page's server schedules.
+if [ -f /etc/cron.d/operationkit-host-schedules ]; then run rm -f /etc/cron.d/operationkit-host-schedules; log "removed the server-schedules refresher (re-install adds it back)"; fi
 
 if [ "$KEEP_DATA" -eq 0 ]; then
   step "Install folder $OK_DIR"

@@ -191,7 +191,7 @@ export function DecisionCard({
           onChange={(e) => onNoteChange(e.target.value)}
           placeholder="Add a note or the info it needs…"
           className={cn(
-            'w-full resize-y rounded-md border border-line-strong bg-field px-3 py-2 text-body-sm text-primary outline-none placeholder:text-tertiary',
+            'w-full resize-y rounded-md border border-line-strong bg-field px-3 py-2 text-lg text-primary outline-none placeholder:text-tertiary sm:text-body-sm',
             'focus-visible:border-accent-focus focus-visible:ring-2 focus-visible:ring-accent-focus/25',
           )}
         />

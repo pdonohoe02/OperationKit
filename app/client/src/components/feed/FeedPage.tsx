@@ -3,12 +3,14 @@ import { Link, Navigate, useLocation, useNavigate, useSearchParams } from 'react
 import { CheckCircle2, Repeat } from 'lucide-react'
 import { useAuth } from '../../context/AuthContext'
 import { api } from '../../lib/api'
-import { FEED_LOOP_PARAM, loopRoute } from '../../lib/routes'
+import { FEED_ASKED_PARAM, FEED_BOT_PARAM, FEED_LOOP_PARAM, NEEDS_YOU_ROUTE, loopRoute } from '../../lib/routes'
 import { Alert, Button, EmptyState, LoopFeedItem, PageContainer, PageHeader, SectionLabel, Select, Skeleton, StatusChip, cn } from '../ui'
 import { ago } from '../agent-chat/BotLiveStatus'
 import type { AgentsResponse } from '../agent-chat/types'
 import { singleWorkspace } from '../loops/loops-api'
 import { requestersOf } from '../loops/loop-view'
+import { LoopBulkCloseBar, LoopCloseControls, useLoopCloseSelection } from '../loops/closeLoops'
+import { LOOP_FYI_LABEL } from '../../../../shared/loops'
 import {
   canObserve,
   useLoadMoreSentinel,
@@ -17,10 +19,12 @@ import {
   type FeedGroup,
   type PinnedFeedItem,
 } from './feed-api'
-import { FEED_CHIP, FEED_GROUP_LABEL, cardsText, feedMeta, pinnedAsk, pinnedSummary } from './feed-view'
+import { FEED_CHIP, FEED_GROUP_LABEL, cardsText, feedMeta, outsideDecisionsText, pinnedAsk, pinnedSummary, rowDecisionsText, unstickNote } from './feed-view'
+import { UnstickButton } from '../loop-page/UnstickButton'
 import { useDrillIn, useFoldTwoPane } from '../../lib/foldLayout'
 import { LoopPage } from '../loop-page/LoopPage'
 import { InlineDecisionList } from '../decisions/InlineDecision'
+import { useAnsweredDecisionIds } from '../decisions/needsYouStore'
 
 /* The Feed (obj 902316, Calm redesign 8/9; Operator, 2026-12-05): a top-level page
    that is just loops. It replaced the old org-wide Loops list (/loops now
@@ -36,6 +40,11 @@ import { InlineDecisionList } from '../decisions/InlineDecision'
    scrolls into view (IntersectionObserver), never everything at once. Filters:
    owner bot, who asked, Mine. Gated by settings.loops_enabled like every loops
    surface: while it is off the page says so and asks for nothing else.
+
+   obj 902670: the Needs you badge counts every open decision, the Feed only
+   lists loops. So a line over the list says how many of the badge's decisions
+   no loop row shows ("7 decisions are not on an open loop") and opens Needs
+   you. Loop rows + that line = the badge; with none the line is absent.
 
    Drill-in (obj 902414, the same pattern as Bots and Needs you, obj 902375):
    below 1280px (phone, Surface Duo single or opened flat, tablets) picking a
@@ -98,7 +107,7 @@ function PinnedLoopRow({ loop, botName, onReview, onOpen, selected = false }: {
         </p>
         <p data-testid="feed-pinned-ask" className="truncate text-body-sm text-sig-needs-text">{pinnedAsk(loop)}</p>
         <p className="mt-0.5 truncate text-caption text-tertiary">
-          {[botName, cardsText(loop.card_counts.total), ago(when)].filter(Boolean).join(' · ')}
+          {[botName, cardsText(loop.card_counts.total), rowDecisionsText(loop.open_decisions), ago(when)].filter(Boolean).join(' · ')}
         </p>
       </div>
       <div className="flex shrink-0 items-center gap-2">
@@ -148,9 +157,25 @@ export function FeedPage({ workspace }: { workspace?: string } = {}) {
   const { user } = useAuth()
   const navigate = useNavigate()
   const ws = singleWorkspace(workspace)
-  const [ownerBot, setOwnerBot] = useState<string>(ANY)
-  const [requester, setRequester] = useState<string>(ANY)
-  const [mine, setMine] = useState(false)
+  // The filters live in the URL (obj 902675: `/feed?bot=<slug>&asked=me|<user id>`), so a loop
+  // page's "Back to Feed" and the browser's Back both return to the list as it was filtered.
+  const location = useLocation()
+  const [params, setParams] = useSearchParams()
+  const ownerBot = params.get(FEED_BOT_PARAM) || ANY
+  const asked = params.get(FEED_ASKED_PARAM) ?? ''
+  const mine = asked === 'me'
+  const requester = /^\d+$/.test(asked) ? asked : ANY
+  const setFilters = useCallback((next: { bot?: string; asked?: string }) => {
+    setParams(p => {
+      const q = new URLSearchParams(p)
+      for (const [key, value] of [[FEED_BOT_PARAM, next.bot], [FEED_ASKED_PARAM, next.asked]] as const) {
+        if (value === undefined) continue
+        if (value === ANY || value === '') q.delete(key)
+        else q.set(key, value)
+      }
+      return q
+    }, { replace: true })
+  }, [setParams])
   const [bots, setBots] = useState<Map<string, BotName>>(new Map())
 
   useEffect(() => {
@@ -198,6 +223,9 @@ export function FeedPage({ workspace }: { workspace?: string } = {}) {
   const sentinel = useLoadMoreSentinel(feed.loadMore, observe && feed.hasMore && !feed.loadingMore && !feed.moreError, feed.loops.length)
 
   const off = enabled === false || feed.disabled
+  // Decisions on the badge that no loop row shows; one answered in this tab leaves at once, like the badge.
+  const answeredIds = useAnsweredDecisionIds()
+  const outsideText = outsideDecisionsText(feed.outsideDecisionIds.filter(id => !answeredIds.has(id)).length)
   const filtered = ownerBot !== ANY || requester !== ANY || mine
   const firstLoad = feed.loading && feed.loops.length === 0 && feed.pinned.length === 0
   const empty = !feed.loading && !feed.error && feed.loops.length === 0 && feed.pinned.length === 0
@@ -209,8 +237,6 @@ export function FeedPage({ workspace }: { workspace?: string } = {}) {
   const twoPane = useFoldTwoPane() && !drill
 
   // ── the open loop lives in the URL (drill-in) ──────────────────────────
-  const location = useLocation()
-  const [params, setParams] = useSearchParams()
   const linked = feedLoopParam(params)
   const openId = typeof linked === 'number' ? linked : null
   // Opened from the list on this page: Back pops that history entry, so the
@@ -267,7 +293,8 @@ export function FeedPage({ workspace }: { workspace?: string } = {}) {
   const [paneId, setPaneId] = useState<number | null>(null)
   const firstId = feed.pinned[0]?.id ?? feed.loops[0]?.id ?? null
   const shownId = twoPane ? (paneId ?? openId ?? firstId) : detailOpen ? openId : null
-  const show = (id: number) => (drill ? openLoop(id) : twoPane ? setPaneId(id) : navigate(loopRoute(id)))
+  // On its own page the loop remembers this list's filters, so its "Back to Feed" brings them back.
+  const show = (id: number) => (drill ? openLoop(id) : twoPane ? setPaneId(id) : navigate(loopRoute(id), { state: { feedSearch: location.search } }))
 
   const open = (id: number) => (e: MouseEvent) => {
     if (!plainClick(e)) return
@@ -275,12 +302,16 @@ export function FeedPage({ workspace }: { workspace?: string } = {}) {
     show(id)
   }
 
+  // obj 902832: one-click and bulk Close for loops this person may close.
+  const closeSel = useLoopCloseSelection()
+  const closableIds = feed.loops.filter(l => l.can_close && l.display_status === 'review').map(l => l.id)
+
   let lastGroup: FeedGroup | null = null
 
   const list = (
     <PageContainer>
       <PageHeader
-        title="Feed"
+        title="Loops"
         description="Every loop you can see. Decisions first, then the most recent work, closed loops last."
       />
       {notice && (
@@ -302,11 +333,11 @@ export function FeedPage({ workspace }: { workspace?: string } = {}) {
       ) : (
         <div className="flex flex-col gap-6">
           <div className="flex flex-wrap items-center gap-2" data-testid="feed-filters">
-            <Select aria-label="Owner bot" value={ownerBot} onChange={setOwnerBot} options={ownerOptions} className="min-w-0 flex-1 basis-0 sm:w-48 sm:flex-none sm:basis-auto" />
+            <Select aria-label="Owner bot" value={ownerBot} onChange={v => setFilters({ bot: v })} options={ownerOptions} className="min-w-0 flex-1 basis-0 sm:w-48 sm:flex-none sm:basis-auto" />
             <Select
               aria-label="Asked by"
               value={mine ? ANY : requester}
-              onChange={v => { setMine(false); setRequester(v) }}
+              onChange={v => setFilters({ asked: v })}
               options={requesterOptions}
               className="min-w-0 flex-1 basis-0 sm:w-44 sm:flex-none sm:basis-auto"
             />
@@ -314,17 +345,28 @@ export function FeedPage({ workspace }: { workspace?: string } = {}) {
               variant="secondary"
               size="sm"
               aria-pressed={mine}
-              onClick={() => { setMine(m => !m); setRequester(ANY) }}
+              onClick={() => setFilters({ asked: mine ? ANY : 'me' })}
               className={mine ? 'border-accent-solid bg-accent-tint text-accent-text' : undefined}
             >
               Mine
             </Button>
             {filtered && (
-              <Button variant="ghost" size="sm" onClick={() => { setOwnerBot(ANY); setRequester(ANY); setMine(false) }}>
+              <Button variant="ghost" size="sm" onClick={() => setFilters({ bot: ANY, asked: ANY })}>
                 Clear filters
               </Button>
             )}
           </div>
+
+          {outsideText && (
+            <Link
+              to={NEEDS_YOU_ROUTE}
+              data-testid="feed-outside-decisions"
+              className="flex items-center gap-2.5 rounded-lg border border-line-default bg-raised px-3 py-2.5 text-body-sm text-sig-needs-text hover:bg-hover focus-visible:bg-hover focus-visible:outline-none"
+            >
+              <span className="min-w-0 flex-1">{outsideText}</span>
+              <span className="shrink-0 text-label text-secondary">Open Needs you</span>
+            </Link>
+          )}
 
           {feed.error && feed.loops.length === 0 && feed.pinned.length === 0 ? (
             <Alert tone="alarm" data-testid="feed-error" action={<Button size="sm" onClick={feed.reload}>Try again</Button>}>
@@ -368,16 +410,27 @@ export function FeedPage({ workspace }: { workspace?: string } = {}) {
 
               {feed.loops.length > 0 && (
                 <Section testId="feed-list" heading={<h2 className="text-heading text-primary">Recent work</h2>}>
+                  <LoopBulkCloseBar ids={closableIds} sel={closeSel} />
                   <ul data-testid="feed-loops">
                     {feed.loops.map(l => {
                       const heading = l.group !== lastGroup ? FEED_GROUP_LABEL[l.group] : null
                       lastGroup = l.group
                       const chip = FEED_CHIP[l.display_status]
+                      const reviewGroupCount = heading && l.group === 'review' ? feed.loops.filter(x => x.group === 'review').length : 0
                       return (
                         <Fragment key={l.id}>
                           {heading && (
-                            <li data-testid="feed-group" data-group={l.group} className="border-b border-line-default bg-sidebar px-3 pb-1.5 pt-3 first:rounded-t-lg">
+                            <li data-testid="feed-group" data-group={l.group} className="flex items-center gap-2 border-b border-line-default bg-sidebar px-3 pb-1.5 pt-3 first:rounded-t-lg">
                               <SectionLabel>{heading}</SectionLabel>
+                              {reviewGroupCount > 0 && (
+                                <span
+                                  data-testid="feed-ready-count"
+                                  data-tone="review"
+                                  className="inline-grid h-5 min-w-5 place-items-center rounded-pill bg-sig-review-tint px-1.5 text-caption font-medium tabular text-sig-review-text"
+                                >
+                                  {reviewGroupCount}
+                                </span>
+                              )}
                             </li>
                           )}
                           <li
@@ -391,11 +444,24 @@ export function FeedPage({ workspace }: { workspace?: string } = {}) {
                               title={l.title}
                               goal={l.goal}
                               tone={chip.tone}
-                              statusLabel={chip.label}
+                              statusLabel={l.completion_kind === 'fyi' ? LOOP_FYI_LABEL : chip.label}
                               meta={feedMeta(l, botName(l.owner_bot))}
                               href={loopRoute(l.id)}
                               onOpen={open(l.id)}
                             />
+                            {/* obj 902669: a Stuck row can be handed to its owner bot from the list. */}
+                            {unstickNote(l, botName(l.owner_bot)) && (
+                              <div data-testid="feed-unstick" className="flex items-center gap-3 border-t border-line-default px-1 py-2 sm:px-3">
+                                <p className="min-w-0 flex-1 text-caption text-secondary [overflow-wrap:anywhere]">{unstickNote(l, botName(l.owner_bot))}</p>
+                                <UnstickButton loopId={l.id} loopRef={l.ref} label={l.needs_person_reason ? 'Try Unstick again' : 'Unstick'} size="sm" className="shrink-0" />
+                              </div>
+                            )}
+                            {/* obj 902832: a loop that is ready to close can be closed from the list, with Undo. */}
+                            {l.can_close && l.display_status === 'review' && (
+                              <div data-testid="feed-close" className="flex items-center justify-end gap-3 border-t border-line-default px-1 py-2 sm:px-3">
+                                <LoopCloseControls loop={l} sel={closeSel} />
+                              </div>
+                            )}
                           </li>
                         </Fragment>
                       )

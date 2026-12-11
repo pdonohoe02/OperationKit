@@ -23,6 +23,8 @@ export interface BotAccessState {
   policy: Record<string, BotAccessEntry>
   /** Seat + server-only names: bots can never use these. */
   blockedKeys: Set<string>
+  /** `settings.session_secret_access` (obj 902603); null when the server does not say (older server). */
+  brokerEnabled: boolean | null
 }
 
 export const BOT_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD'] as const
@@ -34,7 +36,8 @@ export async function loadBotAccess(): Promise<BotAccessState> {
   const policy = r.policy && typeof r.policy === 'object' && !Array.isArray(r.policy) ? (r.policy as Record<string, BotAccessEntry>) : {}
   const source = r.source === 'settings' || r.source === 'env' ? r.source : 'none'
   const blocked = Array.isArray(r.blocked_keys) ? (r.blocked_keys as unknown[]).filter((k): k is string => typeof k === 'string') : []
-  return { source, policy, blockedKeys: new Set(blocked) }
+  const brokerEnabled = typeof r.broker_enabled === 'boolean' ? r.broker_enabled : null
+  return { source, policy, blockedKeys: new Set(blocked), brokerEnabled }
 }
 
 export function saveBotAccess(name: string, entry: BotAccessEntry): Promise<{ name: string; entry: BotAccessEntry | null }> {

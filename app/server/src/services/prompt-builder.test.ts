@@ -204,6 +204,11 @@ describe('buildPrompt — acting-user identity', () => {
     expect(prompt).toContain('USER_GOOGLE_EMAIL')
     expect(prompt).toContain('GOOGLE_WORKSPACE_CONNECTION=absent')
     expect(prompt).toContain('CC_ACTING_USER_ID')
+    // obj 902591: the exact brokered Google tools + the no-workaround rule.
+    expect(prompt).toContain('`docs_create`')
+    expect(prompt).toContain('`calendar_create_event`')
+    expect(prompt).toContain('Do NOT tell the user you lack Google access')
+    expect(prompt).toContain('GOOGLE_WORKSPACE_ABSENT_REASON')
   })
 })
 

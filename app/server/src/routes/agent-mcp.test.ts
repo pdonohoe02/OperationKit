@@ -620,7 +620,7 @@ describe('board tools through a named agent key', () => {
     expect(list.data.agents).toEqual([
       expect.objectContaining({ slug: 'librarian', name: 'Librarian', knowledge_folders: ['team'], tools: ['search', 'read_file'] }),
       // The built-in setup agent ships with every install (obj 900556).
-      expect.objectContaining({ slug: 'kb-setup', name: 'Knowledge Base Setup', knowledge_folders: [], tools: [] }),
+      expect.objectContaining({ slug: 'kb-setup', name: 'Knowledge Base Setup', knowledge_folders: [], tools: ['web_fetch', 'web_search', 'card_browser'] }),
       // ...and so does the Operation Kit Dev bot (obj 900672).
       expect.objectContaining({ slug: 'operation-kit-dev', name: 'Operation Kit Dev' }),
     ])

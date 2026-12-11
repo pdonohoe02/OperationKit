@@ -183,6 +183,8 @@ export const BOARD_TOOLS: McpTool[] = [
         // obj 900625: who/what last started it ('queue_autostart' = the queue auto-starter).
         last_start_reason: p.last_start_reason ?? null,
         last_start_at: p.last_start_at ?? null,
+        // obj 902605: why the last run stopped early (oom / time_limit / budget / usage_limit / crash / startup_failure / no_output).
+        end_reason: p.end_reason ?? null,
         queue_autostart: p.queue_autostart ?? null,
         // obj 719065: what the card is blocked on — relay with fulfill_secret_request.
         secret_requests: p.secret_requests ?? [],
@@ -193,25 +195,32 @@ export const BOARD_TOOLS: McpTool[] = [
     name: 'get_output',
     access: 'read',
     scope: 'board:read',
-    description: 'Read a card thread. view=recent (default) returns the last `limit` messages with tool payloads stripped; view=timeline returns the collapsed summary/question/divider segments — the cheapest way to see what a worker concluded.',
+    description: 'Read a card thread. view=recent (default) returns the last `limit` messages with tool payloads stripped; view=timeline returns the collapsed summary/question/divider segments — the cheapest way to see what a worker concluded. session_id reads ONE earlier run (list them with view=sessions: each run with its end reason).',
     inputSchema: {
       type: 'object',
       required: ['id'],
       properties: {
         id: ID_SCHEMA,
-        view: { type: 'string', enum: ['recent', 'timeline'] },
+        view: { type: 'string', enum: ['recent', 'timeline', 'sessions'] },
+        session_id: { type: 'string', description: 'One run of the card (from view=sessions). Default: every run, concatenated.' },
         limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Default 20' },
       },
     },
     run: async (a, rest) => {
       const id = idArg(a)
       const limit = limitArg(a, 20, 100)
+      if (a.view === 'sessions') {
+        const r = await rest('GET', `/api/objectives/${id}/sessions`)
+        return { sessions: (r.sessions ?? []).slice(-limit) }
+      }
+      const sid = strArg(a, 'session_id')
+      const sidQs = sid ? `&session_id=${encodeURIComponent(sid)}` : ''
       if (a.view === 'timeline') {
-        const t = await rest('GET', `/api/objectives/${id}/output?view=timeline`)
+        const t = await rest('GET', `/api/objectives/${id}/output?view=timeline${sidQs}`)
         const segs: Record<string, unknown>[] = (t.segments ?? []).filter((s: Record<string, unknown>) => s.type !== 'actions')
         return { status: t.status, total: t.total, segments: segs.slice(-limit).map(s => compact(s, 1500)) }
       }
-      const o = await rest('GET', `/api/objectives/${id}/output?limit=${limit}`)
+      const o = await rest('GET', `/api/objectives/${id}/output?limit=${limit}${sidQs}`)
       const messages = (o.messages ?? []).map((m: Record<string, unknown>) =>
         compact({ type: m.type, tool: m.toolName, text: m.text, timestamp: m.timestamp }, 1500))
       return { status: o.status, total: o.total, truncated: !!o.truncated, messages }

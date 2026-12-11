@@ -38,6 +38,13 @@ vi.mock('./session-intel-pipeline.js', () => ({ queueExtraction: vi.fn() }))
 // recorded by exact name so "cancel stops only the card's own worker" is a
 // checkable assertion rather than a hope.
 const killedTmux: string[] = []
+// obj 902840: the dead branch now retries a first no-output death once with the
+// same session. Record that resume instead of spawning a CLI.
+const resumedSessions: string[] = []
+vi.mock('./session-followup.js', async (orig) => ({
+  ...(await (orig() as Promise<Record<string, unknown>>)),
+  sendFollowUpHeld: (sessionId: string) => { resumedSessions.push(sessionId); return sessionId },
+}))
 vi.mock('./session-control.js', async (orig) => {
   const actual = await (orig() as Promise<Record<string, unknown>>)
   return {
@@ -381,9 +388,10 @@ describe('dead-branch recovery teardown releases only owned resources, exactly o
     writeNoOutputTranscript(own.sessionId)
     writeNoOutputTranscript(neighbour.sessionId)
 
-    // Death 1 is below the bound: the existing respawn machinery owns it, so
-    // there must be NO teardown and NO kill yet.
-    expect(await handleDeadSessionOutcome(cardRow(own.id))).toBe(false)
+    // Death 1 is below the bound: one automatic retry with the same session
+    // (obj 902840), so there must be NO teardown and NO kill yet.
+    expect(await handleDeadSessionOutcome(cardRow(own.id))).toBe(true)
+    expect(resumedSessions).toContain(own.sessionId)
     expect(killedTmux).toEqual([])
     expect(teardownRows(own.id)).toHaveLength(0)
     expect(getAttempts(getDb(), own.id, 'noop_respawn')).toBe(1)
@@ -425,7 +433,7 @@ describe('dead-branch recovery teardown releases only owned resources, exactly o
     const neighbour = seedLeasedWorker()
     writeNoOutputTranscript(own.sessionId)
 
-    expect(await handleDeadSessionOutcome(cardRow(own.id))).toBe(false) // attempt 1
+    expect(await handleDeadSessionOutcome(cardRow(own.id))).toBe(true) // attempt 1: retried
 
     // The restart, as it really happens: every module-level Map is reconstructed
     // empty by a redeploy. Nothing that follows may depend on one.
@@ -464,7 +472,7 @@ describe('dead-branch recovery teardown releases only owned resources, exactly o
   it('retry accounting stays BOUNDED: a respawned session never refills the budget', async () => {
     const own = seedLeasedWorker()
     writeNoOutputTranscript(own.sessionId)
-    expect(await handleDeadSessionOutcome(cardRow(own.id))).toBe(false) // attempt 1
+    expect(await handleDeadSessionOutcome(cardRow(own.id))).toBe(true) // attempt 1: retried
     expect(await handleDeadSessionOutcome(cardRow(own.id))).toBe(true)  // attempt 2 → bound
 
     // A respawn gives the card a NEW session id. The attempt counter is keyed on

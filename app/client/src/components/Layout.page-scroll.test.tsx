@@ -76,12 +76,15 @@ describe('Layout + PageContainer — single page scroll (obj 900680)', () => {
     for (const h of headers) expect(h.className).toMatch(/(^|\s)sticky top-0(\s|$)/)
   })
 
-  it('default (board) keeps the fixed-height shell with one inner scroller', () => {
+  it('default (board) keeps the fixed-height shell with one inner scroller and never creates a horizontal scroll container (obj 902702)', () => {
     mount(false)
     const shell = host.querySelector('[data-scroll-mode]') as HTMLElement
     expect(shell.dataset.scrollMode).toBe('container')
     expect(shell.className).toContain('h-full')
-    expect(host.querySelector('main')!.className).toContain('overflow-hidden')
+    expect(shell.className).toContain('overflow-x-clip')
+    expect(shell.className).not.toContain('overflow-x-hidden')
+    expect(host.querySelector('main')!.className).toContain('overflow-clip')
+    expect(host.querySelector('main')!.className).not.toContain('overflow-hidden')
     expect(host.querySelector('.overflow-y-auto')).not.toBeNull()
     for (const h of Array.from(host.querySelectorAll('header'))) expect(h.className).not.toContain('sticky')
   })

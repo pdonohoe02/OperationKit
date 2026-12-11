@@ -72,7 +72,7 @@ export function CommandPalette({ open, onClose, items, onOpenCard }: CommandPale
             data-autofocus=""
             aria-label="Jump to a page"
             placeholder="Jump to a page or card #…"
-            className="min-w-0 flex-1 bg-transparent text-base text-fg-0 placeholder-fg-3 outline-none"
+            className="min-w-0 flex-1 bg-transparent text-lg text-fg-0 placeholder-fg-3 outline-none sm:text-base"
           />
           <kbd className="font-sans text-xs text-fg-3">Esc</kbd>
         </div>
@@ -85,7 +85,7 @@ export function CommandPalette({ open, onClose, items, onOpenCard }: CommandPale
             className="py-6"
           />
         </CommandEmpty>
-        <CommandList className="max-h-[40vh] overflow-y-auto py-1">
+        <CommandList className="max-h-[40dvh] overflow-y-auto py-1">
           {cardId !== null && (
             <CommandItem
               key={OPEN_CARD_VALUE}

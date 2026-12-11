@@ -18,6 +18,7 @@ import { sessionFileWorkspace, sessionOrRequireAuth } from '../middleware/sessio
 import { getUserWorkspaces, userHasWorkspace } from '../middleware/workspace.js'
 import { getDb } from '../db/index.js'
 import { isApiKey } from '../lib/api-keys.js'
+import { isOAuthAccessToken } from '../lib/mcp-oauth.js'
 import {
   buildScope,
   getMaxDownloadBytes,
@@ -244,7 +245,7 @@ function auditDownload(
 ): void {
   const header = req.headers.authorization
   const bearer = header?.startsWith('Bearer ') ? header.slice(7).trim() : ''
-  const viaKey = isApiKey(bearer)
+  const viaKey = isApiKey(bearer) || isOAuthAccessToken(bearer)
   const session = req.sessionFile
   const metadata = {
     objective_id: session?.objectiveId ?? null,

@@ -10,6 +10,7 @@ import { initDb, getDb, takeBootAlerts } from './db/index.js'
 import { publishBootAlerts } from './services/boot-alerts.js'
 import { initWebSocket } from './ws/index.js'
 import { startPoller } from './services/state-poller.js'
+import { fixLegacyRepoPaths } from './services/repo-paths.js'
 import { logPreviewSpoolHealth } from './services/preview-spool.js'
 import authRouter from './routes/auth.js'
 import brandingRouter, { renderBrandedIndex } from './routes/branding.js'
@@ -24,6 +25,7 @@ import objectivesRouter from './routes/objectives.js'
 import boardTriageRouter from './routes/board-triage.js'
 import needsSecretRouter from './routes/objective-needs-secret.js'
 import decisionsRouter from './routes/decisions.js'
+import accessNeedsRouter from './routes/access-needs.js'
 import sessionsRouter from './routes/sessions.js'
 import secretUploadRouter from './routes/secret-upload.js'
 import objectivesSearchRouter from './routes/objectives-search.js'
@@ -38,11 +40,12 @@ import cardBrowserSessionRouter from './routes/card-browser-session.js'
 import secretsBrokerRouter from './routes/secrets-broker.js'
 import sessionBrokerRouter from './routes/session-broker.js'
 import agentMcpRouter from './routes/agent-mcp.js'
+import { createMcpOAuthRouter } from './routes/mcp-oauth.js'
+import mcpOAuthConsentRouter from './routes/mcp-oauth-consent.js'
 import briefingRouter from './routes/briefing.js'
 import systemRouter from './routes/system.js'
 import webhooksRouter from './routes/webhooks.js'
 import productionIntakeRouter from './routes/production-intake.js'
-import { linearWebhookRouter, linearIntakeRouter } from './routes/linear-intake.js'
 import costsRouter from './routes/costs.js'
 import adminRouter from './routes/admin.js'
 import n8nRouter from './routes/n8n.js'
@@ -52,6 +55,7 @@ import internalVaultRouter from './routes/internal-vault.js'
 import alertsRouter from './routes/alerts.js'
 import internalRoutinesRouter from './routes/internal-routines.js'
 import internalSupervisorRouter from './routes/internal-supervisor.js'
+import internalDeliveryLoopRouter from './routes/internal-delivery-loop.js'
 import internalAiReviewRouter from './routes/internal-ai-review.js'
 import internalPostHogHotOwnerRouter from './routes/internal-posthog-hot-owner.js'
 import starterPacksRouter, { internalStarterPacksRouter } from './routes/starter-packs.js'
@@ -79,8 +83,10 @@ import granolaContentRouter from './routes/granola-content.js'
 import meetingQueueRouter from './routes/meeting-queue.js'
 import { reviewsRouter, internalReviewsRouter } from './routes/reviews.js'
 import { correctionsRouter } from './routes/corrections.js'
+import { objectiveGoogleAccessRouter } from './routes/objective-google-access.js'
 import testCredentialsRouter, { internalTestCredentialsRouter } from './routes/test-credentials.js'
 import modelsRouter from './routes/models.js'
+import goldenRouter from './routes/golden.js'
 import { startModelRefreshScheduler } from './services/model-refresh.js'
 import githubWebhookRouter from './routes/github-webhook.js'
 import changelogRouter, { internalChangelogRouter } from './routes/changelog.js'
@@ -125,19 +131,25 @@ import { notifyBotMessage } from './services/agent-chat/sidebar-live.js'
 import { recoverInterruptedTurns } from './services/agent-chat/long-turns.js'
 import { startFollowupDelivery } from './services/agent-chat/followup-wake.js'
 import { startDevOpsTicks } from './services/dev-ops/tick.js'
+import { startOssSyncWatch } from './services/oss-sync-watch/tick.js'
 import { startBotJournalRollHook } from './services/agent-chat/bot-memory-hook.js'
 import { startChatDeployReconciler } from './services/agent-chat/chat-deploy-report.js'
+import { startCardBrowserHealthTimer } from './services/card-browser-health.js'
 import { startMemoryIngest } from './services/memory-log/ingest/tick.js'
 import { startLoopSweep } from './services/loops/sweep-host.js'
 import { startMemoryConsolidate } from './services/memory-log/consolidate.js'
 import { startMemoryRetention } from './services/memory-log/retention.js'
 
 import { startStandingMergeSweeper } from './services/standing-merge.js'
+import { startDeliveryLoopSweeper } from './services/delivery-loop/sweep.js'
 import { startHighAgencySupervisor } from './services/high-agency-supervisor-scheduler.js'
 import { seedExistingBotsOnce } from './services/agent-chat/bot-workspaces.js'
+import { backfillexampleBotSecretAccessOnce } from './services/agent-chat/bot-secret-access.js'
 import { listAgents } from './services/agent-chat/engine.js'
 import { startFlowEngine } from './services/flow-engine.js'
 import { startCanaryHarnessScheduler } from './services/canary-harness.js'
+import { startGoldenScheduler } from './services/golden-eval/scheduler.js'
+import { hostGoldenDeps } from './services/golden-eval/host-deps.js'
 import { startKitchenLoop } from './services/kitchen-loop.js'
 import { startPostHogHotOwnerScheduler } from './services/posthog-hot-owner-scheduler.js'
 import { startCiFeedbackBridge } from './services/ci-feedback-bridge.js'
@@ -154,6 +166,7 @@ import { resolveCorsOrigins } from './lib/install-defaults.js'
 import { startN8nWatchdog } from './services/n8n-watchdog.js'
 import { startSlotHealthCheck } from './services/account-health-check.js'
 import { startDiskWatchdog } from './services/disk-watchdog.js'
+import { startHostDiskTick } from './services/host-disk-cleanup.js'
 import { startPreviewHealthWatchdog } from './services/preview-health-watchdog.js'
 import { startWorktreeReaper } from './services/worktree-reaper.js'
 import { startContactbookSibling } from './services/contactbook-supervisor.js'
@@ -215,6 +228,8 @@ import { reconcileFromHistory, enqueueSession } from './services/account-router.
 import { shouldRefusePrimaryBind } from './services/primary-server-guard.js'
 import { detectScratchInstance } from './services/scratch-instance.js'
 import { startDecisionCardEndHook } from './services/decision-card-end.js'
+import { runDecisionCleanupOnce } from './services/decision-cleanup.js'
+import { startRoutineRunCloseout } from './services/routine-run-closeout.js'
 import { setBriefingModel } from './services/decision-autobrief.js'
 import { extractUsageForSessionId, setQueueDrainCallback } from './services/session-manager.js'
 import { internalApiHeaders } from './lib/internal-api-headers.js'
@@ -257,6 +272,12 @@ app.disable('x-powered-by')
 
 // Middleware
 app.use(securityHeaders)
+// obj 900912: OAuth 2.1 for /api/mcp — the PUBLIC half (well-known metadata,
+// dynamic client registration, token, revocation). A hosted agent calls these
+// server-to-server with no cookie, so they sit before the credentialed CORS /
+// cookie / CSRF stack with their own open CORS and rate limit. The consent
+// screen is /oauth/authorize in the SPA, behind the normal login.
+app.use(createMcpOAuthRouter())
 // obj 900803: no built-in domain. CORS_ORIGINS env → settings → this install's
 // own public URL (CC_PUBLIC_URL / APP_BASE_URL / OK_DOMAIN) + local dev origins.
 const corsOrigins = resolveCorsOrigins()
@@ -270,8 +291,6 @@ app.use(cors({
 // It sits ahead of the global /api budget below, so it gets its own limiter
 // (same rule: per source IP here, since GitHub sends no credential; obj 900855).
 app.use('/api/webhooks/github', createApiRateLimiter(), express.raw({ type: '*/*', limit: '5mb' }), githubWebhookRouter)
-// Linear intake (issue 21): same reason as GitHub, the signature covers the raw body.
-app.use('/api/webhooks/linear', createApiRateLimiter(), express.raw({ type: '*/*', limit: '1mb' }), linearWebhookRouter)
 // Agent-chat messages carry pasted screenshots as base64 (obj 900157), which a
 // 2mb body cap rejects before the route ever sees it. Mounted BEFORE the global
 // parser; express.json then no-ops for this path (req._body already set). The
@@ -302,6 +321,7 @@ app.use('/api/secret-upload', secretUploadRouter)  // obj 719065: one-time write
 app.use('/api/objectives', needsSecretRouter)  // obj 718944: /:id/needs-secret — before objectivesRouter so a worker's CC_SESSION_TOKEN reaches it (objectivesRouter requires a login)
 app.use('/api/objectives', objectivesRouter)
 app.use('/api/sessions', sessionsRouter)  // obj 901867: Running work — a person's sessions in ONE workspace (read-only)
+app.use('/api/access-needs', accessNeedsRouter)  // obj 902654: Connect / Grant access buttons on decisions, cards and the Needs access list
 app.use('/api/decisions', decisionsRouter)  // obj 901059: decision briefings, Q&A threads, outcome, learning log (worker CC_SESSION_TOKEN or login)
 app.use('/api/loops', loopsRouter)  // obj 902218: loops (bot-owned projects a person signs off): feed, summary, detail, owner-bot writes, browser-only close; off until settings.loops_enabled='1'
 app.use('/api/board-triage', boardTriageRouter)  // Needs You bulk triage: people in the browser only, audited per batch + per card (obj 900869)
@@ -315,12 +335,12 @@ app.use('/api/memory', memoryRouter)  // read-only event-log search: FTS + read 
 app.use('/api/card-browser', cardBrowserSessionRouter)  // POST /session: a card's browser gets a short-lived, read-only sign-in to the public site (CC_SESSION_TOKEN only; obj 901106)
 app.use('/api/secrets-broker', secretsBrokerRouter)  // use-without-reveal: list secret names + host-allowlisted HTTPS proxy (obj 715532)
 app.use('/api/session-broker', sessionBrokerRouter)  // card sessions reach GitHub / Google / workspace MCP without holding the credential (obj 901743)
+app.use('/api/oauth', mcpOAuthConsentRouter)  // obj 900912: MCP OAuth consent decision + Settings → API & MCP → Connected apps (cookie session only)
 app.use('/api', agentMcpRouter)  // POST /api/mcp — unified MCP server: knowledge (obj 716490) + board control (obj 714092/718417); tools forward to the REST routes over loopback
 app.use('/api/briefing', briefingRouter)  // /api/briefing/briefing — board briefing for the Agent API/MCP (the assistant chat itself was removed, obj 720115)
 app.use('/api/system', systemRouter)  // /api/system/disk — host-disk state for the dashboard low-disk banner (auth)
 app.use('/api/webhooks', webhooksRouter)  // /api/webhooks/uptimerobot
 app.use('/api/production-intake', productionIntakeRouter)  // obj 901771: production signal → bug card (intake token / pasted report); never merges or deploys
-app.use('/api/linear-intake', linearIntakeRouter)  // issue 21: Linear team → workspace routes (admin); the webhook itself is mounted raw above
 app.use('/api/admin', adminRouter)  // /api/admin/accounts, /system, /agents, /dream-cycle, etc.
 app.use('/api/n8n', n8nRouter)      // n8n watchdog: /health, /refresh, /restart
 app.use('/api/projects', projectsRouter)  // /api/projects — board project CRUD (obj 708808)
@@ -337,6 +357,7 @@ app.use('/api/internal', internalVaultRouter)  // /api/internal/vault/*, /contac
 app.use('/api/alerts', alertsRouter)  // ingest (bearer) + list/ack (JWT) — AlertBell + notify-failure.sh
 app.use('/api/internal/routines', internalRoutinesRouter)  // routines CRUD + run-now (localhost-only)
 app.use('/api/internal/ai-review', internalAiReviewRouter)  // request an AI review for a card stuck in review with a PR and no verdict (obj 901381)
+app.use('/api/internal/delivery-loop', internalDeliveryLoopRouter)  // host-status for host-runner loop-deploy: commit, service-token flag, integrity, FK counts (localhost + secret; obj 902598)
 app.use('/api/internal/supervisor', internalSupervisorRouter)  // High Agency supervisor: status, routed flags, preview, run-now (obj 900795)
 app.use('/api/internal/posthog-hot-owner-sync', internalPostHogHotOwnerRouter)  // status + run-now + enabled flag (localhost-only; obj 900091)
 app.use('/api/internal/install', internalInstallRouter)  // installer: reload caches after bootstrap, seat status for verify.sh (localhost + secret; obj 720210)
@@ -358,6 +379,7 @@ app.use('/api/agents', agentsRouter)                      // DB-backed agent reg
 app.use('/api/admin/agents-registry', adminAgentsRouter)  // agent registry CRUD (admin); /api/admin/agents lists persona FILES
 app.use('/api/agent-templates', agentTemplatesRouter)      // agent files: gallery, import, export, install template (admin)
 app.use('/api/internal/agent-templates', internalAgentTemplatesRouter)  // same, for scripts/agent-template.sh + installer (localhost + secret)
+app.use('/api/admin/golden', goldenRouter)                // golden tests (obj 902573): results, Run now, caps + auto switch (admin)
 app.use('/api/models', modelsRouter)                      // model registry: GET enabled (auth) / all + PATCH toggle (admin)
 app.use('/api/contacts', contactsRouter)                  // Phase 1 Personal CRM: POST /reindex (admin)
 app.use('/api/meeting-queue', meetingQueueRouter)         // Granola action-item review queue → CC objectives
@@ -365,6 +387,7 @@ app.use('/api/agent-chat', agentChatRouter)              // built-in agent chat:
 app.use('/api/granola-content', granolaContentRouter)     // per-owner Granola Content surface (drafts/hooks/ideas; content_owners-gated)
 app.use('/api/objectives', reviewsRouter)                 // /api/objectives/:id/reviews — AI Review iteration history
 app.use('/api/objectives', correctionsRouter)             // /api/objectives/:id/corrections — human mistake-labeling (ST5)
+app.use('/api/objectives', objectiveGoogleAccessRouter)    // /api/objectives/:id/google-access — the card's one Connect / Add Google permission prompt (obj 902591)
 app.use('/api/internal/reviews', internalReviewsRouter)   // /api/internal/reviews/:id/criteria (localhost-only)
 app.use('/api/test-credentials', testCredentialsRouter)   // workspace-admin scoped CRUD (fields encrypted at rest)
 app.use('/api/internal/test-credentials', internalTestCredentialsRouter)  // localhost-only plaintext fetch for reviewer spawn
@@ -483,6 +506,20 @@ try {
   console.warn('[bot-workspaces] one-time seed failed (bots without a row stay fail-closed):', err instanceof Error ? err.message : err)
 }
 
+// obj 902736: one-time idempotent backfill for existing your-org bots so every
+// bot already in your-org has full secret access against your-org's secrets
+// immediately on deploy. Strictly scoped to your-org only; no-op elsewhere.
+try {
+  const bf = backfillexampleBotSecretAccessOnce(listAgents().agents)
+  if (bf) {
+    console.log(
+      `[bot-secret-access] your-org backfill complete: ${bf.granted.length} granted, ${bf.already_enabled.length} already enabled, ${bf.skipped_full_access.length} skipped (Full access), ${bf.hosts_confirmed.length} host(s) confirmed across ${bf.secret_count} workspace secret(s)`,
+    )
+  }
+} catch (err) {
+  console.warn('[bot-secret-access] one-time your-org backfill failed:', err instanceof Error ? err.message : err)
+}
+
 // obj 901491: a restart kills every chat turn in memory. Each one still marked
 // running in its job record is closed here with a report in its chat (what it
 // did, what it did not do, the next step), so no long reply ends silently.
@@ -506,6 +543,10 @@ const scratchVerdict = detectScratchInstance(import.meta.url)
 // scratch copy never spends a model call: it uses the deterministic briefing.
 if (scratchVerdict.scratch) setBriefingModel(null)
 startDecisionCardEndHook()
+// obj 902559: a routine fire's history row is closed when its card ends (plus a
+// one-off sweep now, which also closes the rows already stuck at 'dispatched').
+// A DB write on this instance's own DB, so it runs on a scratch copy too.
+startRoutineRunCloseout()
 if (scratchVerdict.scratch) {
   console.warn(
     `[startup] SCRATCH instance (${scratchVerdict.reason}) — host daemons NOT started ` +
@@ -517,6 +558,16 @@ if (scratchVerdict.scratch) {
   startKbSemanticScheduler()
   // obj 902491 (audit F28): keep workspace index.md and active.md fresh on a timer.
   startVaultIndexPagesScheduler()
+  // obj 902580: leftover /home/operator/... repo paths from the server move →
+  // the same checkout under LEGACY_APP_HOME when it exists. Idempotent, logs each
+  // change; a path whose target is missing is left alone (red warning in Settings).
+  try { fixLegacyRepoPaths({ logTag: '[startup] repo-paths:' }) } catch (err) {
+    console.warn('[startup] repo-paths fix failed:', (err as Error).message)
+  }
+  // obj 902656: one-time cleanup of the open-decision pile under the new rules
+  // (not a person's call / duplicate / already answered → withdrawn with a
+  // logged default). Marker decision_rules_cleanup_v1; off with the rules.
+  runDecisionCleanupOnce(getDb())
   // Start state poller
   startPoller()
 
@@ -568,6 +619,11 @@ if (scratchVerdict.scratch) {
   // Operation Kit Dev operator tools (obj 901424): merge updated branches once CI is
   // green, and settle update.sh deploys after the restart they cause. Host only.
   startDevOpsTicks()
+  // OSS sync watcher (obj 902568): watches the public sync PR, resolves only the
+  // code-scanning threads GitHub already marks fixed, and files ONE card per
+  // distinct blocker set. Never merges, dismisses or changes settings. Host only.
+  // Kill switch: settings.oss_sync_watch_enabled = '0'.
+  startOssSyncWatch()
   // Bot memory (obj 901500): when a High Agency wake ends, archive the oldest
   // journal entries. Host only. (The open-loops digest that shared this hook was
   // removed in obj 902226.)
@@ -598,6 +654,11 @@ if (scratchVerdict.scratch) {
   // me each time" on. Same path and guards as a chat merge; 60s sweep + a kick from
   // the reviewer-pass branch. Host only. Nothing happens without such a grant.
   startStandingMergeSweeper()
+  // Delivery loop (obj 902598): independent review → guarded squash-merge → serial
+  // host deploy with rollback, for the loop's workspaces. 60s sweep + a kick from the
+  // reviewer-pass branch. Host only. Does nothing (not one card read) until
+  // settings.delivery_loop_enabled = '1', which only an admin in the browser sets.
+  startDeliveryLoopSweeper()
   // Workflow engine (obj 900638, docs/design/WORKFLOWS.md §4). Arms its 2s tick here
   // (never on a scratch instance — startFlowEngine re-checks); every tick is a
   // heartbeat-only no-op until settings.flows_enabled = '1' (default '0' until B4).
@@ -609,6 +670,12 @@ if (scratchVerdict.scratch) {
   // Start the anti-signal canary harness scheduler (obj-2376). Ticks are a NO-OP
   // until Operator opts in via `canary_harness_enabled=1` — nothing auto-fires on deploy.
   startCanaryHarnessScheduler()
+
+  // Golden tests (obj 902573). Ticks do nothing until golden_auto_enabled=1 (off by
+  // default); Run now on the System page always works. Never spends on deploy.
+  try { startGoldenScheduler(getDb(), hostGoldenDeps()) } catch (err) {
+    console.warn('[golden-eval] scheduler not started:', (err as Error).message)
+  }
 
   // Start the Kitchen Loop driver (obj 700099) — Phase-0 SHADOW. A COMPLETE no-op
   // until Operator opts in via `kitchen_loop_enabled=1`; with the flag OFF it returns
@@ -676,6 +743,10 @@ if (scratchVerdict.scratch) {
   // Host disk watermarks (5 min): AlertBell at 85%, cleanup at 90%, POST /message
   // returns 507 under 2 GiB free so a full disk cannot hang the composer.
   startDiskWatchdog()
+  // Host disk (obj 902830): ONE Needs-you decision when the disk is still over 85%
+  // after the host's own cleanup (install/disk-cleanup.sh), and cards that waited
+  // for disk restart on their own once space is back.
+  startHostDiskTick(getDb)
   // PR preview tier health (10 min, obj 719327): probes the most recently
   // updated open PR's pr-N.cc.example.com host and pages AlertBell on a TLS/
   // reachability outage instead of letting a reviewer silently burn probes into
@@ -793,6 +864,9 @@ server.listen(PORT, () => {
       `[card-browser] the card browser runs in its own container: reviewer ${browserService}, ` +
       `chat ${cardBrowserServiceUrl('chat') ?? '(CARD_BROWSER_CHAT_SERVICE_URL not set: chat browser tool unavailable)'}`,
     )
+    // obj 902618: a real smoke test (open a page, read its title) soon after boot
+    // and every 30 minutes, so Settings → Browser shows a fresh "last check".
+    startCardBrowserHealthTimer()
   } else {
     void startSharedBrowserEgressProxy(resolveBrowserPolicy()).catch((err) => {
       console.error('[card-browser] egress guard failed to start:', (err as Error).message)

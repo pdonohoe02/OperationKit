@@ -187,7 +187,10 @@ export function frameLoopProse(db: Db, l: LoopRow, p: { reader: string; objectiv
 }
 
 /** The loop part of a loop wake's brief (design §8.3). Header lines are server data. */
-export function loopWakeSection(db: Db, l: LoopRow, p: { reader: string; why?: string | null }): string {
+/** How many linked cards an unstick wake's brief lists by number (the rest are a count). */
+const WAKE_CARD_LIST_MAX = 40
+
+export function loopWakeSection(db: Db, l: LoopRow, p: { reader: string; why?: string | null; /** obj 902669: list every linked card by number and status (an unstick wake). */ listCards?: boolean }): string {
   const infos = loopStatuses(db, [l])
   const info = infos.get(l.id)
   const status = info?.display_status ?? 'working'
@@ -200,6 +203,10 @@ export function loopWakeSection(db: Db, l: LoopRow, p: { reader: string; why?: s
     counts && counts.total
       ? `Cards: ${counts.total} linked — ${counts.needs_you} need a person, ${counts.working} working, ${counts.queued} queued, ${counts.review} in review, ${counts.done} done, ${counts.cancelled} cancelled`
       : 'Cards: none linked yet',
+    // Numbers and statuses only (server data); a card's title is free text and stays out of the unframed part.
+    ...(p.listCards && info?.cards.length
+      ? [`Card list: ${info.cards.slice(0, WAKE_CARD_LIST_MAX).map(c => `#${c.row.id} ${c.row.status}${c.row.pr_number ? ` (PR #${c.row.pr_number})` : ''}`).join(' · ')}${info.cards.length > WAKE_CARD_LIST_MAX ? ` · and ${info.cards.length - WAKE_CARD_LIST_MAX} more` : ''}`]
+      : []),
     ...(info?.open_decision_ids.length ? [`Open decisions: ${info.open_decision_ids.map(d => `#${d}`).join(', ')}`] : []),
     `Link: ${loopUrl(l.id)}`,
     frameLoopProse(db, l, { reader: p.reader, updates: 5 }),

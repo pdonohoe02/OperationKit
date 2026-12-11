@@ -162,7 +162,7 @@ describe('BoardCardDrawer (obj 902312)', () => {
   })
 
   it('a card in the orange lane says why it needs you', async () => {
-    await open({ objective: { ...card, ai_review_verdict: 'fail' } as Objective })
+    await open({ objective: { ...card, bot_owner: null, bot_owner_name: null, ai_review_verdict: 'fail' } as Objective })
     const d = drawer()
     expect(d.querySelector('[data-tone]')?.getAttribute('data-tone')).toBe('needs')
     expect(d.querySelector('[data-testid="drawer-needs-you"]')?.textContent).toContain('The AI review failed')

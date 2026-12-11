@@ -62,6 +62,23 @@ a transcript does not work through the public proxy. Every request re-reads the 
   `gmail_create_draft`; everyone else is `read_and_drafts`. A read-only (AI reviewer) session gets no Google
   tools. No send, no event insert. A JSON-RPC batch is capped at 20 messages.
   Mail and calendar text comes back inside an untrusted-content frame (boundary 19).
+  **Mode `search_and_read_only` (obj 902821):** Gmail query search and thread read and
+  nothing else: `gmail_search` (the query goes to Gmail as written: `after:`, `before:`,
+  `from:`, `to:`, `newer_than:`, free text, `OR`, quoted phrases), `gmail_read_thread`
+  (every message's headers and plain-text body; HTML-only mail is stripped on the server)
+  and `gmail_read_message`. No draft tool, no Calendar, Drive, Docs, Sheets, Slides or
+  Forms. Every other call (send, delete, trash, label, archive, settings, a draft) is
+  refused by name at dispatch with `GMAIL_READ_ONLY`, before any Google request, and the
+  Gmail client used for the two tools passes only a `GET` on `messages` / `threads`. A
+  card gets the mode only when its bot's pack has `gmailSearchRead` (a code constant;
+  today `example-client-success` only), the pack is `drafts_only`, and a grant names that
+  bot, the card's workspace and ONE mailbox that is the card owner's connected address.
+  Grants are data: settings row `google_search_read_grants` or env
+  `CC_GOOGLE_SEARCH_READ_GRANTS`, a JSON array of `{"bot","workspace","mailbox"}`; unset
+  or malformed = no grant. No table, no migration, no new OAuth scope. While a grant
+  applies that bot has no draft tool in that workspace; removing it restores
+  `drafts_only`. The two search tools exist in no other mode. Code:
+  `services/google-search-read-grants.ts`.
 - **Workspace MCP** — `POST|DELETE /mcp/:slug` relays to a server connected in the
   card's workspace and adds its token on the host. `GET` is 405 (no SSE stream through
   the relay). Legacy-SSE servers cannot be relayed and are not offered to sessions.

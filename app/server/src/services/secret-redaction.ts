@@ -308,6 +308,39 @@ export function redactKnownValues(text: string, extra?: Map<string, string>): Re
   return { text: out, count }
 }
 
+/** What an address must look like before `restoreOwnAddresses` will put it back. */
+const OWN_ADDRESS_RE = /^[^\s@<>"'\\[\]]+@[^\s@<>"'\\[\]]+\.[^\s@<>"'\\[\]]+$/
+
+/**
+ * Undo the known-value mask for the READER'S OWN email address (obj 902641).
+ *
+ * A login email saved in the secrets store (e.g. `EMAILGUARD_EMAIL`) is a known
+ * value like any other, so every stored chat row that mentions it reads
+ * `[REDACTED:EMAILGUARD_EMAIL]`. When that address is the chatting person's own
+ * connected account, the mask hides nothing from them and the bot looks broken.
+ *
+ * The caller supplies the address; this module only confirms that a marker NAME
+ * stands for it, so no stored value leaves the registry. A marker is put back
+ * only when the address is email-shaped, is a registered value, and its NAME
+ * maps to no other value (same NAME in two scopes = ambiguous = left masked).
+ * Masking on write is unchanged, and every other marker stays as it is.
+ */
+export function restoreOwnAddresses(text: string, ownAddresses: readonly string[]): string {
+  if (!text || !text.includes('[REDACTED:') || ownAddresses.length === 0) return text
+  const reg = getRegistry()
+  let out = text
+  for (const address of new Set(ownAddresses)) {
+    if (address.length < MIN_SECRET_LEN || !OWN_ADDRESS_RE.test(address)) continue
+    const name = reg.byValue.get(address)
+    if (!name) continue
+    let sameName = 0
+    for (const n of reg.byValue.values()) if (n === name) sameName++
+    if (sameName !== 1) continue
+    out = out.split(`[REDACTED:${name}]`).join(address)
+  }
+  return out
+}
+
 // ── Pattern detection ───────────────────────────────────────────────────────
 
 interface PatternRule {

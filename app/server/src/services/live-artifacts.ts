@@ -14,9 +14,11 @@
 import fs from 'fs'
 import path from 'path'
 import { redactLive } from './live-redaction.js'
+import { AI_WORKSPACE_DIR } from '../config.js'
 import { MAX_IMAGE_BYTES, sniffImageType } from './agent-chat/attachments.js'
 
-export const DEFAULT_MEMORY_ROOT = '/home/operator/ai-workspace/objective-memory'
+// obj 902604: derived from config, same value as prompt-builder-blocks' default.
+export const DEFAULT_MEMORY_ROOT = `${AI_WORKSPACE_DIR}/objective-memory`
 export const SCRATCH_FILE = 'NOTES.md'
 const MAX_LIST_ENTRIES = 500
 const MAX_DEPTH = 6

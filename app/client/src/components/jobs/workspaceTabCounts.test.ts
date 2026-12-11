@@ -1,25 +1,36 @@
 import { describe, it, expect } from 'vitest'
-import { countForWorkspace, type WorkspaceTabCountsInput } from './workspaceTabCounts'
+import { countForWorkspace, inWorkspaceFilter, SERVER_WIDE, type WorkspaceTabCountsInput } from './workspaceTabCounts'
 
 // obj 900868 — "All 9" over an empty Workflows list: the count must be the rows the view shows.
 const base: Omit<WorkspaceTabCountsInput, 'view' | 'kind'> = {
   jobs: [{ workspace: 'a' }, { workspace: 'b' }, { workspace: null }],
   flowRuns: Array.from({ length: 9 }, (_, i) => ({ workspace: i < 6 ? 'a' : 'b' })),
-  flows: [],
+  automations: [],
 }
 
 describe('countForWorkspace', () => {
-  it('Workflows view counts workflow definitions, so an empty list is 0 whatever the runs', () => {
+  it('Workflows view counts automations, so an empty list is 0 whatever the runs', () => {
     const input = { ...base, view: 'workflows' as const, kind: 'all' as const }
     expect(countForWorkspace(input, null)).toBe(0)
     expect(countForWorkspace(input, 'a')).toBe(0)
-    const withFlows = { ...input, flows: [{ workspace: 'a' }, { workspace: 'a' }, { workspace: 'b' }] }
-    expect(countForWorkspace(withFlows, null)).toBe(3)
-    expect(countForWorkspace(withFlows, 'a')).toBe(2)
+    const withItems = { ...input, automations: [{ workspace: 'a' }, { workspace: 'a' }, { workspace: 'b' }, { workspace: null }] }
+    expect(countForWorkspace(withItems, null)).toBe(4)
+    expect(countForWorkspace(withItems, 'a')).toBe(2)
+    // obj 902559: the server's own jobs (workspace null) have their own filter.
+    expect(countForWorkspace(withItems, SERVER_WIDE)).toBe(1)
+  })
+
+  it('inWorkspaceFilter: null = all, SERVER_WIDE = workspace null only, else an exact match', () => {
+    expect(inWorkspaceFilter(null, null)).toBe(true)
+    expect(inWorkspaceFilter('a', null)).toBe(true)
+    expect(inWorkspaceFilter(null, SERVER_WIDE)).toBe(true)
+    expect(inWorkspaceFilter('a', SERVER_WIDE)).toBe(false)
+    expect(inWorkspaceFilter('a', 'a')).toBe(true)
+    expect(inWorkspaceFilter(null, 'a')).toBe(false)
   })
 
   it('Workflows view ignores the run-kind filter', () => {
-    const input = { ...base, flows: [{ workspace: 'a' }], view: 'workflows' as const, kind: 'agent' as const }
+    const input = { ...base, automations: [{ workspace: 'a' }], view: 'workflows' as const, kind: 'agent' as const }
     expect(countForWorkspace(input, null)).toBe(1)
   })
 

@@ -66,6 +66,8 @@ export function mergeThread(t: ThreadResponse | null, r: ThreadResponse): Thread
     turn: r.turn ?? prev.turn,
     turn_job: r.turn_job !== undefined ? r.turn_job : prev.turn_job,
     reply_threads: r.reply_threads ?? prev.reply_threads,
+    // obj 902646: and the main chat's recent thread activity.
+    thread_activity: r.thread_activity ?? prev.thread_activity,
   }
 }
 

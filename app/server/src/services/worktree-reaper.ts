@@ -21,6 +21,21 @@
  * while a process has its cwd inside it. Removal is `git worktree remove --force`
  * (arg arrays, no shell). Everything is best-effort and never throws to callers.
  *
+ * obj 902829 (the 2026-12-10 full disk) added three things:
+ *   - a SAFE AGE: a worktree is reaped only once its card has been finished for
+ *     CC_WORKTREE_REAPER_MIN_AGE_MINUTES (default 30), so a card that is reopened
+ *     right after it closed keeps its tree. The done-transition hook therefore
+ *     keeps it ("too-recent") and the 30-minute sweep removes it, with its local
+ *     branch when that is fully pushed;
+ *   - NO LIVE SESSION: a worker, planner or reviewer session of the card that is
+ *     still up (also in its own jail container, which the cwd check cannot see)
+ *     keeps the tree;
+ *   - the sweep also covers repos linked in Settings (workspace_repos.repo_path)
+ *     that do not sit directly under PROJECTS_DIR.
+ * A card that is queued, working or in review is never touched, whatever its tree
+ * holds: only done/cancelled is reapable, and "unpushed" is decided by git itself
+ * (`rev-list HEAD --not --remotes`); a probe that fails keeps the tree.
+ *
  * Kill switch: CC_WORKTREE_REAPER=false. Dry run: CC_WORKTREE_REAPER_DRY_RUN=true.
  */
 import { execFile } from 'child_process'
@@ -35,6 +50,14 @@ const FIRST_SWEEP_DELAY_MS = 2 * 60 * 1000
 const KICK_COOLDOWN_MS = 10 * 60 * 1000
 const GIT_TIMEOUT_MS = 30 * 1000
 const REMOVE_TIMEOUT_MS = 3 * 60 * 1000
+const DEFAULT_MIN_AGE_MINUTES = 30
+
+/** How long a card must have been finished before its worktree is reaped (0 = at once). */
+export function reaperMinAgeMs(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = (env.CC_WORKTREE_REAPER_MIN_AGE_MINUTES ?? '').trim()
+  const n = /^\d{1,6}$/.test(raw) ? Number(raw) : DEFAULT_MIN_AGE_MINUTES
+  return n * 60 * 1000
+}
 
 /** The only statuses that make a worktree reapable. */
 export const REAPABLE_STATUSES: ReadonlySet<string> = new Set(['done', 'cancelled'])
@@ -231,6 +254,44 @@ function dbStatusLookup(db?: Database): StatusLookup {
   }
 }
 
+/** When the card last changed (ms): for a done/cancelled card, when it finished or later. Null = unknown. */
+function dbFinishedAt(db?: Database): (id: number) => number | null {
+  return (id) => {
+    try {
+      const row = (db ?? getDb()).prepare('SELECT updated_at FROM objectives WHERE id = ?').get(id) as { updated_at: string | null } | undefined
+      if (!row?.updated_at) return null
+      // SQLite datetime('now') is UTC without a zone: "2026-12-10 22:29:44".
+      const iso = /[zZ]|[+-]\d\d:?\d\d$/.test(row.updated_at) ? row.updated_at : `${row.updated_at.replace(' ', 'T')}Z`
+      const ms = Date.parse(iso)
+      return Number.isFinite(ms) ? ms : null
+    } catch {
+      return null
+    }
+  }
+}
+
+/** Main checkouts linked in Settings (workspace_repos.repo_path). Best-effort: [] on any error. */
+function dbLinkedRepos(db?: Database): () => string[] {
+  return () => {
+    try {
+      const rows = (db ?? getDb()).prepare("SELECT DISTINCT repo_path FROM workspace_repos WHERE repo_path IS NOT NULL AND repo_path != ''").all() as Array<{ repo_path: string }>
+      return rows.map(r => r.repo_path).filter(p => typeof p === 'string' && path.isAbsolute(p))
+    } catch {
+      return []
+    }
+  }
+}
+
+/** Lazy: session-tmux pulls in the whole spawn stack, which the pure helpers here do not need. */
+async function defaultHasLiveSession(objectiveId: number): Promise<boolean> {
+  const m = await import('./session-tmux.js')
+  return m.objectiveHasLiveSession(objectiveId)
+}
+
+function dirMtimeMs(p: string): number | null {
+  try { return fs.statSync(p).mtimeMs } catch { return null }
+}
+
 export interface ReaperDeps {
   git?: GitRunner
   readStatus?: StatusLookup
@@ -238,6 +299,15 @@ export interface ReaperDeps {
   projectsDir?: string
   dryRun?: boolean
   log?: (msg: string) => void
+  /** Safe age in ms (default: CC_WORKTREE_REAPER_MIN_AGE_MINUTES, 30 minutes). */
+  minAgeMs?: number
+  /** When the card finished (ms), null = unknown (the worktree folder's own age is used). */
+  finishedAtMs?: (objectiveId: number) => number | null
+  /** A worker / planner / reviewer session of the card is up right now. */
+  hasLiveSession?: (objectiveId: number) => boolean | Promise<boolean>
+  /** Main checkouts to sweep besides the repos directly under projectsDir. */
+  extraRepos?: () => string[]
+  now?: () => number
 }
 
 interface ResolvedDeps {
@@ -247,9 +317,17 @@ interface ResolvedDeps {
   projectsDir: string
   dryRun: boolean
   log: (msg: string) => void
+  minAgeMs: number
+  finishedAtMs: (objectiveId: number) => number | null
+  hasLiveSession: (objectiveId: number) => boolean | Promise<boolean>
+  extraRepos: () => string[]
+  now: () => number
 }
 
 function resolveDeps(deps: ReaperDeps = {}, db?: Database): ResolvedDeps {
+  // A caller that brings its own card lookup (tests, tools) is not using the app
+  // database: it gets no DB-backed defaults either (folder age, no extra repos).
+  const ownLookup = deps.readStatus != null
   return {
     git: deps.git ?? defaultGit,
     readStatus: deps.readStatus ?? dbStatusLookup(db),
@@ -257,6 +335,11 @@ function resolveDeps(deps: ReaperDeps = {}, db?: Database): ResolvedDeps {
     projectsDir: deps.projectsDir ?? PROJECTS_DIR,
     dryRun: deps.dryRun ?? isReaperDryRun(),
     log: deps.log ?? ((m) => console.log(m)),
+    minAgeMs: deps.minAgeMs ?? reaperMinAgeMs(),
+    finishedAtMs: deps.finishedAtMs ?? (ownLookup ? () => null : dbFinishedAt(db)),
+    hasLiveSession: deps.hasLiveSession ?? defaultHasLiveSession,
+    extraRepos: deps.extraRepos ?? (ownLookup ? () => [] : dbLinkedRepos(db)),
+    now: deps.now ?? (() => Date.now()),
   }
 }
 
@@ -283,6 +366,22 @@ async function reapOne(mainDir: string, c: ReapCandidate, d: ResolvedDeps): Prom
     if (d.processCwds().some(cwd => isPathInside(cwd, p))) {
       d.log(`[worktree-reaper] kept: in use #${c.objectiveId} ${p} (a process has its cwd inside)`)
       return { ...base, outcome: 'kept', reason: 'in-use' }
+    }
+    // A session of this card that is still up (its own jail container included).
+    // A check that fails keeps the tree.
+    let live = true
+    try { live = await d.hasLiveSession(c.objectiveId) } catch { live = true }
+    if (live) {
+      d.log(`[worktree-reaper] kept: live session #${c.objectiveId} ${p}`)
+      return { ...base, outcome: 'kept', reason: 'live-session' }
+    }
+    // Safe age: finished long enough ago that a quick reopen still finds its tree.
+    if (d.minAgeMs > 0) {
+      const since = d.finishedAtMs(c.objectiveId) ?? dirMtimeMs(p)
+      if (since == null || d.now() - since < d.minAgeMs) {
+        d.log(`[worktree-reaper] kept: too recent #${c.objectiveId} ${p} (finished ${since == null ? 'at an unknown time' : `${Math.max(0, Math.round((d.now() - since) / 60000))} min ago`}; safe age ${Math.round(d.minAgeMs / 60000)} min)`)
+        return { ...base, outcome: 'kept', reason: 'too-recent' }
+      }
     }
     // Race with a reopen: the card may have moved back to working since selection.
     const now = d.readStatus(c.objectiveId)
@@ -442,8 +541,16 @@ export async function sweepFinishedWorktrees(deps: ReaperDeps = {}): Promise<Swe
     const d = resolveDeps(deps)
     let names: string[] = []
     try { names = fs.readdirSync(d.projectsDir) } catch { return report }
-    for (const name of names) {
-      const repo = path.join(d.projectsDir, name)
+    // Repos directly under PROJECTS_DIR, then any linked checkout that lives elsewhere.
+    const repos = names.map(name => path.join(d.projectsDir, name))
+    const seen = new Set(repos.map(stripTrailingSlashes))
+    let extra: string[] = []
+    try { extra = d.extraRepos() } catch { extra = [] }
+    for (const p of extra) {
+      const clean = stripTrailingSlashes(p)
+      if (!seen.has(clean)) { seen.add(clean); repos.push(clean) }
+    }
+    for (const repo of repos) {
       // Main checkouts only: a linked worktree has a `.git` FILE, not a dir.
       try { if (!fs.statSync(path.join(repo, '.git')).isDirectory()) continue } catch { continue }
       let listed: WorktreeEntry[]
@@ -459,7 +566,13 @@ export async function sweepFinishedWorktrees(deps: ReaperDeps = {}): Promise<Swe
       for (const c of reap) {
         const r = await reapOne(repo, c, d)
         report.results.push(r)
-        if (r.outcome === 'removed') removed++
+        if (r.outcome === 'removed') {
+          removed++
+          // The done-transition hook no longer removes at once (safe age), so the
+          // branch clean-up it did moves here: only a branch that is fully pushed
+          // and checked out nowhere is dropped.
+          if (c.worktree.branch) await deleteBranchIfSafe(c.objectiveId, repo, c.worktree.branch, d)
+        }
       }
       if (removed > 0) await pruneRepo(repo, d)
     }

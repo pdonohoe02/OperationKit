@@ -426,6 +426,14 @@ Every line must say **PASS**. It checks that:
   it match the ones pinned in the code. The installer and `install/update.sh`
   build it for you; if this fails, re-run `install/update.sh`. Without it cards
   still run, in the plain sandbox and with no browser.
+- **the browser works**: the `ok-card-browser` container that AI reviews and
+  chat bots use restarts on its own after a reboot, is healthy, has its memory
+  cap and the saved logins, and a real smoke test passes: the app opens a
+  page in it and reads the title (`PASS card browser smoke test: opened … and
+  read its title "…"`). **Settings → Browser** shows the same thing (running,
+  last check, Check now). Nothing to set up; `install/update.sh` brings it up on
+  an older install and never touches the saved logins (they live in the app's
+  data folder, `card-browser/`).
 
 The test card is a **throw-away**: its title carries a per-run marker (so the
 board's duplicate-title guard never refuses it on a second run) and verify
@@ -455,7 +463,8 @@ they want to use it, they read it in their own terminal
 (`ssh -t root@<IP address> cat /opt/operationkit/secrets/first-admin-setup-password`)
 and sign in with the admin username and it. **It stops working after 72 hours**,
 whether or not anybody used it. To issue a new one:
-`bash install/admin-password.sh --config client.conf`. On an install *without*
+`bash install/admin-password.sh --config client.conf`. It only issues the
+password: no workspace or agent is created, archived or re-seeded. On an install *without*
 one login, the same password must be replaced with a real one (12+ characters)
 before anything else in the app works.
 
@@ -930,10 +939,18 @@ ssh SERVER 'sudo bash /opt/operationkit-src/install/update.sh --config /opt/oper
 
 `install/update.sh`:
 
+0. **Checks the free disk space** before it changes anything: room for the
+   pre-update backup (about the size of the last one) plus `DEPLOY_MIN_FREE_GB`
+   (default 10) for the new images, which are built beside the old ones. With less
+   it stops (exit code 28) and says how much is free, how much is needed and which
+   folders are the biggest.
 1. **Backs up first** into `/opt/operationkit/backups/pre-update-<time>/`: the
    database (SQLite online backup, then `PRAGMA integrity_check`), the seat
    logins (`cc-accounts`), `secrets/stack.env` and the rest of `secrets/`, and
-   `client.conf`.
+   `client.conf`. Then it removes all but the newest `BACKUP_KEEP_PRE_UPDATE`
+   (default 2, never fewer than 1) finished pre-update folders. The one it just
+   took and the newest finished one are never removed, and a folder left by a
+   run that died half way is never counted as one of the kept.
 2. **Keeps the running images** as `operationkit-app:pre-update-<time>` and
    `ok-jail:pre-update-<time>` (the newest 3 are kept, about 8 GB per version: plan about
    32 GB of disk for images plus about 8 GB of Docker build cache).
@@ -966,7 +983,7 @@ It writes one folder, `/opt/operationkit/backups/nightly-<time>/` (root only):
 | `secrets.tar.gz` | `secrets/`: `secrets-kek` (and its copy in `stack.env`) is the key that decrypts the secrets stored in the database, so a restore needs both. Keep one more copy of `secrets-kek` somewhere you control, for example a password manager: without it no backup of the database can be read |
 | `client.conf`, `install.env`, `MANIFEST` | settings, and the commit + checksums of this backup |
 
-The newest `BACKUP_KEEP_LOCAL` (default 7) stay on the server. Log:
+The newest `BACKUP_KEEP_LOCAL` (default 4) stay on the server. Log:
 `/opt/operationkit/logs/backup.log`.
 
 **Is it running?** `sudo bash /opt/operationkit-src/install/backup.sh status --config /opt/operationkit-src/client.conf`
@@ -1087,7 +1104,11 @@ sudo bash install/backup.sh restore /opt/operationkit/backups/nightly-<time> --c
 
 It checks the folder against its `MANIFEST`, stops the app, moves the current
 database, data, home and secrets aside to `backups/pre-restore-<time>/`, puts the
-backup's back, and starts the app. A `pre-update-…` folder restores the
+backup's back, and starts the app. Before it stops the app it checks that the
+disk has room for one more copy of the current data, and stops if it does not.
+The `pre-restore-<time>/` folders are full copies: the newest
+`BACKUP_KEEP_PRE_RESTORE` (default 2) are kept, plus any younger than 7 days, and
+the next backup run removes older ones. A `pre-update-…` folder restores the
 database, seat logins and secrets but leaves home as it is, and so does a
 `nightly-…` folder made with `BACKUP_HOME="offsite"` (its home is in the bucket:
 `fetch` it, then restore the fetched folder).

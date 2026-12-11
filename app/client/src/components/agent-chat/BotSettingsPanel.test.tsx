@@ -36,7 +36,7 @@ const META = {
   model_suggestions: { claude: ['claude-opus-5-5', 'claude-sonnet-5'] },
   default_models: { claude: 'claude-sonnet-5' },
   web: { available: true, backends: ['firecrawl'] },
-  providers: { claude: true, anthropic: false, openai: false, xai: true, 'openai-compatible': false, demo: true },
+  providers: { claude: true, anthropic: false, openai: false, xai: true, gemini: false, 'openai-compatible': false, demo: true },
 } as AgentsResponse
 
 const CTO: ChatAgentInfo = {
@@ -321,9 +321,14 @@ describe('BotSettingsPanel model picker (obj 900863)', () => {
 // obj 900862 — Operator's CTO walkthrough showed neither High Agency nor Approve on
 // my behalf. Both always render, but the panel was a non-shrinking block inside
 // the chat page's clipped shell, so on a normal screen everything below the
-// tool list was cut off. The panel now scrolls itself and links to each section.
+// tool list was cut off. The panel now scrolls itself, and since obj 902560
+// every section is a tab (one click away, no long page).
+const tab = (label: string) => [...host.querySelectorAll<HTMLElement>('[role="tab"]')].find(t => t.textContent === label)!
+const tabLabels = () => [...host.querySelectorAll('[role="tab"]')].map(t => t.textContent)
+const visiblePane = () => [...host.querySelectorAll<HTMLElement>('[role="tabpanel"]')].filter(p => !p.hidden)
+
 describe('BotSettingsPanel sections are reachable for every bot (obj 900862)', () => {
-  it('renders Workspace access, Approve on my behalf and High Agency for an unregistered bot, with jump links', async () => {
+  it('renders Workspace access, Approve on my behalf and High Agency for an unregistered bot, each as a tab', async () => {
     await act(async () => {
       root.render(<BotSettingsPanel agent={{ ...CTO, slug: 'your-org-cto', name: 'Example CTO' }} meta={META} isAdmin onSaved={onSaved} onClose={() => {}} />)
     })
@@ -334,10 +339,10 @@ describe('BotSettingsPanel sections are reachable for every bot (obj 900862)', (
       ['Approve on my behalf', 'bot-delegation-title-your-org-cto'],
       ['High Agency', 'high-agency-title-your-org-cto'],
     ]) {
-      const link = [...host.querySelectorAll('nav a')].find(a => a.textContent === label)!
-      expect(link.getAttribute('href')).toBe(`#${id}`)
+      expect(tab(label)).toBeTruthy()
       expect(document.getElementById(id)?.textContent).toBe(label)
     }
+    expect(host.querySelector('nav[aria-label^="Jump to"]')).toBeNull()
   })
 
   // Acceptance change (2026-11-14 22:56 ET): Operator saw High Agency on NO bot. Every
@@ -368,28 +373,134 @@ describe('BotSettingsPanel sections are reachable for every bot (obj 900862)', (
     expect(panel.className).toMatch(/(^|\s)shrink(\s|$)/)
   })
 
-  it('a Jump-to link scrolls the panel itself (never the clipped page shell)', async () => {
+  it('a new tab starts at the top of the panel itself (never the clipped page shell)', async () => {
     await act(async () => { root.render(<BotSettingsPanel agent={CTO} meta={META} isAdmin onSaved={onSaved} onClose={() => {}} />) })
     const panel = host.querySelector<HTMLElement>('[data-testid="bot-settings-panel"]')!
     const scrollTo = vi.fn()
     panel.scrollTo = scrollTo as unknown as typeof panel.scrollTo
-    const link = [...host.querySelectorAll('nav a')].find(a => a.textContent === 'High Agency')!
-    await click(link)
+    await click(tab('High Agency'))
     expect(scrollTo).toHaveBeenCalledTimes(1)
-    expect(scrollTo.mock.calls[0][0]).toMatchObject({ behavior: 'smooth' })
+    expect(scrollTo.mock.calls[0][0]).toMatchObject({ top: 0 })
+  })
+})
+
+// obj 902560 — Operator: "Settings should use tabs, one per existing section,
+// instead of one long scrolling page with a Jump to list."
+describe('BotSettingsPanel tabs (obj 902560)', () => {
+  const ALL = ['Model and tools', 'Workspace access', 'Full access', 'Secret access', 'Approve on my behalf', 'High Agency', 'Card wakes', 'Long replies']
+
+  it('one tab per section, in the old page order; DevOps and Repo rights only where they render (the Dev bot)', async () => {
+    render(CTO, true)
+    expect(tabLabels()).toEqual(ALL)
+    act(() => root.unmount())
+    root = createRoot(host)
+    await act(async () => {
+      root.render(<BotSettingsPanel agent={{ ...CTO, slug: 'operation-kit-dev', name: 'Operation Kit Dev' }} meta={META} isAdmin onSaved={onSaved} onClose={() => {}} />)
+    })
+    expect(tabLabels()).toEqual([...ALL, 'DevOps', 'Repo rights'])
+  })
+
+  it('uses the shared Settings tab row: sideways scroll only, scrollbar hidden, no -mb-px (no stray vertical scrollbar)', () => {
+    render(CTO, true)
+    const list = host.querySelector('[role="tablist"]')!
+    const cls = list.className.split(/\s+/)
+    for (const c of ['flex', 'max-w-full', 'gap-5', 'overflow-x-auto', 'overflow-y-hidden', 'border-b', 'border-line-default', '[scrollbar-width:none]', '[&::-webkit-scrollbar]:hidden']) {
+      expect(cls).toContain(c)
+    }
+    for (const t of host.querySelectorAll('[role="tab"]')) expect(t.className).not.toMatch(/-mb-px/)
+    // The tab row stays in reach while a long tab (the tool list) scrolls.
+    expect(list.closest('.sticky')).not.toBeNull()
+  })
+
+  it('switching is immediate: the clicked tab is selected and its section shown in the same click', async () => {
+    render(CTO, true)
+    expect(tab('Model and tools').getAttribute('aria-selected')).toBe('true')
+    expect(visiblePane().map(p => p.getAttribute('aria-label'))).toEqual(['Model and tools'])
+    for (const label of ['High Agency', 'Card wakes', 'Secret access', 'Model and tools']) {
+      await click(tab(label))
+      expect(tab(label).getAttribute('aria-selected')).toBe('true')
+      const shown = visiblePane()
+      expect(shown.map(p => p.getAttribute('aria-label'))).toEqual([label])
+      expect(shown[0].className).not.toMatch(/(^|\s)hidden(\s|$)/)
+      expect(shown[0].textContent).not.toBe('')
+    }
+  })
+
+  it('every section stays mounted, so an unsaved edit survives a look at another tab', async () => {
+    render(CTO, true)
+    expect(box('Read web pages').checked).toBe(false)
+    await click(box('Read web pages'))
+    expect(host.textContent).toContain('Unsaved changes')
+    await click(tab('High Agency'))
+    // The High Agency section's own controls are on screen.
+    expect(visiblePane()[0].querySelector('input[type="range"]')).not.toBeNull()
+    await click(tab('Model and tools'))
+    expect(box('Read web pages').checked).toBe(true)
+    expect(host.textContent).toContain('Unsaved changes')
   })
 })
 
 describe('Full access on the settings panel (obj 900972)', () => {
-  it('has its own section, after Workspace access, and a Jump to link that points at it', async () => {
+  it('has its own section and tab, after Workspace access', async () => {
     render(CTO, true)
     await act(async () => { await Promise.resolve() })
     const title = host.querySelector('#bot-full-access-title-acme-cto')
     expect(title?.textContent).toBe('Full access')
-    const link = [...host.querySelectorAll('nav a')].find(a => a.textContent === 'Full access')
-    expect(link?.getAttribute('href')).toBe('#bot-full-access-title-acme-cto')
+    expect(tabLabels().indexOf('Full access')).toBe(tabLabels().indexOf('Workspace access') + 1)
     const order = [...host.querySelectorAll('h4')].map(h => h.textContent)
     expect(order.indexOf('Full access')).toBe(order.indexOf('Workspace access') + 1)
     expect(order.indexOf('Full access')).toBeLessThan(order.indexOf('Approve on my behalf'))
+  })
+})
+
+describe('BotSettingsPanel Gemini (Google AI) provider sync (obj 902680)', () => {
+  const providerTrigger = (slug = 'acme-cto') => host.querySelector<HTMLElement>(`#bot-provider-${slug}`)!
+  const MODELS_WITH_GEMINI: ModelRow[] = [
+    ...MODELS,
+    { id: 'gemini-4-neon-high', label: 'Gemini 4 Neon (high)', engine: 'antigravity', enabled: true, is_default: false, is_planner: false, sort_order: 62 },
+  ]
+  const META_WITH_GEMINI = {
+    ...META,
+    models: MODELS_WITH_GEMINI,
+    default_models: { ...META.default_models, gemini: 'gemini-4-neon-high' },
+    providers: { ...META.providers, gemini: true },
+  } as AgentsResponse
+
+  it('omits Gemini from AI provider when not connected, and lists it when connected (same gate as Default model)', async () => {
+    render(CTO, true, META)
+    await press(providerTrigger())
+    const withoutGemini = optionsOf(providerTrigger()).map(o => o.textContent!.trim())
+    expect(withoutGemini.some(t => /Gemini/i.test(t))).toBe(false)
+    await press(providerTrigger())
+
+    act(() => root.unmount())
+    root = createRoot(host)
+    render(CTO, true, META_WITH_GEMINI)
+    await press(providerTrigger())
+    const withGemini = optionsOf(providerTrigger()).map(o => o.textContent!.trim())
+    expect(withGemini).toContain('Gemini (Google AI)')
+    await press(providerTrigger())
+  })
+
+  it('picking Gemini 4 Neon in Default model switches AI provider to Gemini and saves both', async () => {
+    render(CTO, true, META_WITH_GEMINI)
+    await chooseOption(modelTrigger(), 'Gemini 4 Neon (high) (gemini-4-neon-high)')
+    expect(providerTrigger().textContent).toContain('Gemini (Google AI)')
+    expect(host.querySelector('[data-testid="bot-model-card-only"]')).toBeNull()
+    await click(button('Save model and tools'))
+    expect(requests[0].body).toMatchObject({ provider: 'gemini', model: 'gemini-4-neon-high' })
+  })
+
+  it('picking Gemini in AI provider clears a previously selected Claude model so Default falls back to Gemini', async () => {
+    const dev = {
+      ...CTO,
+      model: 'claude-opus-5',
+      config: { provider: null, model: 'claude-opus-5', tools: null, all_tools: false, updated_by: 'jordan', updated_at: '' },
+    }
+    render(dev, true, META_WITH_GEMINI)
+    await chooseOption(providerTrigger(), 'Gemini (Google AI)')
+    expect(modelTrigger().textContent).toContain('Default — Gemini 4 Neon (high) (gemini-4-neon-high)')
+    await click(button('Save model and tools'))
+    expect(requests[0].body).toMatchObject({ provider: 'gemini', model: null })
   })
 })

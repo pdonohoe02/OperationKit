@@ -68,7 +68,7 @@ Paths are under `app/server/src`.
 | Design arena variants | in memory only, `arenaCohorts` (`services/arena-lifecycle.ts:37`); the winner is written back to `objectives.session_id` | — | `objectives.workspace` | `/o/:id` |
 | Bot chat | `agent_chat_messages` / `agent_chat_threads` (`db/schema/agent-chat.ts:24,40`), per person + bot | in-memory `inFlight`, `isAgentChatRunning` (`services/agent-chat/engine.ts:919`); turn records in `agent_chat_turn_jobs` (`db/schema/chat-turn-jobs.ts:22`) | none on the row; the chat's workspace is `workspaceFor` (`engine.ts:252`) | `/chat/:slug` |
 | Bot card wakes | `bot_card_wakes` (`db/schema/bot-card-wakes.ts:22`) | `status` + `lease_until` | `workspace` column | bot Activity tab |
-| Bot-to-bot messages | `bot_conversations` / `bot_messages` (`db/schema/bot-messages.ts:31,47`) | `status` | `workspace` column | Bots → Bot messages |
+| Bot-to-bot messages | `bot_conversations` / `bot_messages` (`db/schema/bot-messages.ts:31,47`) | `status` | `workspace` column | none since obj 902560 (API only: `GET /api/agent-chat/bot-conversations`) |
 | Bot follow-ups | `bot_followups` (`db/schema/bot-followups.ts:25`) | `status` + `lease_until` | `workspace` column | the chat lane |
 | Admin web terminal | nothing stored: `/ws/shell` spawns a node-pty `bash` per socket (`ws/index.ts:67,138`) | the socket | none | `/shell` (admin) |
 | Terminal (TUI/CLI) or other machine | **new:** `external_sessions` (`db/schema/external-sessions.ts`) | heartbeat `last_seen_at` | `workspace` column | listed in Running work |

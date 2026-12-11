@@ -24,6 +24,7 @@ import {
   parseResetTime,
 } from '../services/account-router.js'
 import { probeAccount } from '../services/account-probe.js'
+import { seatCredentialEnv } from '../services/seat-credentials.js'
 
 const router = Router()
 
@@ -110,7 +111,9 @@ router.post('/accounts/:id/recheck', async (req: AuthRequest, res) => {
     return
   }
 
-  const probe = await probeAccount(account.homeDir)
+  // A pasted-token seat signs in with its own token (as the slot health check
+  // does); without it the probe would read as a dead sign-in and park the seat.
+  const probe = await probeAccount(account.homeDir, account.credentialKind === 'setup_token' ? seatCredentialEnv(account) : undefined)
 
   if (probe.rateLimited) {
     // Still limited — refresh the bench with the real reset the probe reported

@@ -22,6 +22,7 @@
  */
 import type Database from 'better-sqlite3'
 import { initDecisionChangesSchema } from './decision-changes.js'
+import { initDecisionRulesSchema } from './decision-rules.js'
 
 export function initDecisionSchema(db: Database.Database): void {
   db.exec(`
@@ -82,6 +83,10 @@ export function initDecisionSchema(db: Database.Database): void {
   // (a failed spawn's claim is released or lapses, so the answer is not lost).
   add('delivered_claimed_by', 'INTEGER')
   add('delivered_claimed_at', 'TEXT')
+  // obj 902688: optional required-secret metadata supplied when raising the
+  // decision ({name, label, instructions, scope, kind, fields, saved_at?, tail?, saved_scope?}).
+  // Never holds a secret value.
+  add('secret_request', 'TEXT')
   // obj 902219: an older table (objective_id NOT NULL, no loop_id) is rebuilt once.
   if (decisionsNeedLoopRebuild(db)) rebuildDecisionsForLoops(db)
   db.exec(`
@@ -92,6 +97,8 @@ export function initDecisionSchema(db: Database.Database): void {
   if (decisionColumns(db).has('loop_id')) db.exec('CREATE INDEX IF NOT EXISTS idx_decisions_loop ON decisions(loop_id, state)')
   // obj 902190 — an append-only change feed for the event log (triggers on this table).
   initDecisionChangesSchema(db)
+  // obj 902656 — saved answers ("apply this to similar ones").
+  initDecisionRulesSchema(db)
 }
 
 interface ColumnInfo {
@@ -151,6 +158,7 @@ const LOOP_SHAPE: ReadonlyArray<[string, string]> = [
   ['delivered_consumed_by', 'delivered_consumed_by INTEGER'],
   ['delivered_claimed_by', 'delivered_claimed_by INTEGER'],
   ['delivered_claimed_at', 'delivered_claimed_at TEXT'],
+  ['secret_request', 'secret_request TEXT'],
 ]
 
 function passThroughDef(c: ColumnInfo): string {

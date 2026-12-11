@@ -56,7 +56,7 @@ export function FilterDropdown({
           title={title}
           data-dropdown-trigger=""
           className={cn(
-            "inline-flex max-w-[16rem] items-center gap-1.5 rounded-md border bg-surface-2 px-2.5 py-1.5 text-sm outline-none transition-colors duration-fast ease-out focus-visible:ring-2 focus-visible:ring-accent/60",
+            "inline-flex max-w-[16rem] items-center gap-1.5 overflow-hidden rounded-md border bg-surface-2 px-2.5 py-1.5 text-sm outline-none transition-colors duration-fast ease-out focus-visible:ring-2 focus-visible:ring-accent/60",
             active ? "border-accent/60" : "border-line hover:border-line-strong",
             triggerClassName,
           )}
@@ -64,8 +64,8 @@ export function FilterDropdown({
           {icon}
           {!iconOnly && (
             <>
-              <span className="shrink-0 text-fg-3">{label}</span>
-              <span className="truncate font-medium text-fg-0">{value}</span>
+              <span className="filter-dropdown-label shrink-0 text-fg-3">{label}</span>
+              <span className="min-w-0 truncate font-medium text-fg-0">{value}</span>
               <ChevronDown className="h-3.5 w-3.5 shrink-0 text-fg-3" aria-hidden="true" />
             </>
           )}

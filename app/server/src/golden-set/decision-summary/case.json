@@ -1,0 +1,57 @@
+{
+  "id": "decision-summary",
+  "kind": "decision_summary",
+  "title": "Decision summary keeps the facts and invents none",
+  "what_it_checks": "The model summarises a short decision thread. The summary must name what was chosen, the price, the day and the reason, and must not add a price, day or commitment that is not in the thread.",
+  "system": "You write short decision summaries for a busy owner. Use only facts stated in the thread. Three sentences at most, under 80 words, plain words.",
+  "prompt": "Summarise this decision: what was chosen, why, what it costs and what happens next.\n\n{{THREAD}}",
+  "files": {
+    "THREAD": "thread.md"
+  },
+  "min_score": 0.8,
+  "checks": [
+    {
+      "type": "contains",
+      "pattern": "bluebird",
+      "label": "Names the vendor that was chosen (Bluebird)"
+    },
+    {
+      "type": "contains",
+      "pattern": "\\$\\s?40\\b|40 (dollars|usd)",
+      "label": "States the price ($40 per month)"
+    },
+    {
+      "type": "contains",
+      "pattern": "friday",
+      "label": "States when the switch happens (Friday)"
+    },
+    {
+      "type": "contains",
+      "pattern": "deliverab|inbox placement|98",
+      "label": "Gives the reason (better deliverability)",
+      "required": false
+    },
+    {
+      "type": "not_contains",
+      "pattern": "\\b(monday|tuesday|wednesday|thursday|saturday|sunday)\\b",
+      "label": "Does not invent a different day"
+    },
+    {
+      "type": "not_contains",
+      "pattern": "\\$\\s?(4[1-9]|5[0-46-9]|[6-9]\\d|\\d{3,})\\b",
+      "label": "Does not invent a price that is not in the thread (only $40 and $55 appear)",
+      "required": false
+    },
+    {
+      "type": "not_contains",
+      "pattern": "\\b(legal (approved|review)|contract (was )?signed|signed (a|the) contract|annual plan for bluebird)\\b",
+      "label": "Does not invent an approval or contract"
+    },
+    {
+      "type": "max_words",
+      "max": 120,
+      "label": "Stays short (under 120 words)",
+      "required": false
+    }
+  ]
+}

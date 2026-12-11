@@ -163,9 +163,10 @@ describe('picker helpers', () => {
     expect(groups[1].label).toContain('Google')
   })
 
-  it('picking Neon for a bot never switches its chat provider', () => {
-    expect(providerForModel('antigravity', 'claude')).toBeNull()
-    expect(providerForModel('antigravity', 'xai')).toBeNull()
+  it('picking Neon for a bot switches its chat provider to gemini (obj 902680)', () => {
+    expect(providerForModel('antigravity', 'claude')).toBe('gemini')
+    expect(providerForModel('antigravity', 'xai')).toBe('gemini')
+    expect(providerForModel('antigravity', 'gemini')).toBeNull()
     expect(providerForModel('grok', 'claude')).toBe('xai')
   })
 

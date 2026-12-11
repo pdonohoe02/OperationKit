@@ -5,9 +5,13 @@
 #        [--remote origin] [--skip-backup] [--dry-run] [-- <extra install.sh options>]
 #
 # In order:
+#   0. checks there is room on the disk for the backup and the new images
+#      (DEPLOY_MIN_FREE_GB, default 10); with too little it stops before changing
+#      anything and says how much is free, how much is needed and what is using it
 #   1. backs up the database (SQLite online backup, integrity-checked), the seat
 #      logins (cc-accounts), secrets/stack.env and client.conf into
-#      INSTALL_DIR/backups/pre-update-<UTC time>/   (install/backup.sh)
+#      INSTALL_DIR/backups/pre-update-<UTC time>/   (install/backup.sh), then
+#      removes all but the newest BACKUP_KEEP_PRE_UPDATE (default 2) finished ones
 #   2. tags the running images operationkit-app:pre-update-<time>,
 #      ok-jail:pre-update-<time> and ok-jail-browser:pre-update-<time> (the card
 #      browser sandbox), so the old version can be started again
@@ -23,17 +27,28 @@
 #      brought into line here. Every step is idempotent and looks its object up
 #      before touching it, so an install that is already correct is unchanged.
 #   5. reports the PINNED Playwright/Chromium versions now running and how to
-#      move them on their own when a browser advisory lands between releases
+#      move them on their own when a browser advisory lands between releases,
+#      and runs the card browser smoke test (open a page, read its title). An
+#      install that had no card-browser container gets one from step 4 (plain
+#      `docker compose up -d`); its saved logins live in the app's data folder
+#      (card-browser/), which an update never touches
 #   6. shows which nightly backup this server really runs (install/backup.sh
 #      status): schedule, off-site target, how home is kept, the age of the
 #      newest nightly folder, and any hand-made backup job still beside it
+#   Holds the server's deploy lock for the whole run (install/lib.sh ok_deploy_lock),
+#   so it never overlaps Dev's deploy or the delivery loop's host deploy watcher;
+#   step 4 also (re)installs that watcher (ok-loop-deploy.*, obj 902638).
 #   7. prints the exact rollback steps (also on failure). Those cover the code,
 #      the images and the database. The Cloudflare side is rolled back with its
 #      own commands, which are printed at the end of the run.
-# Nothing in INSTALL_DIR is deleted. Re-running is safe.
+# Nothing in INSTALL_DIR is deleted except old pre-update / pre-restore folders in
+# INSTALL_DIR/backups beyond the kept count (never the newest finished one, never
+# the one this run took). Re-running is safe.
 set -euo pipefail
 # shellcheck source=install/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# shellcheck source=install/card-browser-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/card-browser-lib.sh"
 
 CONFIG=; REF=main; REMOTE=origin; SKIP_BACKUP=0
 INSTALL_ARGS=()
@@ -45,7 +60,7 @@ while [ $# -gt 0 ]; do
     --skip-backup) SKIP_BACKUP=1 ;;
     --dry-run) DRY_RUN=1 ;;
     --) shift; INSTALL_ARGS=("$@"); break ;;
-    -h|--help) sed -n '2,33p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    -h|--help) sed -n '2,40p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) die "unknown argument: $1 (see --help)" ;;
   esac
   shift
@@ -57,6 +72,36 @@ CONFIG=$(cd "$(dirname "$CONFIG")" && pwd)/$(basename "$CONFIG")
 export DRY_RUN
 conf_load "$CONFIG"; conf_validate; ok_paths
 require_root
+# One code change at a time on this server (obj 902638): a person's update, Dev's
+# deploy and the delivery loop's host deploy watcher share this lock. Held for the
+# whole run; the deploy runners that call this file already hold it.
+[ "$DRY_RUN" -eq 1 ] || ok_deploy_lock 8
+
+# ── 0. Room on the disk (obj 902829) ──────────────────────────────────────────
+# Checked before anything is changed or read from git: an update that runs out of
+# disk fails late (at verify) and its rollback then needs room too. Needed: the
+# pre-update backup (about the size of the last one) plus DEPLOY_MIN_FREE_GB for the
+# images built beside the old ones. Too little = stop here, exit code 28, with what
+# is free and what is needed.
+step "Disk space"
+RESERVE_GB=$(conf DEPLOY_MIN_FREE_GB 10)
+if [ "$DRY_RUN" -eq 1 ]; then
+  log "  [dry-run] would check the free disk space (pre-update backup + ${RESERVE_GB} GB for new images)"
+else
+  need_backup=0
+  [ "$SKIP_BACKUP" -eq 1 ] || need_backup=$(ok_backup_estimate_bytes "$OK_DIR/backups" pre-update "$OK_STATE" none)
+  need_images=$((10#$RESERVE_GB * OK_GIB))
+  docker_root=$(docker info -f '{{.DockerRootDir}}' 2>/dev/null || true); [ -d "${docker_root:-}" ] || docker_root=/var/lib/docker
+  what="to update safely ($(ok_human_bytes "$need_backup") for the pre-update backup + ${RESERVE_GB} GB for the new images)"
+  if [ -d "$docker_root" ] && [ "$(stat -c %d "$docker_root" 2>/dev/null)" != "$(stat -c %d "$OK_DIR" 2>/dev/null)" ]; then
+    # Docker keeps its images on another disk: each disk needs its own share.
+    ok_space_check "$OK_DIR" $((need_backup + OK_GIB)) "$what" "$OK_DIR"
+    ok_space_check "$docker_root" "$need_images" "$what" "$OK_DIR"
+  else
+    ok_space_check "$OK_DIR" $((need_backup + need_images)) "$what" "$OK_DIR"
+  fi
+  log "  disk: $(ok_human_bytes "$(ok_free_bytes "$OK_DIR")") free, enough for this update"
+fi
 
 # git as the owner of the code folder (root-owned objects in a user's clone
 # would break that user's next `git pull`); safe.directory covers the rest.
@@ -138,7 +183,8 @@ step "Re-run the installer (./install.sh at the repo root)"
 i_args=(--config "$CONFIG")
 local_mode && i_args+=(--skip-cloudflare)
 [ "$DRY_RUN" -eq 1 ] && i_args+=(--dry-run)
-if ! bash "$OK_REPO_DIR/install.sh" "${i_args[@]}" "${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}"; then
+# 8>&-: the deploy lock stays with this script, never with a process install.sh leaves running.
+if ! bash "$OK_REPO_DIR/install.sh" "${i_args[@]}" "${INSTALL_ARGS[@]+"${INSTALL_ARGS[@]}"}" 8>&-; then
   warn "the installer failed on the new code — the site may be down"
   rollback_help
   exit 1
@@ -156,10 +202,16 @@ if [ "$DRY_RUN" -eq 1 ]; then
 else
   if bstat=$(app_internal GET /api/internal/install/browser-status 2>/dev/null); then
     log "  now running Playwright $(jq -r '.pins.playwright' <<<"$bstat") / Chromium $(jq -r '.pins.chromium' <<<"$bstat") (@playwright/mcp $(jq -r '.pins.playwright_mcp' <<<"$bstat"))"
-    log "  sandbox: $(jq -r 'if .sandbox then "on" else "OFF" end' <<<"$bstat"); egress guard: $(jq -r 'if .egress_guard.running then "running" else "NOT RUNNING" end' <<<"$bstat")"
+    log "  sandbox: $(jq -r 'if .sandbox then "on" else "OFF" end' <<<"$bstat"); egress guard: $(jq -r 'if .mode == "container" then "in the card-browser container" elif .egress_guard.running then "running" else "NOT RUNNING" end' <<<"$bstat")"
     while IFS= read -r w; do [ -z "$w" ] || warn "  card browser: $w"; done < <(jq -r '.warnings[]?' <<<"$bstat")
   else
     log "  (could not read the browser status from the app — run install/verify.sh)"
+  fi
+  if smoke=$(app_internal POST /api/internal/install/browser-smoke 2>/dev/null); then
+    if line=$(ok_cb_smoke_report "$smoke"); then log "  $line"; else warn "  $line"; fi
+    if line=$(ok_cb_saved_logins_report "$smoke"); then log "  $line"; else warn "  $line"; fi
+  else
+    warn "  could not run the card browser smoke test — run install/verify.sh"
   fi
   log "  To check whether a newer browser has shipped:"
   log "    npm view playwright version && npm view @playwright/mcp version"

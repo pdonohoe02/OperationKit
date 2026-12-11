@@ -147,12 +147,13 @@ describe('Secrets create modal — multi-organization scoping (obj 706458)', () 
 
   async function fillAndSubmit(key: string, value: string) {
     // The modal form's first text input (the page's ui/Select filters keep a hidden text input of their own).
-    const keyInput = container.querySelector('form input[type="text"]') as HTMLInputElement
+    // Scoped to the dialog: the page has forms of its own (Agent env access, obj 902603).
+    const keyInput = container.querySelector('[role="dialog"] form input[type="text"]') as HTMLInputElement
     const valueInput = container.querySelector('input[type="password"]') as HTMLInputElement
     flushSync(() => setInputValue(keyInput, key))
     flushSync(() => setInputValue(valueInput, value))
     await flush()
-    const form = container.querySelector('form') as HTMLFormElement
+    const form = container.querySelector('[role="dialog"] form') as HTMLFormElement
     flushSync(() => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
     await flush()
   }

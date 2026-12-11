@@ -262,6 +262,23 @@ describe('Needs you home (obj 902311)', () => {
     expect(text(pop())).toContain('Loop: Pricing page refresh · from Outreach Bot')
   })
 
+  it('Ready to close: a loop the person may close has a one-click Close; ticking several offers one bulk Close (obj 902832)', async () => {
+    const ready = (id: number, over: Record<string, unknown> = {}) => loopRow(id, { display_status: 'review', status_label: 'Waiting for review', state: 'review', completed_at: '2026-11-15 09:41:00', can_close: true, ...over })
+    loopsOn([ready(11), ready(13), ready(14, { can_close: false })], [loopRow(12, { can_close: true })])
+    const { container } = await mount()
+    await wait(0)
+    const section = container.querySelector('[data-testid="home-ready"]') as HTMLElement
+    expect([...section.querySelectorAll('[data-testid="loop-close-controls"]')].map(e => e.getAttribute('data-loop-id'))).toEqual(['11', '13'])
+    expect(container.querySelector('[data-testid="home-running"] [data-testid="loop-close-controls"]')).toBeNull()
+    expect(section.querySelector('[data-testid="loop-bulk-close"]')).toBeNull()
+    for (const box of section.querySelectorAll('[data-testid="loop-close-select"]')) await click(box)
+    expect(section.querySelector('[data-testid="loop-bulk-close-button"]')?.textContent).toBe('Close 2 selected')
+    await click(section.querySelector('[data-testid="loop-bulk-close-button"]'))
+    await wait(0)
+    const post = requests.find(r => r.method === 'POST' && r.url.endsWith('/loops/bulk-close'))
+    expect(post?.body).toEqual({ ids: [11, 13], close_review_cards: true })
+  })
+
   it('with loops on: the summary counts them, Ready to close shows the violet chip and the goal, Running the goal and the last action', async () => {
     loopsOn()
     const { container } = await mount()

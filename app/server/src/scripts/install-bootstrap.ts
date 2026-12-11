@@ -26,19 +26,32 @@
  *     (warning, not an error) if another user already holds the email.
  *   - sets the workspace's default agent pool to `agents` when given, and
  *     archives every other agent so the board only offers the enabled ones
- *   - archives every other EMPTY workspace (the code base seeds sample
- *     workspaces on boot; a client should only ever see its own). A workspace
- *     that holds cards is a real business and is left visible — see
- *     `archiveSampleWorkspaces`. Archive, never delete: boot-time seeding is
- *     INSERT OR IGNORE, so archived rows stay archived.
+ *   - archives the code-seeded SAMPLE workspaces that hold no data (obj 902608):
+ *     only slugs in `CODE_SEEDED_SAMPLE_WORKSPACE_SLUGS`, and never one with
+ *     cards, a repo, a project, a scoped secret or other members — see
+ *     `archiveSampleWorkspaces`. Archive, never delete. Each kept workspace is
+ *     logged with its reason.
+ *   - lists ARCHIVED workspaces that hold repos / secrets / projects / cards
+ *     (likely hidden by an older installer) with how to restore them. Never
+ *     restores anything itself.
+ *
+ * `password_only: true` (install/admin-password.sh, obj 902608) issues the
+ * break-glass setup password for an EXISTING admin and does nothing else: no
+ * workspace create, no workspace or agent archive, no membership change. It
+ * fails if the admin does not exist (run install.sh for that).
  *
  * Prints only non-secret status lines. Never prints the password.
  */
 import fs from 'fs'
+import path from 'path'
+import { fileURLToPath } from 'url'
 import bcrypt from 'bcrypt'
+import Database from 'better-sqlite3'
 import { getDb, initDb } from '../db/index.js'
 import { createWorkspace, getWorkspace, updateWorkspace } from '../services/workspaces.js'
-import { archiveSampleWorkspaces } from '../services/install-sample-workspaces.js'
+import {
+  archiveSampleWorkspaces, describeArchivedWithData, describeKept, findArchivedWorkspacesWithData, RESTORE_HINT,
+} from '../services/install-sample-workspaces.js'
 import { initSessionEnvModeForFreshInstall } from '../services/secret-env-policy.js'
 
 export interface BootstrapInput {
@@ -52,6 +65,8 @@ export interface BootstrapInput {
   admin_email?: string
   /** This install uses Cloudflare Access one-login (obj 900108). */
   access_one_login?: boolean
+  /** Issue the admin's setup password and touch nothing else (obj 902608). */
+  password_only?: boolean
 }
 
 const SLUG = /^[a-z0-9][a-z0-9-]{1,38}[a-z0-9]$/
@@ -71,6 +86,7 @@ export function validateBootstrapInput(raw: unknown): BootstrapInput {
     reset: v.reset === true,
     admin_email: str('admin_email').toLowerCase() || undefined,
     access_one_login: v.access_one_login === true,
+    password_only: v.password_only === true,
   }
   if (!SLUG.test(input.client_slug)) throw new Error('client_slug invalid')
   if (!input.client_name) throw new Error('client_name required')
@@ -85,6 +101,7 @@ export function validateBootstrapInput(raw: unknown): BootstrapInput {
 }
 
 export async function runBootstrap(input: BootstrapInput, log: (s: string) => void = console.log): Promise<void> {
+  if (input.password_only) return issueAdminPassword(input, log)
   const db = getDb()
 
   if (!getWorkspace(input.client_slug)) {
@@ -155,9 +172,10 @@ export async function runBootstrap(input: BootstrapInput, log: (s: string) => vo
     }
   }
 
-  const sample = archiveSampleWorkspaces(db, input.client_slug)
+  const sample = archiveSampleWorkspaces(db, input.client_slug, { installerUserId: userId })
   if (sample.archived.length) log(`archived ${sample.archived.length} empty sample workspace(s): ${sample.archived.join(', ')}`)
-  if (sample.kept.length) log(`left visible (not samples — they hold cards): ${sample.kept.map(k => `${k.slug} (${k.cards} card(s))`).join(', ')}`)
+  for (const k of sample.kept) log(`workspace ${describeKept(k)}: left visible`)
+  reportArchivedWithData(log)
   if (input.agents?.length) {
     const marks = input.agents.map(() => '?').join(',')
     db.prepare(`UPDATE agents SET archived = 0 WHERE slug IN (${marks})`).run(...input.agents)
@@ -171,12 +189,76 @@ export async function runBootstrap(input: BootstrapInput, log: (s: string) => vo
   ).run(userId, input.client_slug)
 }
 
+/**
+ * List archived workspaces that hold real data (obj 902608 one-time repair).
+ * Read-only: the operator decides what to restore.
+ */
+export function reportArchivedWithData(log: (s: string) => void, db: Database.Database = getDb()): void {
+  const hidden = findArchivedWorkspacesWithData(db)
+  if (!hidden.length) return
+  log(`WARNING: ${hidden.length} archived workspace(s) hold real data and may have been hidden by an earlier install run: ${hidden.map(describeArchivedWithData).join(', ')}`)
+  log(`  nothing was restored; to restore one: ${RESTORE_HINT}`)
+}
+
+/**
+ * install/admin-password.sh (obj 902608): set a new one-time setup password on
+ * an EXISTING admin and nothing else. Writes only that admin's users row
+ * (password, expiry, forced change and — as before — the Access email link).
+ * Never creates or archives a workspace or agent and never changes membership.
+ */
+export async function issueAdminPassword(
+  input: BootstrapInput,
+  log: (s: string) => void = console.log,
+  db: Database.Database = getDb(),
+): Promise<void> {
+  const existing = db.prepare('SELECT id FROM users WHERE username = ?').get(input.admin_username) as { id: number } | undefined
+  if (!existing) {
+    throw new Error(`admin ${input.admin_username} does not exist — run install.sh to create it; no password was issued`)
+  }
+  const expires = new Date(Date.now() + input.setup_hours! * 3600_000).toISOString()
+  let linked = false
+  if (input.admin_email) {
+    const holder = db.prepare('SELECT username FROM users WHERE lower(trim(email)) = ? AND id != ?')
+      .get(input.admin_email, existing.id) as { username: string } | undefined
+    if (holder) {
+      log(`admin ${input.admin_username}: NOT linked to ${input.admin_email} — user ${holder.username} already has that email`)
+    } else {
+      linked = true
+    }
+  }
+  // Same rule as the full bootstrap: no forced change only when the admin really
+  // has an Access identity to sign in with.
+  const forceChange = input.access_one_login && linked ? 0 : 1
+  const hash = await bcrypt.hash(input.setup_password, 12)
+  db.transaction(() => {
+    db.prepare(
+      `UPDATE users SET password_hash = ?, role = 'admin', must_change_password = ?, password_setup_expires_at = ? WHERE id = ?`,
+    ).run(hash, forceChange, expires, existing.id)
+    if (linked) db.prepare('UPDATE users SET email = ? WHERE id = ?').run(input.admin_email, existing.id)
+  })()
+  log(`admin ${input.admin_username}: new one-time setup password issued (expires ${expires})`)
+  if (linked) log(`admin ${input.admin_username}: linked to ${input.admin_email} (Cloudflare Access sign-in)`)
+  log('password only: no workspace, agent or membership was changed')
+  reportArchivedWithData(log, db)
+}
+
 const isMain = process.argv[1] && import.meta.url.endsWith(process.argv[1].split('/').pop()!)
 if (isMain) {
   try {
     const input = validateBootstrapInput(JSON.parse(fs.readFileSync(0, 'utf8')))
-    initDb()
-    await runBootstrap(input)
+    if (input.password_only) {
+      // Password only (obj 902608): open the existing DB as-is. No schema pass,
+      // no boot seeding — the running server already did that.
+      const dbPath = process.env.DB_PATH || path.join(path.dirname(fileURLToPath(import.meta.url)), '../../data/command-center.db')
+      if (!fs.existsSync(dbPath)) throw new Error(`database not found at ${dbPath} — run install.sh first`)
+      const db = new Database(dbPath, { fileMustExist: true })
+      db.pragma('busy_timeout = 5000')
+      db.pragma('foreign_keys = ON')
+      try { await issueAdminPassword(input, console.log, db) } finally { db.close() }
+    } else {
+      initDb()
+      await runBootstrap(input)
+    }
     console.log('bootstrap: ok')
   } catch (err) {
     console.error(`bootstrap: failed — ${(err as Error).message}`)

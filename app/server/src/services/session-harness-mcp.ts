@@ -147,7 +147,7 @@ export function writeGrokVocabShim(scriptDir: string, sessionId: string): string
     '## Harness Vocabulary',
     '',
     'When instructions reference Claude Code tool names, use these Grok equivalents:',
-    '- `mcp__google-workspace__*` → call the `google-workspace` MCP server tools',
+    '- `mcp__google-workspace__*` → call the `google-workspace` MCP server tools (Gmail drafts, Calendar, Drive, Docs, Sheets, Slides, Forms, as the card owner; list them with tools/list before saying Google access is missing)',
     '- `mcp__playwright__*` → call the `playwright` MCP server tools',
     '- `mcp__<server>__<tool>` → call the named MCP server tool directly',
     "- Claude `Bash` tool → use your shell execution tool (Grok's equivalent)",

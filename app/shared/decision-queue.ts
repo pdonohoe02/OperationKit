@@ -6,6 +6,7 @@
  * and the client (stack navigation, keyboard shortcuts) agree on one rule.
  */
 import type { DecisionView } from './decision-briefing.js'
+import type { NeedsYouReason } from './bot-work.js'
 
 /**
  * How urgent a waiting decision is. Computed from the card, never typed by a bot:
@@ -50,6 +51,12 @@ export interface DecisionQueueItem {
   /** The loop the decision (or its card) is in, if any (obj 902219). */
   loop?: DecisionQueueLoop | null
   urgency: DecisionUrgency
+  /**
+   * obj 902656: decisions from one loop (or card) show as ONE item with
+   * sub-questions. `key` is `decisionGroupKey`; `index` is 1-based; `size` is
+   * how many open asks the group has in this list.
+   */
+  group?: { key: string; index: number; size: number }
 }
 
 /**
@@ -170,3 +177,47 @@ export function hasNoBriefing(d: Pick<DecisionView, 'incomplete' | 'briefing'>):
 
 /** The plain line shown in place of a missing briefing. */
 export const NO_BRIEFING_TEXT = 'No briefing given — ask the bot what it needs before you choose.'
+
+/**
+ * L-27 A5 + C4(A): non-decision true human blockers counted in the orange
+ * "Needs you" badge alongside open decisions and Needs access cards
+ * (excluding Ready to close loops).
+ */
+export interface HumanBlockerCard {
+  id: number
+  title: string
+  status: string
+  workspace: string
+  bot: string | null
+  bot_name?: string | null
+  reasons: Exclude<NeedsYouReason, 'decision'>[]
+  needs_secret_names?: string[]
+  spent_usd?: number
+  ceiling_usd?: number | null
+  updated_at: string
+}
+
+export interface HumanBlockerLoop {
+  id: number
+  ref: string
+  title: string
+  workspace: string
+  owner_bot: string
+  owner_bot_name?: string | null
+  reason: string | null
+  updated_at: string
+}
+
+export interface HumanBlockersBreakdown {
+  decisions: number
+  access_needs: number
+  card_blockers: number
+  loop_blockers: number
+}
+
+export interface HumanBlockersResponse {
+  cards: HumanBlockerCard[]
+  loops: HumanBlockerLoop[]
+  access_needs_count: number
+  count: number
+}

@@ -332,6 +332,38 @@ describe('reply in thread', () => {
     expect(typeof summary.last_reply_at).toBe('string')
   })
 
+  it('main lists the thread as recent activity; reading the thread clears its unread mark (obj 902646)', async () => {
+    const parent = await botMessage(OWNER)
+    const before = contentsOf(await read(OWNER))
+    const t = (await openOn(OWNER, parent.id)).json.thread
+    expect((await read(OWNER)).json.thread_activity).toEqual([])
+    const sent = await say(OWNER, 'about that message', t.id)
+    // The thread lane's own answers carry no activity list: it is the main chat's view.
+    expect(sent.json.thread_activity).toBeUndefined()
+    expect((await read(OWNER, t.id)).json.thread_activity).toBeUndefined()
+
+    const mainNow = await read(OWNER)
+    expect(contentsOf(mainNow)).toEqual(before)
+    expect(mainNow.json.thread_activity).toHaveLength(1)
+    const row = mainNow.json.thread_activity[0]
+    expect(row).toMatchObject({ thread_id: t.id, parent_message_id: parent.id, parent_role: 'assistant', reply_count: 2, unread_count: 1 })
+    expect(row.last_reply.role).toBe('assistant')
+    expect(row.last_reply.id).toBeGreaterThan(Math.max(...(mainNow.json.messages as Loose[]).map(m => m.id)))
+    expect(mainNow.json.reply_threads[parent.id].unread_count).toBe(1)
+
+    // Only the person's own reply thread can be read; a named side thread has no marker of its own.
+    expect((await call('POST', `/agents/${SLUG}/threads/${t.id}/read`, { as: OTHER })).status).toBe(404)
+    expect((await call('POST', `/agents/second-bot/threads/${t.id}/read`, { as: OWNER })).status).toBe(404)
+    const side = (await newThread(OWNER, 'Named lane')).json.thread
+    expect((await call('POST', `/agents/${SLUG}/threads/${side.id}/read`, { as: OWNER })).status).toBe(404)
+    expect((await read(OWNER)).json.thread_activity[0].unread_count).toBe(1)
+
+    expect((await call('POST', `/agents/${SLUG}/threads/${t.id}/read`, { as: OWNER })).status).toBe(200)
+    const after = await read(OWNER)
+    expect(after.json.thread_activity[0]).toMatchObject({ thread_id: t.id, reply_count: 2, unread_count: 0 })
+    expect(contentsOf(after)).toEqual(before)
+  })
+
   it('refuses another person, another bot, a missing message and a message inside a thread', async () => {
     const parent = await botMessage(OWNER)
     expect((await openOn(OTHER, parent.id)).status).toBe(404)
@@ -362,5 +394,30 @@ describe('reply in thread', () => {
     expect(contentsOf(await read(OWNER))).toEqual([])
     expect((await read(OWNER, t.id)).status).toBe(404)
     expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_chat_messages').get()).toEqual({ n: 0 })
+  })
+
+  it('auto_thread: true on Main creates a reply thread automatically, puts the answer inside it as unread, and reading it clears unread (obj 902772)', async () => {
+    const sent = await call('POST', `/agents/${SLUG}/messages`, {
+      as: OWNER,
+      body: { text: 'What is our renewal rate?', auto_thread: true, client_msg_id: 'route-auto-0001' },
+    })
+    expect(sent.status).toBe(200)
+    expect(sent.json.auto_thread).toMatchObject({ thread_id: expect.any(Number), parent_message_id: expect.any(Number) })
+    const { thread_id: tid, parent_message_id: pid } = sent.json.auto_thread
+    expect((sent.json.messages as Loose[]).map(m => [m.id, m.role])).toEqual([[pid, 'user']])
+    expect(sent.json.reply_threads[pid]).toMatchObject({ thread_id: tid, reply_count: 1, unread_count: 1 })
+    expect(sent.json.thread_activity).toHaveLength(1)
+    expect(sent.json.thread_activity[0]).toMatchObject({ thread_id: tid, parent_message_id: pid, parent_role: 'user', reply_count: 1, unread_count: 1 })
+
+    // Thread holds the bot's reply; Main holds only the user's question.
+    const inThread = await read(OWNER, tid)
+    expect((inThread.json.messages as Loose[]).map(m => m.role)).toEqual(['assistant'])
+    const mainNow = await read(OWNER)
+    expect((mainNow.json.messages as Loose[]).map(m => [m.id, m.role])).toEqual([[pid, 'user']])
+    expect(mainNow.json.thread_activity[0].unread_count).toBe(1)
+
+    // Reading the thread clears its unread mark.
+    expect((await call('POST', `/agents/${SLUG}/threads/${tid}/read`, { as: OWNER })).status).toBe(200)
+    expect((await read(OWNER)).json.thread_activity[0].unread_count).toBe(0)
   })
 })

@@ -27,6 +27,13 @@
  * `last_confirmed` is NULL = unknown — never back-filled with created_at or
  * today (a date we do not know is not invented).
  *
+ * obj 902671: a pending proposal can be REVISED in place by the bot that made
+ * it, after the person replies to it in the chat. Three additive, nullable
+ * columns on `outcome_proposals` record that: `revised_at` (when the bot last
+ * replaced the content), `revision_count` and `revision_note` (the bot's one
+ * line on what changed). NULL = never revised. A revision never changes
+ * `status`: only the person's Approve click files anything.
+ *
  * Both tables hold free text a bot or person typed, so they are in
  * SCRUBBED_TABLES (a secret-shaped value never lands in them).
  */
@@ -69,7 +76,19 @@ export function initOutcomeIntakeSchema(db: Database.Database): void {
   for (const col of OUTCOME_RULE_REASON_COLUMNS) {
     if (!cols.has(col)) db.exec(`ALTER TABLE outcome_rules ADD COLUMN ${col} TEXT`)
   }
+  // obj 902671: additive, nullable. Existing rows keep NULL (= never revised).
+  const pcols = new Set((db.prepare('PRAGMA table_info(outcome_proposals)').all() as { name: string }[]).map(c => c.name))
+  for (const [col, type] of OUTCOME_PROPOSAL_REVISION_COLUMNS) {
+    if (!pcols.has(col)) db.exec(`ALTER TABLE outcome_proposals ADD COLUMN ${col} ${type}`)
+  }
 }
+
+/** The revision columns obj 902671 added to `outcome_proposals` (all nullable). */
+export const OUTCOME_PROPOSAL_REVISION_COLUMNS = [
+  ['revised_at', 'TEXT'],
+  ['revision_count', 'INTEGER'],
+  ['revision_note', 'TEXT'],
+] as const
 
 /** The reason columns obj 902361 added to `outcome_rules` (all nullable TEXT). */
 export const OUTCOME_RULE_REASON_COLUMNS = ['why', 'revisit', 'last_confirmed'] as const

@@ -40,6 +40,7 @@ import { findOpenDuplicate, isDuplicateGuardEnabled, recordDedupe } from '../../
 import { authorizeBotJob, type AuthorizeRefusal, type BotJobPrincipal } from './bot-authorization.js'
 import { decideBotJobStart, type StartDecision } from './bot-job-start.js'
 import { defaultModelIdIn } from '../model-registry.js'
+import { cardHasOwnTimeLimit, checkBotTimeLimit, pinBotTimeLimit } from '../bot-time-limit.js'
 
 /** The only job mode the MVP supports. Read-only is the whole security story. */
 export const MVP_JOB_MODE = 'read_only' as const
@@ -81,6 +82,15 @@ export interface CreateBotJobInput {
    * renders as its hard requirement. Omitted → NULL, as before.
    */
   completionGoal?: string | null
+  /**
+   * obj 902644: the time limit the bot asks for, in whole minutes. Checked here
+   * against the workspace's admin cap (`checkBotTimeLimit`; above the cap = refused,
+   * nothing filed) and pinned as the card's OWN limit inside the filing
+   * transaction, so the start decision below and the runner stop both read it
+   * through the one resolver. On a replay it is put on the card already filed
+   * only while that card is still queued and has no limit of its own.
+   */
+  timeLimitMinutes?: unknown
   /** Caller-stable key. A retry MUST reuse it; that is what makes G2 work. */
   idempotencyKey: string
   /** Who filled the card in (defaults to the requesting person). */
@@ -105,7 +115,7 @@ export interface CreateBotJobInput {
 
 export type CreateBotJobResult =
   | { ok: true; objectiveId: number; status: string; reused: boolean; reason: 'created' | 'idempotent_replay'; start: StartDecision; origin: BotJobOrigin }
-  | { ok: false; code: AuthorizeRefusal | 'duplicate' | 'invalid'; error: string; existingId?: number }
+  | { ok: false; code: AuthorizeRefusal | 'duplicate' | 'invalid' | 'invalid_time_limit' | 'time_limit_above_cap' | 'time_limit_no_cap'; error: string; existingId?: number }
 
 function trimmed(v: unknown, max: number): string {
   return typeof v === 'string' ? v.trim().slice(0, max) : ''
@@ -147,11 +157,33 @@ export function createBotJob(db: Database, input: CreateBotJobInput): CreateBotJ
   // outside the registry whatever the caller resolved (possibly nothing).
   const cardOwnerBot = principal.bot ? principal.bot.id : trimmed(input.chatBot?.ownerBot, 200) || null
 
+  // obj 902644: a bot-set time limit is checked against the admin's cap BEFORE
+  // anything is filed or changed.
+  const limit = checkBotTimeLimit(db, principal.workspace, input.timeLimitMinutes)
+  if (!limit.ok) return { ok: false, code: limit.code, error: limit.error }
+
   // (2) Exact replay. Checked BEFORE the title guard so a retry is a quiet
   // success rather than a "duplicate" refusal the caller has to interpret.
   const replay = findJobByIdempotency(db, principal.userId, principal.agentSlug, idempotencyKey)
   if (replay) {
-    const row = db.prepare('SELECT status FROM objectives WHERE id = ?').get(replay.objective_id) as { status: string } | undefined
+    const row = db.prepare('SELECT status, workspace FROM objectives WHERE id = ?').get(replay.objective_id) as { status: string; workspace: string | null } | undefined
+    // A retry that now names a limit puts it on the SAME card, when that card is
+    // still waiting in queue with no limit of its own. Never a second card, and
+    // never a change to a limit somebody already set or to a card that ran.
+    if (limit.minutes !== null && row?.status === 'queue' && !cardHasOwnTimeLimit(db, replay.objective_id)) {
+      // The replay lookup is not keyed by workspace, so the card found can sit in
+      // ANOTHER workspace than the one this call names. The cap that counts is the
+      // CARD's own workspace's: above it, refuse and pin nothing.
+      const cardWorkspace = row.workspace || principal.workspace
+      const own = checkBotTimeLimit(db, cardWorkspace, limit.minutes)
+      if (!own.ok) {
+        return { ok: false, code: own.code, error: own.error.replace('The card was NOT filed.', `Card #${replay.objective_id} (already filed, in ${cardWorkspace}) was NOT changed and nothing new was filed.`) }
+      }
+      pinBotTimeLimit(db, replay.objective_id, cardWorkspace, limit.minutes, principal.agentSlug)
+      const start = decideBotJobStart(db, { objectiveId: replay.objective_id, workspace: cardWorkspace })
+      db.prepare('UPDATE bot_job_origins SET start_mode = ? WHERE objective_id = ?').run(start.allowed ? 'auto' : 'manual', replay.objective_id)
+      return { ok: true, objectiveId: replay.objective_id, status: row.status, reused: true, reason: 'idempotent_replay', start, origin: getJobOrigin(db, replay.objective_id)! }
+    }
     return {
       ok: true,
       objectiveId: replay.objective_id,
@@ -215,6 +247,7 @@ export function createBotJob(db: Database, input: CreateBotJobInput): CreateBotJ
     const id = Number(info.lastInsertRowid)
     linkInheritedLoop(db, id) // obj 902217: a child of a loop card joins its loop
     input.afterInsert?.(db, id)
+    if (limit.minutes !== null) pinBotTimeLimit(db, id, principal.workspace, limit.minutes, principal.agentSlug)
     // The thread linkage the existing chat UI already reads.
     db.prepare('INSERT OR IGNORE INTO agent_chat_cards (objective_id, user_id, agent_slug) VALUES (?, ?, ?)').run(id, principal.userId, principal.agentSlug)
     // owner_bot is NOT NULL on this table: '' = a chat bot outside the registry

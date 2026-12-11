@@ -31,6 +31,7 @@ import { MENU_CONTENT, menuRowClass } from '../ui/Menu'
 export interface MenuItem {
   key: string
   label: string
+  testId?: string
   icon?: ReactNode
   onSelect?: () => void
   /** Opens a submenu. */
@@ -53,7 +54,12 @@ export interface MenuAnchor {
 }
 
 // Same panel and row look as every other menu (ui/Menu); a little wider for hints.
-const CONTENT = cn(MENU_CONTENT, 'w-[240px]')
+// On narrow touch viewports (presentation="sheet") span the full width as a mobile action sheet.
+const CONTENT = cn(
+  MENU_CONTENT,
+  'w-[240px]',
+  'data-[presentation=sheet]:w-full data-[presentation=sheet]:max-w-none data-[presentation=sheet]:rounded-b-none data-[presentation=sheet]:rounded-t-2xl data-[presentation=sheet]:border-x-0 data-[presentation=sheet]:border-b-0 data-[presentation=sheet]:p-2 data-[presentation=sheet]:pb-[max(0.75rem,env(safe-area-inset-bottom))]',
+)
 const rowClass = (item: MenuItem) => menuRowClass({ danger: item.danger })
 
 function RowBody({ item, icon }: { item: MenuItem; icon?: ReactNode }) {
@@ -89,6 +95,7 @@ function ActionItem({ item }: { item: MenuItem }) {
     <SdkMenuItem
       value={item.key}
       label={item.label}
+      data-testid={item.testId}
       disabled={item.disabled}
       destructive={item.danger}
       onSelect={() => item.onSelect?.()}
@@ -152,6 +159,7 @@ export function ContextMenu({
   items,
   anchor,
   onClose,
+  testId,
 }: {
   /** The menu's accessible name, e.g. "Actions for Dev Bot". */
   label: string
@@ -159,6 +167,7 @@ export function ContextMenu({
   anchor: MenuAnchor
   /** `restoreFocus` is true when the person closed it with Escape or by picking an item. */
   onClose: (restoreFocus: boolean) => void
+  testId?: string
 }) {
   const [menu] = useState(() => createMenuController())
   // What had focus when it opened (the "⋯" button, or the row for a right-click):
@@ -186,6 +195,7 @@ export function ContextMenu({
     <Menu controller={menu} presentation="auto" loop>
       <MenuContent
         aria-label={label}
+        data-testid={testId}
         finalFocus={() => (opener && opener !== document.body && opener.isConnected ? opener : null)}
         side="bottom" align="start" collisionPadding={8} className={CONTENT} onContextMenu={(e) => e.preventDefault()}>
         <Items items={items} />

@@ -43,6 +43,7 @@ fs.mkdirSync(path.join(DATA_DIR, 'dev-ops'), { recursive: true })
 process.env.CC_DEV_OPS_DATA_DIR = DATA_DIR
 process.env.CC_DEV_OPS_HOST_DATA_DIR = '/srv/ok/state/data'
 process.env.CC_DEV_OPS_HEALTH_URL = 'https://ai.example.test/api/health'
+process.env.CC_DEV_DEPLOY_WAIT_MS = '0'
 process.env.OK_DOMAIN = 'ai.example.test'
 process.env.CC_DEV_OPS_ZONE = 'example.test'
 // The owner's sign-in address is held in a SECRET env var; tests use a stand-in.
@@ -109,6 +110,7 @@ async function fakeExec(file: string, args: string[]): Promise<string> {
   if (args[0] === 'pr' && args[1] === 'merge') { p.state = 'MERGED'; return '' }
   throw new Error(`unexpected gh ${args.join(' ')}`)
 }
+vi.mock('node-pty', () => ({ spawn: vi.fn(), default: { spawn: vi.fn() } }))
 vi.mock('../ci-green-gate-github.js', async importOriginal => {
   const actual = await importOriginal<Record<string, unknown>>()
   return { ...actual, defaultExec: (f: string, a: string[]) => fakeExec(f, a) }
@@ -136,7 +138,10 @@ const { accessGuard, dnsGuard, protectedAccessEmails, protectedAccessHashes, ACC
 const { registerKnownSecret, clearRegisteredSecretsForTests } = await import('../secret-redaction.js')
 const { DEV_OPS_FNS } = await import('../agent-chat/dev-ops-tools.js')
 const { describeEndState, sameCommit, countChecks, endStateRepos } = await import('./end-state.js')
-const { deployOutcome } = await import('./deploy.js')
+const { deployOutcome, deployStatus, startDevDeploy, settleDeploys } = await import('./deploy.js')
+const { getThread } = await import('../agent-chat/threads.js')
+const { watcherRequestPath, watcherResultPath, WATCHER_DIR, WATCHER_HEARTBEAT_FILE } = await import('../delivery-loop/host-watcher.js')
+const { devDeployFacts } = await import('../../routes/internal-delivery-loop.js')
 const { __resetBuildInfoForTests } = await import('../../lib/build-info.js')
 
 type Agent = import('../agent-chat/agent-defs.js').ChatAgent
@@ -241,7 +246,26 @@ beforeEach(() => {
   getDb().prepare("DELETE FROM settings WHERE key IN ('grant_merge_reserved_prs', 'dev_ops_protected_access_emails', 'dev_ops_wake_merge_enabled')").run()
   getDb().prepare('DELETE FROM dev_ops_deploys').run()
   getDb().prepare("UPDATE dev_ops_pending_merges SET status = 'failed' WHERE status = 'waiting'").run()
+  fs.rmSync(path.join(DATA_DIR, WATCHER_DIR), { recursive: true, force: true })
+  fs.rmSync(path.join(DATA_DIR, 'dev-ops'), { recursive: true, force: true })
+  fs.mkdirSync(path.join(DATA_DIR, 'dev-ops'), { recursive: true })
 })
+
+function writeWatcherHeartbeat(overrides: Record<string, unknown> = {}) {
+  const dir = path.join(DATA_DIR, WATCHER_DIR)
+  fs.mkdirSync(dir, { recursive: true })
+  fs.writeFileSync(path.join(dir, WATCHER_HEARTBEAT_FILE), JSON.stringify({
+    v: 1,
+    at: new Date().toISOString(),
+    enabled: true,
+    head: '0e7efcbc7b5e90b879670c1ffb466b7ee4ceca5e',
+    origin_repo: 'acme/public',
+    update_running: false,
+    next_allowed_at: new Date(Date.now() - 60_000).toISOString(),
+    last: null,
+    ...overrides,
+  }))
+}
 
 describe('1. the one admin switch and the gate', () => {
   it('offers every tool to Operation Kit Dev, for an admin, in a live chat, by default', () => {
@@ -490,31 +514,115 @@ describe('5. close cards the owner merged by hand', () => {
   })
 })
 
-describe('6. deploy: the standard update.sh flow', () => {
-  it('starts the host runner detached with the exact paths; message names the exact command; no skip/force flag', async () => {
+describe('6. deploy: the standard update.sh flow via host deploy watcher (obj 902740)', () => {
+  beforeEach(() => {
+    writeWatcherHeartbeat()
+  })
+
+  it('writes deploy-request.json for the host watcher with ZERO privileged docker spawns; message names the exact command; no skip/force flag', async () => {
     const r = (await call('dev_deploy', { note: 'ship #880' })).result as Loose
-    expect(r).toMatchObject({ ok: true, code: 'started' })
-    // One deploy run; the only other host call is the read-only look at what is live (obj 901495).
-    expect(host.calls.filter(h => h.args[0] !== 'src-info')).toHaveLength(1)
-    const c = host.calls.find(h => h.args[0] === 'deploy')!
-    expect(c.opts.detached).toBe(true)
-    expect(c.args).toEqual(['deploy', '/opt/operationkit-src', '/opt/operationkit-src/client.conf', String(r.deploy_id), 'https://ai.example.test/api/health', '/srv/ok/state/data'])
+    expect(r).toMatchObject({ ok: true, code: 'started', via: 'host_watcher', step: 'requested' })
+    // No privileged container spawn (not even src-info) in dev_deploy.
+    expect(host.calls).toEqual([])
+    const req = JSON.parse(fs.readFileSync(watcherRequestPath(DATA_DIR), 'utf8')) as Loose
+    expect(req).toEqual({ v: 1, kind: 'dev_deploy', deploy_id: r.deploy_id, requested_at: expect.any(String) })
+    expect(devDeployFacts(getDb(), r.deploy_id)).toEqual({ id: r.deploy_id, state: 'started', by_admin: true })
     expect(r.message).toContain('sudo bash /opt/operationkit-src/install/update.sh --config /opt/operationkit-src/client.conf')
-    const argv = hostDockerArgs(c.image, c.args, c.opts, 'SCRIPT').join(' ')
-    expect(argv).not.toMatch(/--skip-cloudflare|--skip-backup|--force/)
-    // The runner's executable lines: update.sh is called exactly one way, and no line passes a skip/force flag.
+    // The runner's executable lines: update.sh is called exactly two ways — Dev's deploy (plain) and the
+    // delivery loop's loop-deploy (pinned to its bare store, obj 902598) — and no line passes a skip/force flag.
     const code = fs.readFileSync(path.join(__dirname, 'host-runner.sh'), 'utf8').split('\n').filter(l => !/^\s*#/.test(l))
-    expect(code.filter(l => l.includes('install/update.sh')).map(l => l.trim())).toEqual(['sudo bash "$SRC/install/update.sh" --config "$CONFIG_FILE"'])
+    expect(code.filter(l => l.includes('install/update.sh')).map(l => l.trim())).toEqual([
+      'sudo env OK_DEPLOY_LOCK_HELD=1 bash "$SRC/install/update.sh" --config "$CONFIG_FILE" --remote "$BARE" --ref main',
+      'sudo env OK_DEPLOY_LOCK_HELD=1 bash "$SRC/install/update.sh" --config "$CONFIG_FILE"',
+    ])
     expect(code.join('\n')).not.toMatch(/--skip-cloudflare|--skip-backup|--force|--replace-dns/)
-    expect(lastAudit()).toMatchObject({ action: 'deploy', outcome: 'started' })
+    expect(lastAudit()).toMatchObject({ action: 'deploy', outcome: 'started', code: 'started' })
+  })
+
+  it('refuses before writing deploy-request.json when the host watcher is missing, off, stale, busy, or rate-limited (zero docker calls)', async () => {
+    // Missing heartbeat
+    fs.rmSync(path.join(DATA_DIR, WATCHER_DIR), { recursive: true, force: true })
+    expect(((await call('dev_deploy', {})).result as Loose)).toMatchObject({ ok: false, code: 'watcher_missing' })
+    // Switched off
+    writeWatcherHeartbeat({ enabled: false })
+    expect(((await call('dev_deploy', {})).result as Loose)).toMatchObject({ ok: false, code: 'watcher_off' })
+    // Stale
+    writeWatcherHeartbeat({ at: '2026-12-08T10:00:00.000Z' })
+    expect(((await call('dev_deploy', {})).result as Loose)).toMatchObject({ ok: false, code: 'watcher_stale' })
+    // update.sh already running
+    writeWatcherHeartbeat({ update_running: true })
+    expect(((await call('dev_deploy', {})).result as Loose)).toMatchObject({ ok: false, code: 'update_running' })
+    // Rate-limited
+    writeWatcherHeartbeat({ next_allowed_at: new Date(Date.now() + 5 * 60_000).toISOString() })
+    expect(((await call('dev_deploy', {})).result as Loose)).toMatchObject({ ok: false, code: 'rate_limited' })
+
+    expect(host.calls).toEqual([])
+    expect(fs.existsSync(watcherRequestPath(DATA_DIR))).toBe(false)
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM dev_ops_deploys').get()).toEqual({ n: 0 })
+    expect(lastAudit()).toMatchObject({ action: 'deploy', outcome: 'refused', code: 'rate_limited' })
   })
 
   it('one at a time', async () => {
     await call('dev_deploy', {})
     const second = (await call('dev_deploy', {})).result as Loose
     expect(second.code).toBe('deploy_running')
-    expect(host.calls.filter(h => h.args[0] === 'deploy')).toHaveLength(1)
+    expect(host.calls).toEqual([])
     expect(lastAudit()).toMatchObject({ action: 'deploy', outcome: 'refused', code: 'deploy_running' })
+  })
+
+  it('polls until the watcher picks up deploy-request.json and transitions deploy-<id>.json to running', async () => {
+    let ticks = 0
+    const r = await startDevDeploy({ userId: OWNER, username: 'operator', botSlug: DEV_OPS_BOT_SLUG }, 'poll pickup', Date.now, {
+      waitMs: 2_000,
+      pollMs: 10,
+      sleep: async () => {
+        ticks += 1
+        if (ticks === 1) {
+          const req = JSON.parse(fs.readFileSync(watcherRequestPath(DATA_DIR), 'utf8')) as { deploy_id: number }
+          fs.rmSync(watcherRequestPath(DATA_DIR))
+          fs.writeFileSync(path.join(DATA_DIR, 'dev-ops', `deploy-${req.deploy_id}.json`), JSON.stringify({
+            id: req.deploy_id, state: 'running', step: 'update', message: 'running update.sh',
+          }))
+        }
+      },
+    })
+    expect(r).toMatchObject({ ok: true, code: 'started', via: 'host_watcher', picked_up: true, step: 'update' })
+    expect(r.message).toContain('picked up by the host deploy watcher')
+    expect(host.calls).toEqual([])
+  })
+
+  it('polls and immediately settles when the watcher finishes quickly or refuses the request', async () => {
+    // Fast successful deploy
+    const okRun = await startDevDeploy({ userId: OWNER, username: 'operator', botSlug: DEV_OPS_BOT_SLUG }, 'fast ok', Date.now, {
+      waitMs: 2_000,
+      pollMs: 10,
+      sleep: async () => {
+        const req = JSON.parse(fs.readFileSync(watcherRequestPath(DATA_DIR), 'utf8')) as { deploy_id: number }
+        fs.rmSync(watcherRequestPath(DATA_DIR))
+        fs.writeFileSync(path.join(DATA_DIR, 'dev-ops', `deploy-${req.deploy_id}.json`), JSON.stringify({
+          id: req.deploy_id, state: 'deployed', step: 'done', message: 'deployed', from_sha: '0e7efcbc7b5e', to_sha: 'a1b2c3d4e5f6', backup_dir: '/opt/operationkit/backups/pre-update-x',
+        }))
+      },
+    })
+    expect(okRun).toMatchObject({ ok: true, code: 'deployed', via: 'host_watcher', picked_up: true, deploy: { status: 'deployed', new_code_live: true } })
+
+    // Clear cooldown for second check: watcher refusal written to delivery-loop/results/<id>.json
+    getDb().prepare('DELETE FROM dev_ops_deploys').run()
+    const refusedRun = await startDevDeploy({ userId: OWNER, username: 'operator', botSlug: DEV_OPS_BOT_SLUG }, 'fast refuse', Date.now, {
+      waitMs: 2_000,
+      pollMs: 10,
+      sleep: async () => {
+        const req = JSON.parse(fs.readFileSync(watcherRequestPath(DATA_DIR), 'utf8')) as { deploy_id: number }
+        fs.rmSync(watcherRequestPath(DATA_DIR))
+        fs.mkdirSync(path.join(DATA_DIR, WATCHER_DIR, 'results'), { recursive: true })
+        fs.writeFileSync(watcherResultPath(DATA_DIR, req.deploy_id), JSON.stringify({
+          v: 1, deploy_id: req.deploy_id, status: 'failed', step: 'request', code: 'rate_limited', live_sha: '0e7efcbc7b5e90b879670c1ffb466b7ee4ceca5e', backup_dir: '', at: new Date().toISOString(),
+        }))
+      },
+    })
+    expect(refusedRun).toMatchObject({ ok: false, code: 'failed', via: 'host_watcher', picked_up: true, deploy: { status: 'failed', step: 'request' } })
+    expect(refusedRun.message).toContain('rate_limited')
+    expect(host.calls).toEqual([])
   })
 
   it.each([
@@ -562,6 +670,38 @@ describe('6. deploy: the standard update.sh flow', () => {
     expect(((await call('dev_deploy_status', {})).result as Loose).deploys[0]).toMatchObject({ status: 'deployed', new_code_live: true })
   })
 
+  it('dev_deploy_status settles a watcher refusal result file and an unpicked request after 10 minutes', async () => {
+    const r = (await call('dev_deploy', {})).result as Loose
+    fs.mkdirSync(path.join(DATA_DIR, WATCHER_DIR, 'results'), { recursive: true })
+    fs.writeFileSync(watcherResultPath(DATA_DIR, r.deploy_id), JSON.stringify({
+      v: 1, deploy_id: r.deploy_id, status: 'failed', step: 'request', code: 'dev_ops_off', live_sha: '0e7efcbc7b5e90b879670c1ffb466b7ee4ceca5e', backup_dir: '', at: new Date().toISOString(),
+    }))
+    const s1 = (await call('dev_deploy_status', {})).result as Loose
+    expect(s1.deploys[0]).toMatchObject({ id: r.deploy_id, status: 'failed', step: 'preflight' })
+    expect(s1.deploys[0].message).toContain('dev_ops_off')
+    expect(getDb().prepare("SELECT outcome, code FROM dev_ops_audit WHERE action = 'deploy_settled' ORDER BY id DESC LIMIT 1").get()).toEqual({ outcome: 'failed', code: 'dev_ops_off' })
+
+    // Unpicked request expires after 10 minutes and cleans up deploy-request.json
+    getDb().prepare('DELETE FROM dev_ops_deploys').run()
+    const r2 = (await call('dev_deploy', {})).result as Loose
+    expect(fs.existsSync(watcherRequestPath(DATA_DIR))).toBe(true)
+    const rows = deployStatus(3, () => Date.now() + 11 * 60_000)
+    expect(rows[0]).toMatchObject({ id: r2.deploy_id, status: 'failed', step: 'request' })
+    expect(rows[0].message).toContain('not_picked_up')
+    expect(fs.existsSync(watcherRequestPath(DATA_DIR))).toBe(false)
+  })
+
+  it('devDeployFacts verifies admin role and operation-kit-dev bot_slug', () => {
+    const db = getDb()
+    const adminId = Number(db.prepare("INSERT INTO dev_ops_deploys (bot_slug, user_id, status) VALUES ('operation-kit-dev', ?, 'started')").run(OWNER).lastInsertRowid)
+    const memberId = Number(db.prepare("INSERT INTO dev_ops_deploys (bot_slug, user_id, status) VALUES ('operation-kit-dev', ?, 'started')").run(MEMBER).lastInsertRowid)
+    const loopId = Number(db.prepare("INSERT INTO dev_ops_deploys (bot_slug, user_id, status) VALUES ('delivery-loop', ?, 'started')").run(OWNER).lastInsertRowid)
+    expect(devDeployFacts(db, adminId)).toEqual({ id: adminId, state: 'started', by_admin: true })
+    expect(devDeployFacts(db, memberId)).toEqual({ id: memberId, state: 'started', by_admin: false })
+    expect(devDeployFacts(db, loopId)).toBeNull()
+    expect(devDeployFacts(db, 999999)).toBeNull()
+  })
+
   it('a deploys table made before the unchanged status existed is widened once, rows kept', async () => {
     const db = getDb()
     db.exec(`
@@ -582,12 +722,89 @@ describe('6. deploy: the standard update.sh flow', () => {
     db.prepare("UPDATE dev_ops_deploys SET status = 'unchanged' WHERE id = 41").run()
     expect(Number(db.prepare("INSERT INTO dev_ops_deploys (bot_slug) VALUES ('operation-kit-dev')").run().lastInsertRowid)).toBe(42)
   })
+})
 
-  it('a host that cannot start the run is a failed deploy, audited', async () => {
-    host.reply = () => ({ code: 125, stdout: '', stderr: 'docker: Cannot connect to the Docker daemon' })
-    const r = (await call('dev_deploy', {})).result as Loose
-    expect(r.code).toBe('spawn_failed')
-    expect(lastAudit()).toMatchObject({ action: 'deploy', outcome: 'failed', code: 'spawn_failed' })
+describe('6b. settle notifications post to chat and loop, exactly once (obj 902811)', () => {
+  beforeEach(() => {
+    writeWatcherHeartbeat()
+  })
+
+  // loop_events is append-only (trigger-enforced) and agent_chat_messages is
+  // shared with other describe blocks' fixtures, so this block never truncates
+  // either table between tests — every helper below is scoped to the ONE
+  // loop / deploy a given test created, never a global count.
+  function loop(title: string): number {
+    const at = new Date().toISOString()
+    return Number(getDb().prepare(
+      `INSERT INTO loops (workspace, title, goal, state, owner_bot, requested_by_user_id, origin_kind, last_activity_at, created_at, updated_at)
+       VALUES (?, ?, 'goal', 'open', ?, ?, 'manual', ?, ?, ?)`,
+    ).run(WS, title, DEV_OPS_BOT_SLUG, OWNER, at, at, at).lastInsertRowid)
+  }
+  const loopUpdates = (loopId: number) => getDb().prepare("SELECT body FROM loop_events WHERE loop_id = ? AND kind = 'update'").all(loopId) as Array<{ body: string }>
+  const chatNoticesForDeploy = (deployId: number) => getDb().prepare("SELECT content, thread_id, meta FROM agent_chat_messages WHERE agent_slug = ? AND user_id = ? AND meta LIKE '%dev_deploy_settled%' AND meta LIKE ?").all(DEV_OPS_BOT_SLUG, OWNER, `%"deploy_id":${deployId}%`) as Array<{ content: string; thread_id: number | null; meta: string }>
+
+  it('posts the settled outcome to the loop and the main chat lane, exactly once', async () => {
+    const l = loop('A3 notify loop')
+    const r = (await call('dev_deploy', { loop_id: l })).result as Loose
+    expect(r.ok).toBe(true)
+    const id = r.deploy_id as number
+    // Simulate the watcher writing a finished result file, then let the tick settle it.
+    fs.writeFileSync(path.join(DATA_DIR, 'dev-ops', `deploy-${id}.json`), JSON.stringify({
+      id, state: 'deployed', step: 'done', message: 'deployed', from_sha: '0e7efcbc7b5e', to_sha: 'a1b2c3d4e5f6', backup_dir: '/opt/operationkit/backups/pre-update-x',
+    }))
+    expect(settleDeploys()).toContain(id)
+
+    expect(loopUpdates(l)).toHaveLength(1)
+    expect(loopUpdates(l)[0].body).toContain(`Deploy #${id}`)
+    const notices = chatNoticesForDeploy(id)
+    expect(notices).toHaveLength(1)
+    expect(notices[0].thread_id).toBeNull()
+    expect(notices[0].content).toContain(`Deploy #${id}`)
+
+    // A second settle pass (a later tick, or a restart that re-ran settleDeploys)
+    // never posts again: the row is already claimed (notified_at set).
+    expect(settleDeploys()).not.toContain(id)
+    expect(loopUpdates(l)).toHaveLength(1)
+    expect(chatNoticesForDeploy(id)).toHaveLength(1)
+  })
+
+  it('posts to a side thread when the deploy was asked for there, and to no loop when none was given', async () => {
+    const { createThread } = await import('../agent-chat/threads.js')
+    const thread = createThread(OWNER, DEV_OPS_BOT_SLUG, 'ops thread')
+    const r = (await call('dev_deploy', {}, ctx(DEV, { lane: { kind: 'thread', id: thread.id } }))).result as Loose
+    const id = r.deploy_id as number
+    fs.writeFileSync(path.join(DATA_DIR, 'dev-ops', `deploy-${id}.json`), JSON.stringify({ id, state: 'unchanged', step: 'done', message: 'nothing new', from_sha: 'a', to_sha: 'a' }))
+    settleDeploys()
+    const notices = chatNoticesForDeploy(id)
+    expect(notices).toHaveLength(1)
+    expect(notices[0].thread_id).toBe(thread.id)
+    expect(getThread(OWNER, DEV_OPS_BOT_SLUG, thread.id)).not.toBeNull()
+    expect(getDb().prepare('SELECT loop_id FROM dev_ops_deploys WHERE id = ?').get(id)).toEqual({ loop_id: null })
+  })
+
+  it('a deploy with no chat/loop origin (e.g. started outside chat) settles with nothing to post, and is never retried', async () => {
+    const id = Number(getDb().prepare("INSERT INTO dev_ops_deploys (bot_slug, status, step) VALUES ('delivery-loop', 'started', 'starting')").run().lastInsertRowid)
+    fs.writeFileSync(path.join(DATA_DIR, 'dev-ops', `deploy-${id}.json`), JSON.stringify({ id, state: 'deployed', step: 'done', message: 'deployed', from_sha: 'a', to_sha: 'b' }))
+    expect(settleDeploys()).toContain(id)
+    expect(getDb().prepare('SELECT notified_at FROM dev_ops_deploys WHERE id = ?').get(id)).toMatchObject({ notified_at: expect.any(String) })
+    expect(chatNoticesForDeploy(id)).toHaveLength(0)
+  })
+
+  it('refuses an unknown loop_id up front rather than silently dropping the notification', async () => {
+    await expect(call('dev_deploy', { loop_id: 999999 })).rejects.toThrow(/Loop L-999999 not found/)
+  })
+
+  it('a notify failure (loop gone after the deploy was queued) never stops the deploy row from settling', async () => {
+    const l = loop('vanishing loop')
+    const r = (await call('dev_deploy', { loop_id: l }, ctx(DEV))).result as Loose
+    const id = r.deploy_id as number
+    getDb().prepare('DELETE FROM loops WHERE id = ?').run(l) // the loop is gone by the time it settles
+    fs.writeFileSync(path.join(DATA_DIR, 'dev-ops', `deploy-${id}.json`), JSON.stringify({ id, state: 'deployed', step: 'done', message: 'deployed', from_sha: 'a', to_sha: 'b' }))
+    expect(() => settleDeploys()).not.toThrow()
+    expect(settleDeploys()).not.toContain(id) // already settled by the call above
+    expect(getDb().prepare('SELECT status FROM dev_ops_deploys WHERE id = ?').get(id)).toEqual({ status: 'deployed' })
+    // The chat side still posted fine even though the loop post failed.
+    expect(chatNoticesForDeploy(id)).toHaveLength(1)
   })
 })
 
@@ -855,7 +1072,22 @@ describe('10. the real end state: merged sha, live commit, public main, private 
     expect(allAuditText()).not.toContain(FAKE_CF_TOKEN)
   })
 
+  it('when a fresh host watcher heartbeat exists, dev_deploy_status reads host head/origin_repo without spawning a privileged container', async () => {
+    writeWatcherHeartbeat({ head: LIVE, origin_repo: PUBLIC })
+    const out = await call('dev_deploy_status', {})
+    const es = (out.result as Loose).end_state
+    expect(es).toMatchObject({
+      live_commit: LIVE.slice(0, 12),
+      source_checkout: { head: LIVE, origin_repo: PUBLIC },
+      public_main: { repo: PUBLIC, sha: LIVE },
+      sync_pr: { repo: PUBLIC, number: 135, state: 'OPEN' },
+      state: 'merged_not_deployed',
+    })
+    expect(host.calls).toEqual([])
+  })
+
   it('deploy rows say whether the commit moved: "deploy ran, nothing changed" when it did not', async () => {
+    writeWatcherHeartbeat({ head: LIVE, origin_repo: PUBLIC })
     const settle = async (from: string, to: string) => {
       getDb().prepare('DELETE FROM dev_ops_deploys').run()
       const r = (await call('dev_deploy', {})).result as Loose
@@ -870,6 +1102,7 @@ describe('10. the real end state: merged sha, live commit, public main, private 
     const moved = await settle(LIVE, NEWER)
     expect((moved.result as Loose).deploys[0]).toMatchObject({ status: 'deployed', changed: true })
     expect((moved.result as Loose).deploys[0].outcome).toContain(`Deployed: the code moved from ${LIVE.slice(0, 12)} to ${NEWER.slice(0, 12)}`)
+    expect(host.calls).toEqual([])
   })
 
   it('deployOutcome: running / rolled back / failed never read as shipped', () => {
@@ -879,28 +1112,33 @@ describe('10. the real end state: merged sha, live commit, public main, private 
     expect(deployOutcome({ status: 'deployed', from_sha: 'unknown', to_sha: 'unknown' })).toMatchObject({ changed: null })
   })
 
-  it('dev_deploy says up front when there is nothing new to deploy (and still runs what was asked)', async () => {
+  it('dev_deploy says up front when there is nothing new to deploy (and still writes deploy-request.json with zero docker spawns)', async () => {
+    writeWatcherHeartbeat({ head: LIVE, origin_repo: PUBLIC })
     const out = await call('dev_deploy', { note: 'ship it' })
     const r = out.result as Loose
-    expect(r).toMatchObject({ ok: true, code: 'started', expect_change: false, before: { live_commit: LIVE.slice(0, 12), public_main: { sha: LIVE }, sync_pr: { number: 135, state: 'OPEN' } } })
+    expect(r).toMatchObject({ ok: true, code: 'started', via: 'host_watcher', expect_change: false, before: { live_commit: LIVE.slice(0, 12), public_main: { sha: LIVE }, sync_pr: { number: 135, state: 'OPEN' } } })
     expect(r.message).toContain('this deploy is expected to change nothing')
     expect(r.message).toContain('sync PR #135')
     expect(out.summary).toContain('expected to change nothing')
-    expect(host.calls.map(h => h.args[0])).toEqual(['src-info', 'deploy'])
+    expect(host.calls).toEqual([])
   })
 
   it('dev_deploy with something new: expect_change true, no heads-up', async () => {
-    hostSource(NEWER)
+    writeWatcherHeartbeat({ head: LIVE, origin_repo: PUBLIC })
+    fake.mains[PUBLIC] = { sha: NEWER, date: '2026-11-19T04:00:00Z' }
     const r = (await call('dev_deploy', {})).result as Loose
-    expect(r).toMatchObject({ ok: true, expect_change: true })
+    expect(r).toMatchObject({ ok: true, expect_change: true, via: 'host_watcher' })
     expect(r.message).not.toContain('expected to change nothing')
     expect(r.message).toContain(`A deploy would move the server to ${NEWER.slice(0, 12)}`)
+    expect(host.calls).toEqual([])
   })
 
   it('dev_deploy still starts when the end state cannot be read (expect_change null)', async () => {
-    host.reply = c => c.args[0] === 'src-info' ? { code: 1, stdout: '', stderr: 'boom' } : { code: 0, stdout: '{"ok":true,"code":"ok"}\n', stderr: '' }
+    writeWatcherHeartbeat({ head: LIVE, origin_repo: '' })
+    delete fake.mains[PUBLIC]
     const r = (await call('dev_deploy', {})).result as Loose
-    expect(r).toMatchObject({ ok: true, code: 'started', expect_change: null })
+    expect(r).toMatchObject({ ok: true, code: 'started', via: 'host_watcher', expect_change: null })
+    expect(host.calls).toEqual([])
   })
 
   it('after a merge: dev_merge_pr returns the merge sha and says "merged, not deployed"', async () => {

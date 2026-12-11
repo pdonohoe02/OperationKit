@@ -44,6 +44,17 @@ export const LOOP_EVENT_KINDS = [
   'reopened',
   'stuck',
   'unstuck',
+  // obj 902669: the unstick path. `unstick_wake` = the owner (or fallback) bot was
+  // woken to unstick the loop; `unstick_failed` = that bot could not be woken, or
+  // its wake ended with the loop still stuck; `needs_person` = no bot could take it.
+  'unstick_wake',
+  'unstick_failed',
+  'needs_person',
+  // obj 902832 (L-27 A7 + C3 option A). `card_result` = a read-only card closed by
+  // itself and its summary / artifact link was posted here; `close_undone` = the
+  // person who closed the loop pressed Undo (the loop is back in review).
+  'card_result',
+  'close_undone',
 ] as const
 export type LoopEventKind = (typeof LOOP_EVENT_KINDS)[number]
 
@@ -66,8 +77,35 @@ export const LOOP_TRANSITIONS: ReadonlyArray<{ action: LoopAction; from: readonl
   { action: 'send_back', from: ['review'], to: 'open', by: 'person' },
   { action: 'drop', from: ['open', 'review'], to: 'dropped', by: 'person' },
   { action: 'reopen', from: ['closed', 'dropped'], to: 'open', by: 'person' },
+  // obj 902832: "Completed (FYI)". The owner bot archives a loop whose cards
+  // shipped no change (the server checks that itself); a person can still reopen it.
+  { action: 'complete_fyi', from: ['open'], to: 'closed', by: 'owner_bot' },
+  // obj 902832: Undo right after a close puts the loop back in review.
+  { action: 'undo_close', from: ['closed'], to: 'review', by: 'person' },
 ]
-export type LoopAction = 'complete' | 'close' | 'send_back' | 'drop' | 'reopen'
+export type LoopAction = 'complete' | 'close' | 'send_back' | 'drop' | 'reopen' | 'complete_fyi' | 'undo_close'
+
+/** `loops.completion_kind` (obj 902832): `fyi` = completed with nothing to sign off; NULL = the normal path. */
+export const LOOP_COMPLETION_KINDS = ['fyi'] as const
+export type LoopCompletionKind = (typeof LOOP_COMPLETION_KINDS)[number]
+/** What a closed FYI loop reads as, wherever a closed loop's status is shown. */
+export const LOOP_FYI_LABEL = 'Completed (FYI)'
+/** How long after a close the person may undo it (the toast is shorter; this is the server's limit). */
+export const LOOP_CLOSE_UNDO_WINDOW_MS = 10 * 60 * 1000
+
+/** A linked review card the loop close will, or will not, mark done (obj 902832). */
+export interface LoopCloseCard {
+  id: number
+  title: string
+  /** Why it stays open (plain words). Empty on a card that will be marked done. */
+  reasons: string[]
+}
+export interface LoopCloseCards {
+  /** Review cards the close marks done when the box is ticked. */
+  eligible: LoopCloseCard[]
+  /** Review cards that stay open, each with why. */
+  held: LoopCloseCard[]
+}
 
 export function loopTransition(action: LoopAction, from: LoopState): LoopState | null {
   const t = LOOP_TRANSITIONS.find(x => x.action === action)
@@ -87,9 +125,25 @@ export const LOOP_DISPLAY_LABELS: Record<LoopDisplayStatus, string> = {
   dropped: 'Dropped',
 }
 
+/**
+ * Where a stuck loop is on the unstick path (obj 902669, `loops.unstick_stage`):
+ * `owner` / `fallback` = that bot was woken and its wake has not been settled;
+ * `handled` = the wake ended with an outcome; `person` = no bot could take it,
+ * the loop needs a person (`loops.unstick_reason` says why, in plain words).
+ */
+export const LOOP_UNSTICK_STAGES = ['owner', 'fallback', 'handled', 'person'] as const
+export type LoopUnstickStage = (typeof LOOP_UNSTICK_STAGES)[number]
+
+/** May a person press Unstick on a loop that reads like this? */
+export function loopCanUnstick(l: { state: LoopState; health?: LoopHealth | null; unstick_stage?: string | null }): boolean {
+  return l.state === 'open' && (l.health === 'stuck' || l.unstick_stage === 'person')
+}
+
 export interface LoopDisplayInput {
   state: LoopState
   health?: LoopHealth | null
+  /** obj 902669: no bot could unstick the loop; it needs a person. */
+  unstick_stage?: string | null
   /** Open decisions on the loop itself or on any linked card. */
   open_decisions?: number
   /**
@@ -106,7 +160,7 @@ export interface LoopDisplayInput {
  *
  * | status    | rule |
  * |-----------|------|
- * | needs_you | open, and an open decision on the loop or a linked card, or a linked card whose needsYouReasons() is not empty |
+ * | needs_you | open, and an open decision on the loop or a linked card, or a linked card whose needsYouReasons() is not empty, or no bot could unstick it (`unstick_stage = 'person'`) |
  * | stuck     | open, and health = 'stuck' |
  * | working   | everything else that is open |
  * | review    | state review |
@@ -120,6 +174,7 @@ export function loopDisplayStatus(l: LoopDisplayInput): LoopDisplayStatus {
   if ((l.open_decisions ?? 0) > 0) return 'needs_you'
   if ((l.cards_needing_person ?? 0) > 0) return 'needs_you'
   if (l.cards?.some(c => needsYouReasons(c).length > 0)) return 'needs_you'
+  if (l.unstick_stage === 'person') return 'needs_you'
   if (l.health === 'stuck') return 'stuck'
   return 'working'
 }
@@ -191,6 +246,13 @@ export interface LoopRow {
   health: LoopHealth
   stuck_reason: string | null
   stuck_since: string | null
+  /** obj 902669: the unstick path (additive, nullable; absent on a row read before the columns existed). */
+  unstick_stage?: LoopUnstickStage | null
+  unstick_reason?: string | null
+  unstick_event_id?: number | null
+  unstick_wake_id?: number | null
+  /** obj 902832: `fyi` on a loop its owner bot completed as FYI (additive, nullable). */
+  completion_kind?: LoopCompletionKind | null
   created_at: string
   updated_at: string
 }
@@ -285,6 +347,11 @@ export interface LoopFeedItem {
   status_label: string
   health: LoopHealth
   stuck_reason: string | null
+  /** obj 902669: where the loop is on the unstick path, and why it needs a person (stage `person`). */
+  unstick_stage?: LoopUnstickStage | null
+  needs_person_reason?: string | null
+  /** May a person press Unstick on it now. */
+  can_unstick?: boolean
   owner_bot: string
   helpers: string[]
   requested_by: { id: number; username: string | null } | null
@@ -298,6 +365,10 @@ export interface LoopFeedItem {
   updated_at: string
   completed_at: string | null
   closed_at: string | null
+  /** obj 902832: `fyi` = completed as FYI (archived, never in Ready to close). Absent on an older server. */
+  completion_kind?: LoopCompletionKind | null
+  /** obj 902832: may this viewer close it with one click now (a person in the browser, loop in review). */
+  can_close?: boolean
 }
 export type LoopFeedRow = LoopFeedItem
 
@@ -312,6 +383,8 @@ export interface BotLoopCounts {
   active: number
   needs_you: number
   review: number
+  /** L-27 A5+C4(A): of `review`, the loops this viewer may close (requester, workspace admin, or install admin). Absent on older servers. */
+  closable_review?: number
   /** Closed loops (by stored state). Dropped loops are not counted. */
   closed: number
 }
@@ -319,7 +392,9 @@ export interface BotLoopCounts {
 export interface LoopsSummary {
   workspace: string | null
   counts: Record<LoopDisplayStatus, number>
-  /** needs_you + review: the nav badge. */
+  /** L-27 A5+C4(A): of `counts.review`, the loops this viewer may close. Absent on older servers. */
+  closable_review?: number
+  /** needs_you + closable_review (for admins, equals needs_you + review): the Feed nav badge. */
   needs_person: number
   /** Open + review loops counted (closed/dropped are counted separately below, by stored state). */
   active: number
@@ -342,8 +417,23 @@ export interface FeedDecisionRef {
   created_at: string | null
 }
 
+/**
+ * obj 902670: the Needs you badge's decisions, split by where the Feed shows
+ * them. `on_loops.length + outside.length === total`, and `total` is the badge
+ * (`GET /api/decisions/queue/count`) read at the same moment: both come from
+ * the same list.
+ */
+export interface FeedDecisionSplit {
+  /** Every decision on the viewer's Needs you badge. */
+  total: number
+  /** Ids of the ones on an open or in-review loop the viewer can see (the "Needs a decision" rows). */
+  on_loops: number[]
+  /** Ids of the rest: a card in no loop, a card in a closed or dropped loop, a loop the viewer cannot see. */
+  outside: number[]
+}
+
 export interface PinnedFeedItem extends LoopFeedItem {
-  /** The newest open decision this person may open; null = only on cards they cannot open. */
+  /** The newest open decision this person can answer on the loop. */
   decision: FeedDecisionRef | null
 }
 export type PinnedFeedRow = PinnedFeedItem
@@ -358,6 +448,8 @@ export interface LoopFeedPageResponse {
   pinned: PinnedFeedItem[] | null
   /** Every loop that needs a decision, even past PINNED_MAX. First page only. */
   pinned_total: number | null
+  /** obj 902670: first page only; null on later pages or when decisions cannot be read. Absent on an older server. */
+  decisions?: FeedDecisionSplit | null
   loops: PagedFeedItem[]
   next_cursor: string | null
   limit: number

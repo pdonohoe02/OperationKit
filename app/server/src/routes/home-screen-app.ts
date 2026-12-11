@@ -19,17 +19,20 @@
  *     POST   /code          a 10-minute pairing code
  *     POST   /this-device   the signed-in Home Screen app enrols itself
  *     DELETE /passes/:id    revoke one
+ *     GET    /access-probe  the server's own service-token call through Access
+ *                           gets its Access JWT back (nonce-gated, else 404;
+ *                           lib/cf-access-probe.ts, obj 902569)
  */
 import express, { Router, type Request, type Response } from 'express'
 import type Database from 'better-sqlite3'
 import { getDb } from '../db/index.js'
 import { generateToken, requireAuth, verifyToken, type AuthRequest } from '../middleware/auth.js'
 import { CF_ACCESS_HEADER } from '../lib/cf-access.js'
-import { exchangeCfAccessServiceToken, type CfAccessExchange } from '../lib/card-browser-session.js'
+import { type CfAccessExchange } from '../lib/card-browser-session.js'
+import { createAccessProbeHandler, exchangeCfAccessViaProbe } from '../lib/cf-access-probe.js'
 import { resolvePublicBaseUrl } from '../lib/public-url.js'
 import { resolveBrandName } from '../services/branding-config.js'
 import {
-  CF_PROBE_PATH,
   PASS_COOKIE,
   PASS_COOKIE_PATH,
   PairingLimiter,
@@ -135,7 +138,9 @@ async function reopenSessions(
         maxAge: Math.max(0, exp - now),
         encode: String,
       })
-    } else if (cf.status !== 'not_behind_access') {
+    } else {
+      // Access is configured in front (accessInFront above), so "not behind
+      // Access" is no answer either: the phone would bounce to Cloudflare.
       console.warn(`[home-screen-app] pass #${pass.id}: Access session not reopened (${cf.status}: ${cf.reason})`)
       return {
         ok: false,
@@ -184,7 +189,7 @@ export function createPwaPublicRouter(input: HomeScreenAppDeps = {}): Router {
   const router = Router()
   const env = input.env ?? process.env
   const deps = {
-    exchange: input.exchange ?? ((u: string) => exchangeCfAccessServiceToken(u, env, fetch, Date.now(), CF_PROBE_PATH)),
+    exchange: input.exchange ?? ((u: string) => exchangeCfAccessViaProbe(u, env)),
     publicUrl: input.publicUrl ?? (() => resolvePublicBaseUrl(env)),
     now: input.now ?? (() => Date.now()),
     env,
@@ -302,6 +307,10 @@ export function createHomeScreenAppRouter(input: HomeScreenAppDeps = {}): Router
     }
     return null
   }
+
+  // No app login here on purpose: the caller is this server itself, through
+  // Cloudflare, holding a nonce it just minted. See lib/cf-access-probe.ts.
+  router.get('/access-probe', asyncHandler(createAccessProbeHandler({ env, now })))
 
   router.get('/passes', requireAuth, (req: AuthRequest, res: Response) => {
     res.json({

@@ -47,6 +47,10 @@
 #      running, and — asked live from inside the app — a privileged create, a
 #      bind of / and an exec into an unlabelled container are refused while
 #      `docker ps` still works. The refusals are in the sidecar's audit log.
+#  12. sandbox memory + process caps.
+#  13. the card browser works end to end (obj 902618): it restarts after a reboot,
+#      is healthy, has a memory cap, holds the saved logins, and a REAL smoke
+#      test passes — the app opens a page in it and reads the title (PASS/FAIL).
 # --local-only skips 4-5 (installs made with --skip-cloudflare). --skip-card
 # skips 8 (it still asks the app for its Claude seat status, read-only, to say why). Secrets are read from files, sent in
 # header files, and never printed.
@@ -61,6 +65,8 @@ source "$(dirname "${BASH_SOURCE[0]}")/bic-lib.sh"
 source "$(dirname "${BASH_SOURCE[0]}")/verify-lib.sh"
 # shellcheck source=install/jail-browser-lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/jail-browser-lib.sh"
+# shellcheck source=install/card-browser-lib.sh
+source "$(dirname "${BASH_SOURCE[0]}")/card-browser-lib.sh"
 
 CONFIG=
 LOCAL_ONLY=0
@@ -85,7 +91,7 @@ if [ "$LOCAL_ONLY" -eq 0 ] && local_mode; then LOCAL_ONLY=1; fi
 require_root
 DOMAIN=$(conf DOMAIN); SLUG=$(conf CLIENT_SLUG)
 LOCAL=http://127.0.0.1:3002
-VERIFY_USER=ok-verify
+VERIFY_USER="ok-verify"
 
 TMPD=$(mktemp -d); chmod 700 "$TMPD"
 # The throw-away card from check 8, removed on the way out however we exit
@@ -347,7 +353,7 @@ if ! bstat=$(app_internal GET /api/internal/install/browser-status 2>/dev/null);
 elif [ "$(jq -r '.mode // "in-app"' <<<"$bstat")" = container ]; then
   # obj 901742 (public issue #154): the browser runs in its OWN container,
   # ok-card-browser, with no secrets. Every check below asks THAT container.
-  CB=ok-card-browser
+  CB="ok-card-browser"
   # cb_guard URL — HTTP status the review endpoint's guard answers for URL,
   # asked from inside the browser container (the path Chromium's traffic takes).
   cb_guard() {
@@ -368,8 +374,8 @@ elif [ "$(jq -r '.mode // "in-app"' <<<"$bstat")" = container ]; then
     fi
     leaked=$(docker inspect -f '{{range .Config.Env}}{{println .}}{{end}}' "$CB" | cut -d= -f1 \
       | { grep -Ei '(SECRET|TOKEN|PASSW|(^|_)KEY($|_)|APIKEY|CREDENTIAL|ENCRYPT|COOKIE|SESSION|AUTH|JWT|KEK|DSN|DATABASE_URL|_PAT$|^PAT_)' || true; } | tr '\n' ' ')
-    mounts=$(docker inspect -f '{{range .Mounts}}{{.Type}}:{{.Source}} {{end}}' "$CB")
-    if [ -z "$leaked" ] && [ -z "${mounts// /}" ]; then
+    mounts=$(docker inspect -f '{{range .Mounts}}{{.Type}}:{{.Name}}:{{.Destination}} {{end}}' "$CB")
+    if [ -z "$leaked" ] && ok_cb_mounts_ok "$mounts"; then
       pass "card-browser container holds no secret names and no volumes"
     else
       fail "card-browser container is not secret-free: env names [${leaked:-none}] mounts [${mounts:-none}]"
@@ -516,6 +522,67 @@ grep -q 'docker-proxy:' <<<"$out" && pass "exec into an unlabelled container is 
 proxy_log=$OK_DIR/logs/docker-proxy/audit.jsonl
 if [ -s "$proxy_log" ] && grep -q '"decision":"deny"' "$proxy_log"; then pass "the sidecar's audit log records the refusals ($proxy_log)"
 else fail "no refusals in the sidecar's audit log $proxy_log"; fi
+
+# 12. sandbox memory + process caps (obj 902605)
+#     Reports the value every new sandbox gets. Empty JAIL_MEMORY = the app's
+#     default: half of this server's RAM rounded down to whole GB, never under 4g
+#     (services/session-jail.ts defaultJailMemory). A malformed value would make
+#     every card fail to start, so it is a FAIL here first.
+log "12. sandbox memory and process caps"
+if ! ok_jb_needed "$(conf SESSION_ISOLATION docker)"; then
+  log "  SKIP  SESSION_ISOLATION=$(conf SESSION_ISOLATION docker): there are no sandboxes"
+else
+  jm=$(docker exec command-center printenv SESSION_JAIL_MEMORY 2>/dev/null | tr -d '\r' | tr 'A-Z' 'a-z' || true)
+  jp=$(docker exec command-center printenv SESSION_JAIL_PIDS_LIMIT 2>/dev/null | tr -d '\r' | tr 'A-Z' 'a-z' || true)
+  if [ -z "$jm" ]; then
+    mem_kb=$(awk '/^MemTotal:/ {print $2}' /proc/meminfo 2>/dev/null || echo 0)
+    half_g=$(( mem_kb / 2 / 1024 / 1024 )); [ "$half_g" -lt 4 ] && half_g=4
+    pass "sandbox memory cap: ${half_g}g (default: half of $(( mem_kb / 1024 / 1024 ))g RAM, at least 4g; no extra swap). Override with JAIL_MEMORY in client.conf"
+  elif [ "$jm" = unlimited ] || [ "$jm" = off ] || [ "$jm" = none ]; then
+    log "  NOTE  sandbox memory cap is OFF (JAIL_MEMORY=$jm): one card can use all of this server's RAM"
+  elif [[ "$jm" =~ ^[1-9][0-9]*[bkmg]?$ ]]; then
+    pass "sandbox memory cap: $jm (JAIL_MEMORY; no extra swap)"
+  else
+    fail "JAIL_MEMORY=$jm is not a size like 8g or 6144m — every card would fail to start"
+  fi
+  if [ -z "$jp" ]; then pass "sandbox process cap: 4096 (default)"
+  elif [ "$jp" = unlimited ] || [ "$jp" = off ] || [ "$jp" = none ]; then log "  NOTE  sandbox process cap is OFF (JAIL_PIDS_LIMIT=$jp)"
+  elif [[ "$jp" =~ ^[0-9]+$ ]] && [ "$jp" -ge 64 ]; then pass "sandbox process cap: $jp (JAIL_PIDS_LIMIT)"
+  else fail "JAIL_PIDS_LIMIT=$jp must be a whole number of at least 64"; fi
+fi
+
+# 13. the card browser works end to end (obj 902618)
+#     A real smoke test: the app opens a page in the card-browser container and
+#     reads its title (the same MCP path reviewers and chat bots use), plus the
+#     things that keep it up after a reboot: restart policy, health, cap and the
+#     saved logins. The result is also what Settings → Browser shows.
+log "13. card browser smoke test (open a page, read its title)"
+if [ "$(docker inspect -f '{{.State.Running}}' "$OK_CB_CONTAINER" 2>/dev/null)" != true ]; then
+  fail "the card-browser container ($OK_CB_CONTAINER) is not running — re-run install/update.sh; docker logs $OK_CB_CONTAINER"
+else
+  rp=$(docker inspect -f '{{.HostConfig.RestartPolicy.Name}}' "$OK_CB_CONTAINER" 2>/dev/null || true)
+  ok_cb_restart_ok "$rp" && pass "card browser restarts on its own after a reboot (restart: $rp)" \
+    || fail "card browser restart policy is '${rp:-none}' — it would stay down after a reboot (re-run install/update.sh)"
+  hs=$(docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{end}}' "$OK_CB_CONTAINER" 2>/dev/null || true)
+  case "$hs" in
+    healthy) pass "card browser health check: healthy" ;;
+    starting) log "  NOTE  card browser health check still starting" ;;
+    *) fail "card browser health check: ${hs:-none} (docker logs $OK_CB_CONTAINER)" ;;
+  esac
+  cb_mem=$(docker inspect -f '{{.HostConfig.Memory}}' "$OK_CB_CONTAINER" 2>/dev/null || echo 0)
+  [ "${cb_mem:-0}" -gt 0 ] && pass "card browser memory cap: $(( cb_mem / 1024 / 1024 ))m (BROWSER_MEMORY)" \
+    || fail "card browser has no memory cap (re-run install/update.sh)"
+  if ! smoke=$(app_internal POST /api/internal/install/browser-smoke 2>/dev/null); then
+    fail "could not ask the app to run the card browser smoke test (docker logs command-center)"
+  else
+    if line=$(ok_cb_smoke_report "$smoke"); then pass "${line#PASS }"; else fail "${line#FAIL }"; fi
+    if line=$(ok_cb_saved_logins_report "$smoke"); then
+      case "$line" in PASS*) pass "${line#PASS }" ;; *) log "  $line" ;; esac
+    else
+      fail "${line#FAIL }"
+    fi
+  fi
+fi
 
 printf '\n%d pass, %d fail\n' "$PASS_COUNT" "$FAIL_COUNT"
 [ "$FAIL_COUNT" -eq 0 ]

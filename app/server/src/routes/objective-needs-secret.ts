@@ -24,6 +24,7 @@
  */
 import { Router, type NextFunction, type Response } from 'express'
 import type { NeedsSecretItem, Objective, SecretRequestScope } from '@operationkit/shared'
+import { maskedTail, normalizeSecretEntry, secretEntryStoreName } from '@operationkit/shared'
 import { getDb } from '../db/index.js'
 import { isBrowserPerson, requireAuth, type AuthRequest } from '../middleware/auth.js'
 import { parseNeedsSecret, requireOwnership } from '../services/objectives-helpers.js'
@@ -60,6 +61,7 @@ export { SECRET_NAME_RE }
 const router = Router()
 
 const REASON_MAX = 200
+const INSTRUCTIONS_MAX = 500
 const MAX_ITEMS = 10
 
 interface NeedsSecretRequest extends AuthRequest {
@@ -130,6 +132,9 @@ export function mergeNeedsSecret(
   for (const raw of incoming) {
     const name = typeof raw?.name === 'string' ? raw.name.trim() : ''
     const reason = typeof raw?.reason === 'string' ? raw.reason.trim().slice(0, REASON_MAX) : ''
+    const instructions = typeof raw?.instructions === 'string' && raw.instructions.trim()
+      ? raw.instructions.trim().slice(0, INSTRUCTIONS_MAX)
+      : undefined
     if (!SECRET_NAME_RE.test(name)) return { error: `Invalid secret name '${name.slice(0, 64)}' — use UPPER_SNAKE_CASE (e.g. APIFY_API_TOKEN)` }
     if (!reason) return { error: `reason is required for ${name} (what it is for)` }
     let scope: SecretRequestScope | undefined
@@ -138,7 +143,14 @@ export function mergeNeedsSecret(
       if (!parsed) return { error: `scope for ${name} must be one of: workspace, global, workspace_user` }
       scope = parsed
     }
-    byName.set(name, { name, reason, requested_at: now, ...(scope ? { scope } : {}) })
+    // obj 902617: optional label / kind / fields — the same rules as the bot chat's request_secret.
+    let form: Pick<NeedsSecretItem, 'kind' | 'label' | 'fields'> = {}
+    if (raw?.kind !== undefined || raw?.label !== undefined || raw?.fields !== undefined) {
+      const entry = normalizeSecretEntry({ name, description: reason, kind: raw?.kind, label: raw?.label, fields: raw?.fields })
+      if ('error' in entry) return { error: `${name}: ${entry.error}` }
+      form = { kind: entry.kind, label: entry.label, ...(entry.kind === 'login' ? { fields: entry.fields } : {}) }
+    }
+    byName.set(name, { name, reason, ...(instructions ? { instructions } : {}), requested_at: now, ...(scope ? { scope } : {}), ...form })
     added.push(name)
   }
   const items = [...byName.values()]
@@ -230,7 +242,7 @@ router.post('/:id/needs-secret', flagOn, workerOrOwner, (req: NeedsSecretRequest
 // structured request_secret event (obj 719065): one secret, one call.
 router.post('/:id/request-secret', flagOn, workerOrOwner, (req: NeedsSecretRequest, res) => {
   const b = req.body ?? {}
-  raise(req, res, [{ name: b.name, reason: b.reason, scope: b.scope }])
+  raise(req, res, [{ name: b.name, reason: b.reason ?? b.description, instructions: b.instructions, scope: b.scope, kind: b.kind, label: b.label, fields: b.fields }])
 })
 
 // DELETE /api/objectives/:id/needs-secret/:name
@@ -268,6 +280,22 @@ function ownerWrite(req: AuthRequest, res: Response, mode: 'fill' | 'add'): void
   const name = typeof req.body?.name === 'string' ? req.body.name.trim() : ''
   const value = typeof req.body?.value === 'string' ? req.body.value : ''
   const items = pending(objective)
+  // obj 902617: a login form answers with {values: {FIELD: value}}; each field is its own secret.
+  const asked = items.find(i => i.name === name)
+  let entries: Array<{ name: string; value: string }> | undefined
+  if (asked?.kind === 'login' && asked.fields?.length) {
+    const values = req.body?.values && typeof req.body.values === 'object' ? (req.body.values as Record<string, unknown>) : {}
+    entries = []
+    for (const f of asked.fields) {
+      const v = typeof values[f.key] === 'string' ? (values[f.key] as string).trim() : ''
+      if (!v) {
+        if (f.optional) continue
+        res.status(400).json({ error: `${f.label} is required` })
+        return
+      }
+      entries.push({ name: secretEntryStoreName(name, 'login', f.key), value: v })
+    }
+  }
   const requestedScope = items.find(i => i.name === name)?.scope
   const scope = req.body?.scope === undefined ? (requestedScope ?? 'workspace') : parseRequestScope(req.body.scope)
   if (!scope) {
@@ -292,12 +320,14 @@ function ownerWrite(req: AuthRequest, res: Response, mode: 'fill' | 'add'): void
     actorLabel: req.user!.username,
     via: null,
     notifyUnrequested: mode === 'add' && req.body?.notify !== false,
+    ...(entries ? { entries } : {}),
   })
   if (!out.ok) {
     res.status(out.status).json({ error: out.error })
     return
   }
-  res.json(out)
+  // obj 902617: the "Saved" bubble shows a masked tail of a token, never more.
+  res.json({ ...out, tail: entries ? null : maskedTail(value) })
 }
 
 // POST /api/objectives/:id/needs-secret/fill  { name, value, scope? } — the popup.

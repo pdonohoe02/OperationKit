@@ -49,3 +49,12 @@ if (!process.env.DESIGN_REGISTRY_FILE) {
     'design-registry.json',
   )
 }
+
+// obj 902656: the decision raise gate (not a person call → logged default,
+// merge, saved answers, per-bot cap) is ON in production. Older suites raise
+// generic test questions ("q", "Ship it?") to exercise other parts of the
+// decision path, so it is off for the suite by default; the gate's own tests
+// (decision-raise-policy.test.ts) switch it on.
+if (process.env.CC_DECISION_RULES_ENABLED === undefined) {
+  process.env.CC_DECISION_RULES_ENABLED = '0'
+}

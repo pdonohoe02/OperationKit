@@ -112,6 +112,9 @@ key on top. It does **not** work with the "add connector" screens in the claude.
 Grok apps (they only offer a sign-in flow), or with the Claude API's MCP connector — those send
 only the key and no extra headers, which is exactly the case the built-in bypass covers.
 
+For the "add custom connector" screens in claude.ai and ChatGPT, use sign-in instead of a key:
+[Add Operation Kit as a connector in Claude or ChatGPT](CONNECT-CLAUDE-AND-CHATGPT.md).
+
 ## Step 1: Make an agent key
 
 1. Open **Settings → You**, scroll to **Agent keys**, press **New agent key**.

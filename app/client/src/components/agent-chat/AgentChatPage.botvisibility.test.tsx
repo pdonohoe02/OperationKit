@@ -328,7 +328,7 @@ describe('main chat: needs-you posts and folded High Agency history', () => {
     button('Send reply', post)!.click()
     await settle()
     const sent = calls.find(c => c.method === 'POST' && c.url === '/api/objectives/40/message')!
-    expect(sent.body).toEqual({ message: 'Go with vendor B' })
+    expect(sent.body).toEqual({ message: 'Go with vendor B', wake: true })
   })
 
   it('an over-ceiling post: Approve raises the ceiling through the existing spend route', async () => {

@@ -1,5 +1,5 @@
 import type { Config } from 'tailwindcss'
-import { FOLD_TWO_PANE_QUERY, SHORT_PHONE_QUERY } from './src/lib/foldLayout.queries'
+import { FOLD_TWO_PANE_QUERY, LIST_SPLIT_QUERY, SHORT_PHONE_QUERY } from './src/lib/foldLayout.queries'
 
 /**
  * Every theme colour is a CSS custom property, and Tailwind 3 cannot apply an
@@ -60,6 +60,8 @@ export default {
       screens: {
         fold: { raw: FOLD_TWO_PANE_QUERY },
         short: { raw: SHORT_PHONE_QUERY },
+        // obj 902575: the Agents list beside the open chat (desktop, or any landscape window from 840px).
+        split: { raw: LIST_SPLIT_QUERY },
       },
       // Calm surfaces (obj 902309): bg-canvas, bg-sidebar, bg-raised, bg-inset,
       // bg-hover, bg-field, bg-inverse, bg-scrim — index.css, light + dark.

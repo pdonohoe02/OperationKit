@@ -1,7 +1,7 @@
 import { Skeleton, SkeletonText } from './ui'
 
 /**
- * ContextSkeleton (obj 900867) — the first paint of a cold visit to Context
+ * ContextSkeleton (obj 900867) — the first paint of a cold visit to Memory
  * (/knowledge) while the page's code loads: the same layout as the page — the
  * page-list sidebar on the left, the graph on the right — so the tree and the
  * graph fill in where they will appear instead of the generic card grid
@@ -10,10 +10,10 @@ import { Skeleton, SkeletonText } from './ui'
  */
 export function ContextSkeleton() {
   return (
-    <div className="flex h-full bg-surface-0" aria-busy="true" aria-label="Loading Context">
+    <div className="flex h-full bg-surface-0" aria-busy="true" aria-label="Loading Memory">
       <div className="hidden w-64 flex-col border-r border-line bg-surface-1 md:flex">
         <div className="flex items-center justify-between gap-2 border-b border-line-soft p-3">
-          <div className="px-0.5 text-lg font-semibold tracking-tight text-fg-0">Context</div>
+          <div className="px-0.5 text-lg font-semibold tracking-tight text-fg-0">Memory</div>
           <Skeleton className="h-7 w-14" />
         </div>
         <div className="flex flex-col gap-3 p-3">

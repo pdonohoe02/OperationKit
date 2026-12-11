@@ -21,7 +21,10 @@ import { ViewerHeader } from './session-viewer/ViewerHeader'
 import { CorrectionPanel } from './session-viewer/CorrectionPanel'
 import { useAuth } from '../context/AuthContext'
 import { BriefPanel } from './session-viewer/BriefPanel'
+import { useBriefOpen } from './session-viewer/useBriefOpen'
 import { CardDecisionPanel } from './decisions/DecisionBriefing'
+import { RunPicker } from './session-viewer/RunPicker'
+import { CardGoogleAccessBanner } from './session-viewer/CardGoogleAccessBanner'
 import { ThreadPane } from './session-viewer/ThreadPane'
 import { Composer } from './session-viewer/Composer'
 import { DesignCanvas } from '../preview/DesignCanvas'
@@ -93,7 +96,8 @@ export function SessionViewer({
   const [pendingEcho, setPendingEcho] = useState<string | null>(null)
   const [attachedFiles, setAttachedFiles] = useState<UploadedFile[]>([])
   const [uploading, setUploading] = useState(false)
-  const [showBrief, setShowBrief] = useState(false)
+  // obj 902832: a card in review opens with its Brief showing.
+  const [showBrief, setShowBrief] = useBriefOpen(objective.status)
   const [showDesign, setShowDesign] = useState(false)
   const [designUrl, setDesignUrl] = useState('')
   // AI Review iteration rows (per-criterion results + screenshots). Fetched from
@@ -383,7 +387,9 @@ export function SessionViewer({
     // than after the POST returns — the session is being (re)spawned regardless.
     handleStatus('working')
     try {
-      const body: Record<string, unknown> = { message: sentText }
+      // obj 902606: a person sending from the card means "go" — a queued card is
+      // started with this message (an API/bot message to it is only stored).
+      const body: Record<string, unknown> = { message: sentText, wake: true }
       if (draftFiles.length > 0) {
         body.filePaths = draftFiles.map(f => f.path)
       }
@@ -479,12 +485,12 @@ export function SessionViewer({
       panelClassName={cn(
         'flex min-h-0 flex-col overflow-x-hidden overflow-y-hidden bg-surface-1',
         isDialog && (showDesign
-          ? 'inset-x-3 top-[4vh] bottom-auto m-0 h-[min(920px,92vh)] max-h-none w-auto max-w-none rounded-xl sm:inset-x-auto sm:left-1/2 sm:w-[min(1280px,calc(100vw-32px))] sm:-translate-x-1/2'
-          : 'inset-x-3 top-[8vh] bottom-auto m-0 h-[min(840px,84vh)] max-h-none w-auto max-w-none rounded-xl sm:inset-x-auto sm:left-1/2 sm:w-[min(920px,calc(100vw-48px))] sm:-translate-x-1/2'),
+          ? 'left-[calc(0.75rem+env(safe-area-inset-left))] right-[calc(0.75rem+env(safe-area-inset-right))] top-[max(4vh,env(safe-area-inset-top))] bottom-auto m-0 h-[min(920px,calc(92dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)))] max-h-none w-auto max-w-none rounded-xl sm:inset-x-auto sm:left-1/2 sm:w-[min(1280px,calc(100vw-32px-env(safe-area-inset-left)-env(safe-area-inset-right)))] sm:-translate-x-1/2'
+          : 'left-[calc(0.75rem+env(safe-area-inset-left))] right-[calc(0.75rem+env(safe-area-inset-right))] top-[max(8vh,env(safe-area-inset-top))] bottom-auto m-0 h-[min(840px,calc(84dvh-env(safe-area-inset-top)-env(safe-area-inset-bottom)))] max-h-none w-auto max-w-none rounded-xl sm:inset-x-auto sm:left-1/2 sm:w-[min(920px,calc(100vw-48px-env(safe-area-inset-left)-env(safe-area-inset-right)))] sm:-translate-x-1/2'),
         !isDialog && 'shadow-none sm:rounded-none motion-safe:sm:transition-[width] motion-safe:sm:duration-300 motion-safe:sm:ease-out',
         !isDialog && (isFull
-          ? 'top-0 bottom-0 h-full max-h-none rounded-none border-0 sm:w-screen'
-          : 'bottom-0 top-auto h-[80vh] max-h-none rounded-t-2xl border-x-0 border-b-0 sm:w-[min(820px,100vw)] sm:shadow-drawer'),
+          ? 'top-0 bottom-0 h-full max-h-none rounded-none border-0 pt-[env(safe-area-inset-top)] sm:w-screen sm:pl-[env(safe-area-inset-left)]'
+          : 'bottom-0 top-auto h-[80dvh] max-h-none rounded-t-2xl border-x-0 border-b-0 sm:w-[min(820px,100vw)] sm:shadow-drawer'),
       )}
     >
       {nameEl}
@@ -549,6 +555,18 @@ export function SessionViewer({
       {/* Decision briefing (obj 901059) — what the bot/worker is asking, with a Q&A
           thread and Choose/Deny; the outcome stays visible after the click. */}
       <CardDecisionPanel objectiveId={objective.id} botName={objective.owner_bot ?? undefined} />
+
+      {/* obj 902591: ONE Connect Google / Add Google permission prompt, recorded
+          when the session's Google tool was refused for a reason only the owner fixes. */}
+      <CardGoogleAccessBanner objectiveId={objective.id} refreshKey={`${objective.status}:${objective.updated_at}`} />
+
+      {/* obj 902605 — why the last run stopped, and a picker for earlier runs' logs. */}
+      <RunPicker
+        objectiveId={objective.id}
+        working={objective.status === 'working'}
+        lastEndSentence={objective.last_end_sentence}
+        refreshKey={`${objective.status}:${objective.session_id ?? ''}:${objective.last_end_session_id ?? ''}`}
+      />
 
       {/* Objective Brief — collapsible */}
       {showBrief && (

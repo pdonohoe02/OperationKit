@@ -258,13 +258,13 @@ export function AgentsPage({ workspace, fixture, loadFile, embedded = false }: A
     <Shell>
       {embedded ? (
         <p className="mb-4 max-w-3xl text-sm leading-relaxed text-fg-2">
-          The bot, skill and tool files a project's cards actually run on. Read-only — edit the roster in the Registry tab.
+          The bot, skill and tool files a project's cards actually run on. Read-only — view the roster in the Agents tab or manage scope in Assignments.
         </p>
       ) : (
         <PageHeader
           title="Agent setup"
           breadcrumbs={[{ label: 'Agent setup', href: '/agents' }, { label: 'By project' }]}
-          description="The bot, skill and tool files a project's cards actually run on. Read-only — the roster and assignments live on the Bots and Assignments tabs."
+          description="The bot, skill and tool files a project's cards actually run on. Read-only — the roster and assignments live on the Agents and Assignments tabs."
           actions={
             <Button variant="ghost" size="sm" onClick={() => { window.location.assign(agentsTabRoute('registry')) }}>
               Bot registry
@@ -312,7 +312,7 @@ export function AgentsPage({ workspace, fixture, loadFile, embedded = false }: A
         <EmptyState
           icon={<Users className="h-5 w-5" />}
           title="Pick a single workspace"
-          description="Bots, skills and tools are set up per workspace, so this tab cannot show every workspace at once. Choose one workspace in the Workspace switcher in the top bar and its bots appear here."
+          description="Bots, skills and tools are set up per workspace, so this tab cannot show every workspace at once. Choose one workspace in the Workspace switcher in the sidebar and its bots appear here."
         />
       )}
 

@@ -15,12 +15,12 @@
  */
 import { useState, type ReactNode } from 'react'
 import { KeyRound, Lock } from 'lucide-react'
-import type { NeedsSecretItem, SecretRequestScope } from '@operationkit/shared'
+import type { NeedsSecretItem, SecretEntryField, SecretRequestScope } from '@operationkit/shared'
 import { Button } from '../ui'
 import { api } from '../../lib/api'
 import { SECRET_NAME_PATTERN, toSecretName } from '../../lib/secretDetect'
 import { SCOPE_LABELS } from '../secrets/scope'
-import { MaskedSecretInput, SecretScopePicker } from './SecretFields'
+import { MaskedSecretInput, SecretEntryInputs, SecretScopePicker, secretEntryComplete } from './SecretFields'
 
 /** "example secrets" / "Everywhere (every workspace)" / "Only me in example" — the compact scope line. */
 export function scopeSummary(scope: SecretRequestScope, workspace: string): string {
@@ -39,23 +39,29 @@ export interface SecretFormProps {
   initialScope?: SecretRequestScope
   /** `fill` answers a pending request; `add` saves an unrequested secret. */
   mode: 'fill' | 'add'
-  onSaved: (name: string, scope: SecretRequestScope) => void
+  /** obj 902617: a login request's fields (each saved as NAME_<KEY>). Absent = one masked value. */
+  fields?: SecretEntryField[]
+  /** obj 902617: the name already holds a value — the button says Replace. */
+  replace?: boolean
+  onSaved: (name: string, scope: SecretRequestScope, tail: string | null) => void
   onCancel?: () => void
   idPrefix: string
 }
 
 export function SecretForm({
   objectiveId, workspace, name: fixedName, initialName = '', initialValue = '', initialScope = 'workspace',
-  mode, onSaved, onCancel, idPrefix,
+  mode, onSaved, onCancel, idPrefix, fields, replace,
 }: SecretFormProps) {
   const [name, setName] = useState(fixedName ?? initialName)
   const [value, setValue] = useState(initialValue)
+  const [values, setValues] = useState<Record<string, string>>({})
+  const login = !!fields?.length
   const [scope, setScope] = useState<SecretRequestScope>(initialScope)
   const [showScope, setShowScope] = useState(false)
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState<string | null>(null)
   const nameOk = SECRET_NAME_PATTERN.test(name)
-  const canSave = nameOk && !!value.trim() && !saving
+  const canSave = nameOk && (login ? secretEntryComplete(fields!, values) : !!value.trim()) && !saving
 
   async function save() {
     if (!canSave) return
@@ -63,9 +69,10 @@ export function SecretForm({
     setError(null)
     try {
       const path = mode === 'fill' ? `/objectives/${objectiveId}/needs-secret/fill` : `/objectives/${objectiveId}/secrets`
-      await api.post(path, { name, value, scope })
+      const r = await api.post<{ tail?: string | null }>(path, login ? { name, values, scope } : { name, value, scope })
       setValue('')
-      onSaved(name, scope)
+      setValues({})
+      onSaved(name, scope, r?.tail ?? null)
     } catch (err) {
       // Server errors never carry the value (secret-requests.test.ts); show them as-is.
       setError(err instanceof Error ? err.message : 'Could not save the secret')
@@ -92,17 +99,22 @@ export function SecretForm({
           {name && !nameOk && <p className="text-xs text-flag-blocked">Use UPPER_SNAKE_CASE, at least two characters.</p>}
         </div>
       )}
-      <div className="flex flex-col gap-2 sm:flex-row">
-        <div className="flex-1">
-          <label htmlFor={`${idPrefix}-value`} className="sr-only">Value for {name || 'this secret'}</label>
-          <MaskedSecretInput id={`${idPrefix}-value`} value={value} onChange={setValue} disabled={saving} />
-        </div>
+      {login && (
+        <SecretEntryInputs idPrefix={idPrefix} fields={fields!} values={values} onChange={(k, v) => setValues(prev => ({ ...prev, [k]: v }))} disabled={saving} />
+      )}
+      <div className={login ? 'flex justify-end' : 'flex flex-col gap-2 sm:flex-row'}>
+        {!login && (
+          <div className="flex-1">
+            <label htmlFor={`${idPrefix}-value`} className="sr-only">Value for {name || 'this secret'}</label>
+            <MaskedSecretInput id={`${idPrefix}-value`} value={value} onChange={setValue} disabled={saving} />
+          </div>
+        )}
         <div className="flex gap-1.5">
           {onCancel && (
             <Button type="button" size="md" variant="ghost" onClick={onCancel} disabled={saving}>Cancel</Button>
           )}
           <Button type="submit" size="md" variant="primary" loading={saving} disabled={!canSave}>
-            Save
+            {replace ? 'Replace' : 'Save'}
           </Button>
         </div>
       </div>
@@ -127,12 +139,13 @@ export function SecretForm({
   )
 }
 
-function SavedLine({ name, scope, workspace }: { name: string; scope: SecretRequestScope; workspace: string }) {
+function SavedLine({ name, scope, workspace, tail }: { name: string; scope: SecretRequestScope; workspace: string; tail: string | null }) {
   return (
     <div role="status" className="flex items-start gap-2 text-sm text-fg-1">
       <Lock className="mt-0.5 h-3.5 w-3.5 shrink-0 text-success" aria-hidden />
       <span>
-        <span className="font-mono font-semibold text-fg-0">{name}</span> saved to {scopeSummary(scope, workspace)}.
+        <span className="font-mono font-semibold text-fg-0">{name}</span>
+        {tail ? <span className="ml-1 font-mono text-fg-2">{tail}</span> : null} saved to {scopeSummary(scope, workspace)}.
         {' '}The value is hidden for good; the agent is told only the name and is resuming.
       </span>
     </div>
@@ -162,7 +175,9 @@ export function ChatSecretRequests({ objectiveId, workspace, items, canFill }: {
 }) {
   // Requests answered in this view stay as a "saved" bubble after the card's
   // needs_secret list drops them, so the chat shows what happened.
-  const [saved, setSaved] = useState<Array<{ name: string; scope: SecretRequestScope }>>([])
+  const [saved, setSaved] = useState<Array<{ name: string; scope: SecretRequestScope; tail: string | null; login?: boolean }>>([])
+  // obj 902617: Replace on a saved bubble opens the same masked form again (the store keeps a version history).
+  const [replacing, setReplacing] = useState<string | null>(null)
   const savedNames = new Set(saved.map(s => s.name))
   const open = items.filter(i => !savedNames.has(i.name))
   if (open.length === 0 && saved.length === 0) return null
@@ -171,7 +186,22 @@ export function ChatSecretRequests({ objectiveId, workspace, items, canFill }: {
     <>
       {saved.map(s => (
         <SecretBubble key={`saved-${s.name}`} label={`Secret ${s.name} saved`}>
-          <SavedLine name={s.name} scope={s.scope} workspace={workspace} />
+          <SavedLine name={s.name} scope={s.scope} workspace={workspace} tail={s.tail} />
+          {canFill && (replacing === s.name ? (
+            <SecretForm
+              objectiveId={objectiveId}
+              workspace={workspace}
+              name={s.name}
+              initialScope={s.scope}
+              mode="add"
+              replace
+              idPrefix={`chat-secret-replace-${objectiveId}-${s.name}`}
+              onSaved={(name, scope, tail) => { setReplacing(null); setSaved(prev => [...prev.filter(p => p.name !== name), { name, scope, tail }]) }}
+              onCancel={() => setReplacing(null)}
+            />
+          ) : !s.login ? (
+            <Button size="sm" variant="secondary" onClick={() => setReplacing(s.name)}>Replace</Button>
+          ) : null)}
         </SecretBubble>
       ))}
       {open.map(item => (
@@ -179,7 +209,8 @@ export function ChatSecretRequests({ objectiveId, workspace, items, canFill }: {
           <div className="flex items-start gap-2">
             <KeyRound className="mt-0.5 h-4 w-4 shrink-0 text-status-human" aria-hidden />
             <div className="min-w-0 text-base leading-relaxed text-fg-1">
-              The agent needs <span className="font-mono font-semibold text-fg-0">{item.name}</span>
+              {item.label && item.label !== item.name ? <span className="font-semibold text-fg-0">{item.label}: </span> : null}
+              The agent needs <span className="font-mono font-semibold text-fg-0">{item.kind === 'login' ? `a login (${item.name}_…)` : item.name}</span>
               {item.reason ? <> — {item.reason}</> : null}
             </div>
           </div>
@@ -190,8 +221,9 @@ export function ChatSecretRequests({ objectiveId, workspace, items, canFill }: {
               name={item.name}
               initialScope={item.scope ?? 'workspace'}
               mode="fill"
+              fields={item.kind === 'login' ? item.fields : undefined}
               idPrefix={`chat-secret-${objectiveId}-${item.name}`}
-              onSaved={(name, scope) => setSaved(prev => [...prev.filter(p => p.name !== name), { name, scope }])}
+              onSaved={(name, scope, tail) => setSaved(prev => [...prev.filter(p => p.name !== name), { name, scope, tail, login: item.kind === 'login' }])}
             />
           ) : (
             <p className="text-sm text-fg-2">Waiting for the card owner or an admin to add it, signed in to the web app.</p>

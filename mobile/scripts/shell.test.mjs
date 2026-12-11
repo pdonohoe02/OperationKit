@@ -53,22 +53,61 @@ test('extra in-app hosts are exact names only, never wildcards', () => {
   assert.deepEqual(c.server.allowNavigation, ['ok.example.org', 'team.cloudflareaccess.com'])
 })
 
-test('Info.plist: brand name, operationkit:// deep links, all phone orientations, arm64, export compliance', () => {
+test('Info.plist: brand name, operationkit:// deep links, every orientation, arm64, export compliance', () => {
   const plist = read('ios/App/App/Info.plist')
   assert.match(plist, /<key>CFBundleDisplayName<\/key>\s*<string>Operation Kit<\/string>/)
   assert.match(plist, /<key>CFBundleURLSchemes<\/key>\s*<array>\s*<string>operationkit<\/string>/)
-  for (const o of ['Portrait', 'LandscapeLeft', 'LandscapeRight']) assert.match(plist, new RegExp(`UIInterfaceOrientation${o}<`))
+  // Every orientation, for the phone list AND the ~ipad list (obj 902575).
+  const lists = [...plist.matchAll(/<key>UISupportedInterfaceOrientations(~ipad)?<\/key>\s*<array>([\s\S]*?)<\/array>/g)]
+  assert.equal(lists.length, 2)
+  for (const [, , body] of lists) {
+    for (const o of ['Portrait', 'PortraitUpsideDown', 'LandscapeLeft', 'LandscapeRight']) assert.match(body, new RegExp(`UIInterfaceOrientation${o}<`))
+  }
   assert.match(plist, /<string>arm64<\/string>/)
   assert.doesNotMatch(plist, /armv7/)
   assert.match(plist, /<key>ITSAppUsesNonExemptEncryption<\/key>\s*<false\/>/)
   assert.match(plist, /<key>UILaunchStoryboardName<\/key>\s*<string>LaunchScreen<\/string>/)
 })
 
-test('Xcode project: bundle id, iPhone only, push entitlement, and NO team id or signing identity baked in', () => {
+test('full screen on a big screen: never a letterboxed compatibility window (obj 902575)', () => {
+  // An iPhone-only app runs in a phone-sized box with black bars on an unfolded
+  // foldable or an iPad. iPhone + iPad family and no UIRequiresFullScreen lets
+  // iOS give it the whole, resizable window.
+  const plist = read('ios/App/App/Info.plist')
+  assert.match(plist, /<key>UIRequiresFullScreen<\/key>\s*<false\/>/)
+  const pbx = read('ios/App/App.xcodeproj/project.pbxproj')
+  assert.equal((pbx.match(/TARGETED_DEVICE_FAMILY = "1,2";/g) || []).length, 2)
+  assert.doesNotMatch(pbx, /TARGETED_DEVICE_FAMILY = 1;/)
+  // The launch screen is constraint-based and resizes with the window.
+  const sb = read('ios/App/App/Base.lproj/LaunchScreen.storyboard')
+  assert.match(sb, /widthSizable="YES" heightSizable="YES"/)
+  // The shell tells the page about a size-class change too, not only a bounds change.
+  const view = read('ios/App/App/CapacitorView.swift')
+  assert.match(view, /registerForTraitChanges\(\[UITraitHorizontalSizeClass\.self, UITraitVerticalSizeClass\.self\]/)
+  assert.doesNotMatch(view, /supportedInterfaceOrientations/, 'orientations come from Info.plist (Capacitor reads it), not a hard-coded mask')
+})
+
+test('built with the iOS 27.1 SDK or newer: an older SDK frames the app on a foldable iPhone (obj 902678)', () => {
+  // iOS picks compatibility mode (black bars, rotate button) from the SDK the app was
+  // built with; no Info.plist key changes it. `macos-latest` only has Xcode 26.
+  const select = read('scripts/select-xcode.sh')
+  assert.match(select, /MIN_IOS_SDK="\$\{MIN_IOS_SDK:-27\.1\}"/)
+  assert.match(select, /xcodebuild -version -sdk iphoneos SDKVersion/)
+  assert.match(select, /exit 1/)
+  for (const wf of ['ios.yml', 'ios-testflight.yml']) {
+    const text = fs.readFileSync(path.join(mobile, '..', '.github', 'workflows', wf), 'utf8')
+    const macJobs = text.match(/runs-on: (?!ubuntu)\S+/g) ?? []
+    assert.deepEqual(macJobs, ['runs-on: xcode-27'], `${wf}: every macOS job runs on the Xcode 27 image`)
+    assert.ok(!/runs-on: macos-latest/.test(text), `${wf}: macos-latest has no Xcode 27`)
+    assert.match(text, /working-directory: mobile\/scripts\n\s+run: bash select-xcode\.sh/, `${wf}: selects Xcode through the SDK check`)
+    assert.match(text, /Print :DTPlatformVersion/, `${wf}: checks the SDK the app was really built with`)
+  }
+})
+
+test('Xcode project: bundle id, iPhone and iPad, push entitlement, and NO team id or signing identity baked in', () => {
   const pbx = read('ios/App/App.xcodeproj/project.pbxproj')
   assert.equal((pbx.match(/PRODUCT_BUNDLE_IDENTIFIER = com\.operationkit\.app;/g) || []).length, 2)
   assert.equal((pbx.match(/CODE_SIGN_ENTITLEMENTS = App\/App\.entitlements;/g) || []).length, 2)
-  assert.equal((pbx.match(/TARGETED_DEVICE_FAMILY = 1;/g) || []).length, 2)
   // The Team ID is passed by the TestFlight job at build time, never committed.
   assert.doesNotMatch(pbx, /DEVELOPMENT_TEAM\s*=\s*[A-Z0-9]{10}/)
   assert.doesNotMatch(pbx, /PROVISIONING_PROFILE/)

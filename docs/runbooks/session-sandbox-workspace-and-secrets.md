@@ -145,6 +145,8 @@ ls -ld /tmp/cc-jail-scratch/*
 | `CC_JAIL_HOME_SWEEP_MS` | `600000` | floor between sweeps |
 | `SESSION_JAIL_UID` / `SESSION_JAIL_GID` | `1000` | uid:gid the jail runs as |
 | `SESSION_JAIL_TMP_SIZE` | `2g` | size of the jail's in-memory `/tmp` tmpfs (docker size syntax: `512m`, `2g`; an invalid value fails the spawn) |
+| `SESSION_JAIL_MEMORY` | half of host RAM, at least `4g` | `--memory` per jail, and `--memory-swap` the same value (no extra swap). Docker size (`8g`, `6144m`, at least `512m`); `unlimited` = no cap. An invalid value fails the spawn (section 5) |
+| `SESSION_JAIL_PIDS_LIMIT` | `4096` | `--pids-limit` per jail; `unlimited` = no limit |
 | `SESSION_JAIL_CLAUDE_TMPDIR` | off | `on` sets `CLAUDE_CODE_TMPDIR=/home/jailuser/.claude-tmp` (disk-backed jail HOME); or a path under `/home/jailuser/` |
 
 ## 4. Jail `/tmp` size, and removing the OVH docker shim (obj 900402)
@@ -188,6 +190,41 @@ docker inspect --format '{{json .HostConfig.Tmpfs}}' $(docker ps -q --filter nam
 The app container is `command-center` (`install/docker-compose.yml`). The image installs docker to `/usr/bin`, and `/usr/local/bin` comes first on PATH, which is how the shim intercepted every call.
 Do the shim removal only AFTER the deploy: before it, the shim is what keeps reviews alive.
 
+## 5. Jail memory cap, and why a session stopped (obj 902605)
+
+A jail used to run with no `--memory`: one card used 21 GB on a single step, enough
+to starve every other card and the app itself. Every jail now gets `--memory` and
+`--memory-swap` (same value, so no extra swap on top) and `--pids-limit`:
+
+- `SESSION_JAIL_MEMORY` from `JAIL_MEMORY` in `client.conf` (via `install.sh` →
+  `OK_JAIL_MEMORY` → `install/docker-compose.yml`). Empty = about half of the host's
+  RAM, rounded down to whole GB, never under 4g (a 16 GB server gets 8g, a 62 GB one
+  31g). Heavy cards that fit today keep fitting. `unlimited` restores the old no-cap
+  behaviour. The jail's `/tmp` tmpfs counts against the cap.
+- `SESSION_JAIL_PIDS_LIMIT` from `JAIL_PIDS_LIMIT` (empty = 4096).
+- `install/verify.sh` check 12 prints the value new jails get, and FAILs a malformed one.
+- The docker-proxy sidecar already allows `Memory`, `MemorySwap` and `PidsLimit`; no policy change.
+
+**End reason.** When a session ends without a result, the poller reads
+`docker inspect ok-jail-<id>` (State.OOMKilled / ExitCode / Error, HostConfig.Memory)
+BEFORE anything removes the container (jails are `--restart no`, not `--rm`), adds the
+ceiling verdict, the usage-limit / turn-cap signals and the transcript, and records ONE
+reason (`services/session-end-reason.ts`): `oom`, `time_limit`, `budget`, `usage_limit`,
+`crash`, `startup_failure` or `no_output`. It lands in `session_end_reasons` (one row per
+session, so every earlier run keeps its reason), on the card as `objectives.last_end_*`
+("Stopped: ran out of memory (cap 12g).", shown in the session viewer and the board
+drawer), and as an `activity_log` row titled `session_end_reason`. A run that finishes
+normally clears the card line (history stays).
+
+- Agent API: `get_objective` and `get_progress` (MCP and REST) return `end_reason`;
+  `GET /api/objectives/:id/sessions` lists the runs with their reasons; `/output?session_id=`
+  (MCP `get_output` `session_id`, `view=sessions`) reads one earlier run, redacted like the thread.
+- The next run (Rework, a follow-up, a resume) gets a `## Why the last run stopped` block
+  with the reason and the card's last three progress notes.
+- The session viewer has a **Run** picker that shows one earlier run's log.
+
+Check a live jail's cap: `docker inspect --format '{{.HostConfig.Memory}} {{.HostConfig.PidsLimit}}' $(docker ps -q --filter name=ok-jail- | head -1)`.
+
 ## Tests
 
 | What | Where |
@@ -197,4 +234,9 @@ Do the shim removal only AFTER the deploy: before it, the shim is what keeps rev
 | wrapper guard, failure detection, no retry loop | `app/server/src/services/session-startup-failure.test.ts` |
 | end-to-end through the real `spawnInTmux` | `app/server/src/services/jail-no-project-card.test.ts` |
 | `/tmp` tmpfs size + `CLAUDE_CODE_TMPDIR` | `app/server/src/services/session-jail.test.ts` (obj 900402) |
+| memory / pids caps, default from host RAM, docker inspect parse | `app/server/src/services/session-jail.memory.test.ts` (obj 902605) |
+| end-reason classifier per reason, store, next-run prompt block | `app/server/src/services/session-end-reason.test.ts` |
+| poller dead branch + ceiling stop write it; `buildPrompt` carries it | `app/server/src/services/session-end-reason.integration.test.ts` |
+| `get_objective` / `get_progress` / `/sessions` / `/output?session_id=` | `app/server/src/routes/objectives-end-reason.test.ts` |
+| Run picker in the session viewer | `app/client/src/components/session-viewer/RunPicker.test.tsx` |
 | live docker proof (rows 8-10) | `scripts/session-jail-proof.sh` |

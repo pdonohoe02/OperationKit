@@ -76,6 +76,13 @@ export interface OutcomeProposal {
    * apply to these cards. Default empty = every saved rule applies.
    */
   skip_rule_ids: number[]
+  /**
+   * obj 902704: an open loop (owned by the proposing bot, in this proposal's
+   * workspace) this outcome attaches to on approval, instead of opening a new
+   * one. Checked against the live loop at approve time, not just here; null =
+   * open and link a new loop.
+   */
+  loop_id?: number | null
 }
 
 export interface OutcomeRule {
@@ -256,6 +263,10 @@ export function normalizeProposal(raw: unknown): NormalizeResult {
     skip_rule_ids: (Array.isArray(o.skip_rule_ids) ? o.skip_rule_ids : [])
       .map(Number)
       .filter((n): n is number => Number.isInteger(n) && n > 0),
+    loop_id: (() => {
+      const n = Number(o.loop_id)
+      return Number.isInteger(n) && n > 0 ? n : null
+    })(),
   }
   const errors: string[] = []
   if (!proposal.outcome) errors.push('outcome is required: the person\'s own words for what they want')

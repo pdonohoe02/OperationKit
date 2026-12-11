@@ -1,0 +1,6 @@
+{
+  "golden_set_version": 1,
+  "description": "Fixed cases re-run on every model a card can use, to catch a model getting worse after a provider update. Synthetic data only: no secrets, real people, emails, client data or real card numbers.",
+  "score_drop_threshold": 0.25,
+  "cases": ["review-good-pr", "review-bad-pr", "plan-card", "code-fix", "decision-summary"]
+}

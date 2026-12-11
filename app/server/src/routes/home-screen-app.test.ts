@@ -31,12 +31,25 @@ type CfAccessExchange = import('../lib/card-browser-session.js').CfAccessExchang
 
 const OPERATOR = 1
 const SAM = 2
-const ACCESS_ENV = { OK_CF_ACCESS_TEAM: 'acme', OK_CF_ACCESS_AUD: 'aud-tag' } as NodeJS.ProcessEnv
+const ACCESS_ENV = {
+  OK_CF_ACCESS_TEAM: 'acme',
+  OK_CF_ACCESS_AUD: 'aud-tag',
+  CARD_BROWSER_CF_ACCESS_CLIENT_ID: 'svc-id.access',
+  CARD_BROWSER_CF_ACCESS_CLIENT_SECRET: 'test-only-not-a-secret',
+} as NodeJS.ProcessEnv
+const probe = await import('../lib/cf-access-probe.js')
 let server: http.Server
 let baseUrl: string
 let cfResult: CfAccessExchange
 let exchangeCalls: string[] = []
 let clock = Date.parse('2026-12-05T17:00:00Z')
+/**
+ * obj 902569: when set, the exchange is the REAL one, through a fake
+ * "Cloudflare" that lets the service token through, sets NO cookie, and adds
+ * the assertion header before forwarding to this test server's probe.
+ */
+let realProbe = false
+let probeSeen: { url: string; headers: Record<string, string> } | null = null
 
 // Stub verifier: "person-…" = a person through Access, "robot-…" = a service
 // token (valid, no email), anything else is refused.
@@ -47,6 +60,12 @@ setCfAccessVerifierForTests({
     if (typeof t === 'string' && t.startsWith('person-')) return { ok: true, email: 'operator@example.com' }
     if (typeof t === 'string' && t.startsWith('robot-')) return { ok: false, reason: 'no_email' }
     return { ok: false, reason: 'malformed' }
+  },
+  // "robot-<exp>" = the install's own service token, valid until <exp> (seconds).
+  async verifyServiceToken(t: string | null | undefined, clientId: string) {
+    const m = typeof t === 'string' ? /^robot-(\d+)$/.exec(t) : null
+    if (!m || clientId !== 'svc-id.access') return { ok: false, reason: 'wrong_identity' }
+    return { ok: true, exp: Number(m[1]) }
   },
 } as unknown as import('../lib/cf-access.js').CfAccessVerifier)
 
@@ -107,7 +126,20 @@ function buildApp(env: NodeJS.ProcessEnv) {
     env,
     now: () => clock,
     publicUrl: () => 'https://ai.example.com',
-    exchange: async (u: string) => { exchangeCalls.push(u); return cfResult },
+    exchange: async (u: string) => {
+      exchangeCalls.push(u)
+      if (!realProbe) return cfResult
+      const viaCloudflare = (async (url: string, init: RequestInit) => {
+        const headers = init.headers as Record<string, string>
+        probeSeen = { url, headers }
+        const p = new URL(url).pathname
+        const fwd: Record<string, string> = { 'X-OK-Access-Probe': headers['X-OK-Access-Probe'] }
+        if (headers['CF-Access-Client-Id'] === 'svc-id.access') fwd['Cf-Access-Jwt-Assertion'] = `robot-${Math.floor(clock / 1000) + 1800}`
+        const r = await fetch(`${baseUrl}${p}`, { headers: fwd })
+        return new Response(await r.text(), { status: r.status, headers: { 'content-type': 'application/json' } })
+      }) as unknown as typeof fetch
+      return probe.exchangeCfAccessViaProbe(u, env, viaCloudflare, clock)
+    },
   }))
   app.use('/api/home-screen-app', createHomeScreenAppRouter({ env, now: () => clock }))
   return app
@@ -132,6 +164,8 @@ afterAll(async () => {
 beforeEach(() => {
   cfResult = { status: 'ok', cookie: { name: 'CF_Authorization', value: 'robot-cf.jwt.value', expiresAt: clock + 24 * 3600_000 } }
   exchangeCalls = []
+  realProbe = false
+  probeSeen = null
   clock += 60 * 60 * 1000
   getDb().prepare('DELETE FROM home_screen_app_passes').run()
   getDb().prepare('DELETE FROM home_screen_app_codes').run()
@@ -312,6 +346,55 @@ describe('keeping the app signed in', () => {
     expect(svc.findPass(getDb(), pass, clock)).not.toBeNull()
     clock += 2000
     expect(svc.findPass(getDb(), pass, clock)).toBeNull()
+  })
+})
+
+describe('Cloudflare sets no CF_Authorization cookie for the service token (obj 902569)', () => {
+  const cfCookie = (r: Res) => r.cookies.find(c => c.startsWith('CF_Authorization='))
+
+  it('pair → start: the phone still gets CF_Authorization (the probe assertion), host-only, httpOnly, Lax, until the JWT exp', async () => {
+    realProbe = true
+    const pass = await pair(await codeFor())
+    const r = await call('GET', '/api/pwa/start', { cookie: `${svc.PASS_COOKIE}=${pass}` })
+    expect(r.status).toBe(302)
+    expect(r.location).toBe('/')
+    expect(probeSeen!.url).toBe(`https://ai.example.com${probe.ACCESS_PROBE_PATH}`)
+    const exp = Math.floor(clock / 1000) + 1800
+    expect(cookieValue(r, 'CF_Authorization')).toBe(`robot-${exp}`)
+    const line = cfCookie(r)!
+    expect(line).toMatch(/Path=\/;/)
+    expect(line).toMatch(/HttpOnly/)
+    expect(line).toMatch(/SameSite=Lax/)
+    expect(line).not.toMatch(/Domain=/i)
+    expect(line).toMatch(/Max-Age=(1799|1800);/)
+  })
+
+  it('refresh does the same', async () => {
+    const pass = await pair(await codeFor())
+    realProbe = true
+    const r = await call('POST', '/api/pwa/refresh', { cookie: `${svc.PASS_COOKIE}=${pass}` })
+    expect(r.status).toBe(200)
+    expect(r.json).toMatchObject({ ok: true, cf_access: 'ok' })
+    expect(cookieValue(r, 'CF_Authorization')).toMatch(/^robot-\d+$/)
+  })
+
+  it('Access in front but no token from anywhere: a clear failure on this origin, never a silent success', async () => {
+    const pass = await pair(await codeFor())
+    cfResult = { status: 'not_behind_access', reason: 'no Access cookie issued' }
+    const r = await call('GET', '/api/pwa/start', { cookie: `${svc.PASS_COOKIE}=${pass}` })
+    expect(r.status).toBe(503)
+    expect(r.location).toBeNull()
+    expect(r.text).toContain('Cloudflare did not reopen the sign-in just now')
+    expect(cfCookie(r)).toBeUndefined()
+    const j = await call('POST', '/api/pwa/refresh', { cookie: `${svc.PASS_COOKIE}=${pass}` })
+    expect(j.status).toBe(503)
+    expect(j.json).toMatchObject({ ok: false, code: 'reopen_failed' })
+  })
+
+  it('the probe itself answers nothing without a nonce this server minted, even with a valid assertion', async () => {
+    const r = await call('GET', probe.ACCESS_PROBE_PATH, { headers: { 'Cf-Access-Jwt-Assertion': `robot-${Math.floor(clock / 1000) + 1800}` } })
+    expect(r.status).toBe(404)
+    expect(r.text).not.toContain('robot-')
   })
 })
 

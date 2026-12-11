@@ -24,6 +24,9 @@ process.env.TEST_CRED_ENCRYPTION_KEY = Buffer.alloc(32, 8).toString('base64')
 const { initDb, getDb } = await import('../db/index.js')
 const githubTokens = await import('./user-github-tokens.js')
 const { cardGithubExec } = await import('./card-github-exec.js')
+const { githubSessionAccess } = await import('./session-spawn-env.js')
+const { githubCredentialForCard } = await import('./connector-broker.js')
+const { setAccess } = await import('../connectors/access.js')
 const { runCompletionGate, applyGateHandback, clearRequiredChecksCache } = await import('./ci-green-gate.js')
 const { checkStatusClaims } = await import('./status-claims-check.js')
 
@@ -93,7 +96,8 @@ afterAll(() => {
 
 beforeEach(() => {
   const db = getDb()
-  db.exec(`DELETE FROM objectives; DELETE FROM user_github_tokens; DELETE FROM users; DELETE FROM workspace_repos;`)
+  db.exec(`DELETE FROM objectives; DELETE FROM user_github_tokens; DELETE FROM users; DELETE FROM workspace_repos;
+           DELETE FROM settings WHERE key IN ('bot_session_scope_enabled','connector_access_default_deny');`)
   try { db.exec('DELETE FROM objective_completion_gate') } catch { /* lazy table */ }
   try { db.exec('DELETE FROM connector_access') } catch { /* lazy table */ }
   db.prepare(`INSERT INTO users (id, username, password_hash, role) VALUES (?, 'owner', 'x', 'admin')`).run(OWNER)
@@ -191,5 +195,75 @@ describe('checkStatusClaims with no injected runner', () => {
     expect(r.text).not.toMatch(/not confirmed now|not checked|could not be read/i)
     expect(ghCalls().every(l => l.startsWith('token '))).toBe(true)
     expect(ghCalls().length).toBe(1)
+  })
+})
+
+/**
+ * obj 902823 — a card of a bot with its own connector list (the Example CTO pack
+ * lists GitHub) under the owner's "All agents" rule. Cards 902806 / 902807 were
+ * refused `github_no_grant` while Settings showed GitHub on for all agents.
+ * The server gate, the session broker and the worker's start decision must agree.
+ */
+describe('obj 902823 — pack-scoped bot: the gate and the worker make the same decision', () => {
+  const row = (id: number) => getDb().prepare('SELECT * FROM objectives WHERE id = ?').get(id) as Parameters<typeof githubSessionAccess>[0]
+
+  it('All agents (no rule) + GitHub on the bot\'s list → worker, broker and gate all resolve the owner\'s connection', () => {
+    addCard(1, { agent_context: 'example-cto' })
+    expect(githubSessionAccess(row(1))).toMatchObject({ state: 'connected', login: 'owner-gh' })
+    expect(githubCredentialForCard(row(1), OWNER, REPO)).toMatchObject({ ok: true, source: 'connection' })
+    const gate = cardGithubExec(getDb(), 1, REPO)
+    expect(gate.source).toBe('connection')
+    expect(JSON.stringify(gate)).not.toContain(PAT)
+  })
+
+  it('a list that names the bot (or its worker-persona alias) still works', () => {
+    addCard(1, { agent_context: 'example-cto' })
+    setAccess('github', OWNER, { agents: ['example-cto'], workspaces: null, allow_delegated: false })
+    expect(cardGithubExec(getDb(), 1, REPO).source).toBe('connection')
+  })
+
+  it('an explicit list that leaves the bot out still refuses, for the worker and the gate alike', async () => {
+    addCard(1, { agent_context: 'example-cto' })
+    setAccess('github', OWNER, { agents: ['general'], workspaces: null, allow_delegated: false })
+    expect(githubSessionAccess(row(1))).toMatchObject({ state: 'unavailable', reason: 'access_rule' })
+    const gate = cardGithubExec(getDb(), 1, REPO)
+    expect(gate).toMatchObject({ source: 'none', code: 'github_access_rule' })
+    await expect(gate.exec('gh', ['pr', 'view', '1'])).rejects.toThrow(/github_access_rule/)
+    // "Nobody" is a refusal too.
+    setAccess('github', OWNER, { agents: [], workspaces: null, allow_delegated: false })
+    expect(cardGithubExec(getDb(), 1, REPO)).toMatchObject({ source: 'none', code: 'github_access_rule' })
+    expect(ghCalls()).toEqual([])
+  })
+
+  it('a workspace list that leaves the card\'s workspace out still refuses', () => {
+    addCard(1, { agent_context: 'example-cto' })
+    setAccess('github', OWNER, { agents: null, workspaces: ['ws-b'], allow_delegated: false })
+    expect(cardGithubExec(getDb(), 1, REPO)).toMatchObject({ source: 'none', code: 'github_access_rule' })
+  })
+
+  it('the repo wall is unchanged: a repo not linked to the workspace is refused before any rule is read', () => {
+    addCard(1, { agent_context: 'example-cto' })
+    expect(cardGithubExec(getDb(), 1, 'Acme/Other')).toMatchObject({ source: 'none', code: 'repo_out_of_scope' })
+    const cred = githubCredentialForCard(row(1), OWNER, 'Acme/Other')
+    expect(cred).toMatchObject({ ok: false, code: 'repo_out_of_scope' })
+  })
+
+  it('the bot\'s own list stays the ceiling: All agents does not give GitHub to a bot whose list leaves it out, and the refusal says so', () => {
+    addCard(1, { agent_context: 'example-cfo' })
+    expect(githubSessionAccess(row(1))).toMatchObject({ state: 'unavailable', reason: 'bot_scope' })
+    const cred = githubCredentialForCard(row(1), OWNER, REPO)
+    expect(cred).toMatchObject({ ok: false, code: 'github_bot_scope' })
+    expect(cred.ok ? '' : cred.error).toMatch(/bot's own connector list \(pack example-cfo\)/)
+    expect(cardGithubExec(getDb(), 1, REPO)).toMatchObject({ source: 'none', code: 'github_bot_scope' })
+  })
+
+  it('connector_access_default_deny=1 keeps "must be named": All agents is then no grant, and the refusal names the rule', () => {
+    getDb().prepare(`INSERT INTO settings (key, value) VALUES ('connector_access_default_deny', '1')`).run()
+    addCard(1, { agent_context: 'example-cto' })
+    const cred = githubCredentialForCard(row(1), OWNER, REPO)
+    expect(cred).toMatchObject({ ok: false, code: 'github_no_grant' })
+    expect(cred.ok ? '' : cred.error).toMatch(/Who can use it rule: it says All agents, but github must name the bot example-cto/)
+    setAccess('github', OWNER, { agents: ['example-cto'], workspaces: null, allow_delegated: false })
+    expect(githubCredentialForCard(row(1), OWNER, REPO)).toMatchObject({ ok: true, source: 'connection' })
   })
 })

@@ -66,6 +66,7 @@ import { isDuplicateGuardEnabled, recordDedupe } from '../../lib/objective-dedup
 import { explicitKey, filingFingerprint, findFiledByKey, findPossibleDuplicate, NEAR_DUPLICATE_THRESHOLD, parseFilingKey, possibleDuplicateResult, recordFiledKeys, titleSimilarity } from './card-filing-guard.js'
 import { composeCardBrief, normalizeDoneWhen } from '../../../../shared/card-brief.js'
 import { CARD_BRIEF_TOOL_HINT, DONE_WHEN_ARG, STOP_CONDITIONS_ARG } from './card-brief-args.js'
+import { TIME_LIMIT_MINUTES_ARG, cardHasOwnTimeLimit, checkBotTimeLimit, limitNotAppliedLine, pinBotTimeLimit } from '../bot-time-limit.js'
 import { collectDeployStatus, type DeployStatus } from '../deploy-waiting.js'
 import { cardDecisionsForBot, cardOwnerAndGrants, cardThreadForBot, holdView } from './card-context.js'
 import { cardOwnerBot, ownerHasSlug } from '../bots/card-owner.js'
@@ -264,16 +265,17 @@ const FULL_ACCESS_SPECS: ToolSpec[] = [
       description: { type: 'string', description: 'The brief each run is given (AI tasks only).' },
     }, ['id'])),
   fn('bot_list', 'Full access: the bots that may work in this workspace, with their model, tools and whether High Agency is on.', obj({ workspace: WS_ARG })),
-  fn('bot_read', 'Full access: one bot\'s settings in full: instructions, model, tools, knowledge folders, High Agency.', obj({ slug: { type: 'string' }, workspace: WS_ARG }, ['slug'])),
+  fn('bot_read', 'Full access: one bot\'s settings in full: instructions, model, tools, knowledge folders, High Agency, and Secret access in this workspace (names only).', obj({ slug: { type: 'string' }, workspace: WS_ARG }, ['slug'])),
   fn('bot_run_history', 'Full access: a bot\'s recent runs in this workspace: its High Agency wakes and the cards it worked.',
     obj({ slug: { type: 'string' }, workspace: WS_ARG, limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Default 20' } }, ['slug'])),
-  fn('repo_session_start', 'Full access: get a repo checkout. Files a card on one of this workspace\'s projects (repos), owned by you, and starts it: the card\'s session runs in its own git worktree of that repo and reports back on the card. Use for code changes and anything that needs the files. Look at the board first so you do not start work that is already there. A retry never means file again: the same request returns the card already filed, and an open card with a near-identical title comes back as "possible duplicate #N" with nothing filed (comment on it or take it over instead). If the result says the card exists but did not start, start THAT card later with card_restart; never re-create it. ' + CARD_BRIEF_TOOL_HINT,
+  fn('repo_session_start', 'Full access: get a repo checkout. Files a card on one of this workspace\'s projects (repos), owned by you, and starts it: the card\'s session runs in its own git worktree of that repo and reports back on the card. Use for code changes and anything that needs the files. Look at the board first so you do not start work that is already there. A retry never means file again: the same request returns the card already filed, and an open card with a near-identical title comes back as "possible duplicate #N" with nothing filed (comment on it or take it over instead). If the result says the card exists but did not start, start THAT card later with card_restart; never re-create it. A session started here starts at once whether or not it has a time limit; pass time_limit_minutes (within the admin\'s cap) to have the runner stop it after that long. ' + CARD_BRIEF_TOOL_HINT,
     obj({
       project: { type: 'string', description: 'The project (repo) name, as it appears on this workspace\'s cards.' },
       title: { type: 'string' },
       description: { type: 'string', description: 'What to do in the repo and why. Put what "done" looks like in done_when and the stop cases in stop_conditions, not here.' },
       done_when: DONE_WHEN_ARG,
       stop_conditions: STOP_CONDITIONS_ARG,
+      time_limit_minutes: TIME_LIMIT_MINUTES_ARG,
       workspace: WS_ARG,
       idempotency_key: { type: 'string', description: 'One key per session you intend to start (any short unique string, no spaces). Reuse it word for word if you call again for the SAME work: you get the card already filed, never a second one.' },
       file_anyway: { type: 'boolean', description: 'Only after a result said "possible duplicate #N" and you checked that card is different work: true files the new card anyway.' },
@@ -511,6 +513,21 @@ export async function runFullAccessTool(ctx: FaCtx & { username: string }, fnNam
     case 'release_status': {
       // Admin + Full access in this workspace, or a logged refusal. Read-only: not a WRITE_ABILITY.
       requireWorkspace(ctx, fnName, args.workspace)
+      // obj 902755: match GET /api/admin/deploy-status — on a truly checkout-less
+      // image install (DRIFT_GUARD=off) say so cleanly instead of letting
+      // collectDeployStatus() attempt (and fail) a git read against CC_REPO_DIR.
+      if (!ctx.deployStatusReader && (process.env.DRIFT_GUARD || '').trim().toLowerCase() === 'off') {
+        return {
+          result: {
+            ok: false,
+            error: 'This install runs from an image (DRIFT_GUARD=off): there is no live checkout to compare with main.',
+            waiting_for_deploy: [],
+            migrations_waiting: 0,
+            note: 'Read-only. You cannot deploy: tell the person what is waiting; the owner deploys.',
+          },
+          summary: 'This install runs from an image (DRIFT_GUARD=off): there is no live checkout to compare with main.',
+        }
+      }
       const st = (ctx.deployStatusReader ?? (() => collectDeployStatus(db)))()
       return {
         result: {
@@ -894,6 +911,7 @@ export async function runFullAccessTool(ctx: FaCtx & { username: string }, fnNam
       // Same answer for "no such bot" and "a bot that does not work here".
       if (!bot) throw new ToolUseError(`There is no bot "${slug}" working in the ${ws} workspace.`)
       if (fnName === 'bot_read') {
+        const { secretAccessSummaryForBotRead } = await import('./bot-secret-access.js')
         return {
           result: {
             slug: bot.slug, name: bot.name, description: bot.description, source: bot.source, version: bot.version,
@@ -902,6 +920,7 @@ export async function runFullAccessTool(ctx: FaCtx & { username: string }, fnNam
             overrides: bot.config ? { name: bot.config.name, provider: bot.config.provider, model: bot.config.model, tools: bot.config.tools, all_tools: bot.config.all_tools, updated_by: bot.config.updated_by, updated_at: bot.config.updated_at } : null,
             full_access_here: fullAccessActive(bot.slug, ws, now),
             high_agency: ha(bot.slug),
+            secret_access: secretAccessSummaryForBotRead(bot, ws, now),
           },
           summary: `Read ${bot.name}'s settings`,
         }
@@ -956,6 +975,9 @@ export async function runFullAccessTool(ctx: FaCtx & { username: string }, fnNam
       // `doneWhen` is folded into the description text so it is covered too.
       const textRefusal = protectedPrTextRefusal({ slug: ctx.agent.slug, workspace: ws, ability: fnName, title, description: `${description}\n${doneWhen}`, actorUserId: ctx.userId })
       if (textRefusal) throw new ToolUseError(textRefusal)
+      // obj 902644: the bot's own time limit, checked against the admin's cap before anything is filed.
+      const limit = checkBotTimeLimit(db, ws, args.time_limit_minutes)
+      if (!limit.ok) throw new ToolUseError(limit.error)
       // One card per intended session (obj 901498). The bot's own key, else a
       // fingerprint of the request; both are remembered, so a retry that drops
       // or keeps the key lands on the same card.
@@ -974,6 +996,10 @@ export async function runFullAccessTool(ctx: FaCtx & { username: string }, fnNam
       const filed = byKey ?? findFiledByKey(db, who, fingerprint)
       if (filed) {
         const running = filed.status !== 'queue'
+        // A retry that names a limit puts it on the card already filed, only while that card waits in queue with none of its own.
+        const limitAdded = limit.minutes !== null && !running && !cardHasOwnTimeLimit(db, filed.cardId)
+        if (limitAdded) pinBotTimeLimit(db, filed.cardId, ws, limit.minutes!, ctx.agent.slug)
+        const ignored = limit.minutes !== null && !limitAdded ? limitNotAppliedLine(db, filed.cardId, filed.status, limit.minutes) : ''
         return {
           result: {
             filed: true,
@@ -983,9 +1009,10 @@ export async function runFullAccessTool(ctx: FaCtx & { username: string }, fnNam
             status: filed.status,
             reused: true,
             started: running,
+            ...(limitAdded ? { time_limit_minutes: limit.minutes } : {}),
             note: running
-              ? `This is card #${filed.cardId}, which you already filed for this request. It is ${filed.status}. NOTHING new was filed and nothing was started twice. Follow it with card_read.`
-              : `This is card #${filed.cardId}, which you already filed for this request. It EXISTS and has NOT started. NOTHING new was filed. Start it with card_restart ${filed.cardId}; never file it again.`,
+              ? `This is card #${filed.cardId}, which you already filed for this request. It is ${filed.status}. NOTHING new was filed and nothing was started twice. Follow it with card_read.${ignored}`
+              : `This is card #${filed.cardId}, which you already filed for this request. It EXISTS and has NOT started. NOTHING new was filed.${limitAdded ? ` It now has a ${limit.minutes}-minute time limit.` : ''} Start it with card_restart ${filed.cardId}; never file it again.${ignored}`,
           },
           summary: `Card #${filed.cardId} was already filed for this request`,
           objective_id: filed.cardId,
@@ -1022,6 +1049,7 @@ export async function runFullAccessTool(ctx: FaCtx & { username: string }, fnNam
         const id = Number(info.lastInsertRowid)
         db.prepare('INSERT INTO agent_chat_cards (objective_id, user_id, agent_slug) VALUES (?, ?, ?)').run(id, ctx.userId, ctx.agent.slug)
         recordFiledKeys(db, who, [fingerprint, ...(given ? [explicitKey(given)] : [])], id, fingerprint)
+        if (limit.minutes !== null) pinBotTimeLimit(db, id, ws, limit.minutes, ctx.agent.slug)
         if (loop) {
           try {
             linkFiledCard(ctx, loop.id, id)
@@ -1044,6 +1072,7 @@ export async function runFullAccessTool(ctx: FaCtx & { username: string }, fnNam
           workspace: ws,
           status: row?.status ?? 'queue',
           ...(loop ? { loop_id: loop.id } : {}),
+          ...(limit.minutes !== null ? { time_limit_minutes: limit.minutes } : {}),
           reused: false,
           started: started.ok,
           note: started.ok

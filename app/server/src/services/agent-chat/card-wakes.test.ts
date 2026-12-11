@@ -142,11 +142,13 @@ beforeEach(() => {
      DELETE FROM agent_chat_messages;
      DELETE FROM agent_chat_threads;
      DELETE FROM bot_card_wake_self_actions;
-     DELETE FROM settings WHERE key IN ('${wh.CURSOR_SETTING}', '${routing.CARD_WAKES_ENABLED_SETTING}', '${routing.CARD_WAKE_DEBOUNCE_SETTING}', '${routing.CARD_WAKE_TOOLS_SETTING}');`,
+     DELETE FROM settings WHERE key IN ('${wh.CURSOR_SETTING}', '${routing.CARD_WAKES_ENABLED_SETTING}', '${routing.CARD_WAKE_DEBOUNCE_SETTING}', '${routing.CARD_WAKE_TOOLS_SETTING}', '${routing.CARD_WAKE_POST_TO_CHAT_SETTING}');`,
   )
   // obj 901394 added a debounce and widened the tool scope (card-wakes-closeout.test.ts).
   // This file keeps proving the obj 901328 scope: no wait, own-card tools only.
-  getDb().prepare("INSERT INTO settings (key, value) VALUES (?, '0'), (?, 'own_cards')").run(routing.CARD_WAKE_DEBOUNCE_SETTING, routing.CARD_WAKE_TOOLS_SETTING)
+  // obj 902818 defaulted post-to-chat OFF; this file is about routing/tool scope, not
+  // that default, so it pins the row on to keep testing the main-chat answer path.
+  getDb().prepare("INSERT INTO settings (key, value) VALUES (?, '0'), (?, 'own_cards'), (?, '1')").run(routing.CARD_WAKE_DEBOUNCE_SETTING, routing.CARD_WAKE_TOOLS_SETTING, routing.CARD_WAKE_POST_TO_CHAT_SETTING)
   hostCalls.length = 0
   enqueue() // anchor the cursor at head
 })

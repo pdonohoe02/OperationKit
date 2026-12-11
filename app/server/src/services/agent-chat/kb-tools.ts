@@ -21,6 +21,8 @@ import { noteKbChanged } from '../kb-semantic/service.js'
 import { ArtifactError, readArtifactImage } from '../live-artifacts.js'
 import { ImageRejected, MAX_IMAGE_BYTES, parseIncomingImages, validateImageBytes, type IncomingImage } from './attachments.js'
 import { offsetArg, pageNote, pageText } from './text-page.js'
+import { recordSkillLoad } from '../skill-usage-record.js'
+import { skillFromPath } from '../../lib/skill-load-match.js'
 import { boardUser, getBoardCard, visibleWorkspaces } from './board-read-tools.js'
 import { owningTool } from './tool-specs.js'
 import {
@@ -343,6 +345,16 @@ export function runReadFileTool(ctx: ToolContext, args: Record<string, unknown>)
     throw missingPathError(ctx, 'File', rel)
   }
   const page = pageText(text, offsetArg(args.offset), MAX_READ_CHARS)
+  // Skill usage (obj 902574): a chat bot reading a SKILL.md is a skill load.
+  // Only the first page counts, so paging through a long file is one load.
+  // Ids only; recordSkillLoad never throws.
+  const loaded = page.offset === 0 ? skillFromPath(rel) : null
+  if (loaded) {
+    recordSkillLoad(getDb(), {
+      skill: loaded, via: 'chat_read', bot: ctx.agent.slug, workspace: ctx.workspace,
+      objectiveId: ctx.cardWake?.objectiveId ?? null, at: ctx.now?.(),
+    })
+  }
   const note = pageNote(page, rel)
   const paged = page.truncated || page.offset > 0
   return {

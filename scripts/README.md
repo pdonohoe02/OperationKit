@@ -111,6 +111,8 @@ Index of every top-level script, data file, and subfolder under `scripts/`.
 | [oss-applicability.sh](oss-applicability.sh) | Classify whether a merged PR touches any non-stripped OSS path |
 | [oss-assemble.sh](oss-assemble.sh) | Assemble and genericize the public OSS tree from private `main` |
 | [oss-blank-slate.py](oss-blank-slate.py) | Publish-time identity de-seeding for the OSS cut |
+| [oss-codeql-findings.mjs](oss-codeql-findings.mjs) | Public-tree CodeQL SARIF -> findings list, NEW vs open on public main, one PR comment (private-only) |
+| [oss-codeql-findings.test.mjs](oss-codeql-findings.test.mjs) | Node tests for `oss-codeql-findings.mjs` |
 | [oss-denylist.example.txt](oss-denylist.example.txt) | Example template for the OSS business-identity denylist |
 | [oss-denylist.txt](oss-denylist.txt) | Private business-identity denylist for the OSS publish gate |
 | [oss-gate-identity-test.sh](oss-gate-identity-test.sh) | Negative-control tests for regex identity and PR-body text gates |
@@ -130,6 +132,8 @@ Index of every top-level script, data file, and subfolder under `scripts/`.
 | [oss-reserved-pr-shield-test.sh](oss-reserved-pr-shield-test.sh) | Test proving the reserved-PR seed survives genericize and gate |
 | [oss-strip-paths.txt](oss-strip-paths.txt) | Single source of truth for paths stripped from the public OSS tree |
 | [oss-sync-gate.sh](oss-sync-gate.sh) | Fail-closed safety gate (gitleaks, denylist, roster, regex) for OSS publish |
+| [oss-sync-pr-body.mjs](oss-sync-pr-body.mjs) | Public sync PR body: Carries list + CodeQL line, text-gate fallback full -> numbers -> minimal (private-only) |
+| [oss-sync-pr-body.test.mjs](oss-sync-pr-body.test.mjs) | Node tests for `oss-sync-pr-body.mjs` |
 | [oss-text-gate.sh](oss-text-gate.sh) | Fail-closed identity scan for OSS sync PR titles and bodies |
 | [oss-wiki-gate.sh](oss-wiki-gate.sh) | Fail-closed safety gate for public wiki publishing |
 | [oss-wiki-genericize.sh](oss-wiki-genericize.sh) | Text-only identifier genericization for `docs/wiki/` |

@@ -308,8 +308,11 @@ function fromFlowRun(routineId: number, r: FlowRunRow, base?: RunRow): JobExecut
 
 function fromRunRow(routine: RoutineLike, rr: RunRow, obj?: ObjRow, flowRun?: FlowRunRow): JobExecutionSummary {
   // A dispatched AI / flow fire takes the live status of what it dispatched.
-  if (rr.status === 'dispatched' && obj && routineKind(rr.kind) === 'ai') return fromObjective(routine.id, obj, rr)
-  if (rr.status === 'dispatched' && flowRun) return fromFlowRun(routine.id, flowRun, rr)
+  // obj 902559: a row the close-out settled (routine-run-closeout.ts) still reads
+  // the card / flow run, so a cancelled card shows "cancelled", not "failed".
+  const settled = (rr.status === 'succeeded' || rr.status === 'alert' || rr.status === 'failed') && !rr.reason?.startsWith('created but spawn failed')
+  if ((rr.status === 'dispatched' || settled) && obj && routineKind(rr.kind) === 'ai') return fromObjective(routine.id, obj, rr)
+  if ((rr.status === 'dispatched' || settled) && flowRun) return fromFlowRun(routine.id, flowRun, rr)
   // A row still `running` long after any fire could take (the server restarted mid-run) is lost.
   const lost = rr.status === 'running' && Date.now() - Date.parse(rr.started_at) > STALE_RUNNING_MS
   const status: JobExecutionStatus = rr.status === 'dispatched' ? 'running' : lost ? 'failed' : rr.status

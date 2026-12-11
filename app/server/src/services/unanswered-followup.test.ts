@@ -80,6 +80,46 @@ describe('findUnansweredFollowUps', () => {
   it('ignores the initial prompt event and garbage lines', () => {
     expect(findUnansweredFollowUps([line({ type: 'prompt', text: 'p' }), 'not json', ''])).toEqual([])
   })
+
+  it('a Codex turn.completed counts as an answer (obj 902752)', () => {
+    const lines = [
+      line({ type: 'followup', text: 'q', timestamp: iso(T0) }),
+      line({ type: 'turn.completed', usage: { input_tokens: 10, output_tokens: 5 } }),
+    ]
+    expect(findUnansweredFollowUps(lines)).toEqual([])
+  })
+
+  it('an Antigravity result event counts as an answer (obj 902752)', () => {
+    const lines = [
+      line({ type: 'followup', text: 'q', timestamp: iso(T0) }),
+      line({ event: 'result', result: { conversation_id: 'c1', status: 'SUCCESS' } }),
+    ]
+    expect(findUnansweredFollowUps(lines)).toEqual([])
+  })
+
+  it('an Antigravity step_update (agent activity, no terminal result yet) counts as an answer', () => {
+    const lines = [
+      line({ type: 'followup', text: 'q', timestamp: iso(T0) }),
+      line({ event: 'step_update', step_update: { step_type: 'tool', tool_name: 'Read' } }),
+    ]
+    expect(findUnansweredFollowUps(lines)).toEqual([])
+  })
+
+  it('an Antigravity init event (the agent did start) counts as an answer', () => {
+    const lines = [
+      line({ type: 'followup', text: 'q', timestamp: iso(T0) }),
+      line({ event: 'init', init: { model: 'gemini-4-neon' } }),
+    ]
+    expect(findUnansweredFollowUps(lines)).toEqual([])
+  })
+
+  it('still flags the message unanswered when only non-answer lines follow (no `type`, no `event`)', () => {
+    const lines = [
+      line({ type: 'followup', text: 'q', timestamp: iso(T0) }),
+      line({ foo: 'bar' }),
+    ]
+    expect(findUnansweredFollowUps(lines).map(m => m.text)).toEqual(['q'])
+  })
 })
 
 describe('decideUnanswered', () => {
@@ -160,6 +200,58 @@ describe('handleUnansweredFollowUp', () => {
     expect(handleUnansweredFollowUp(obj({ delegate_mode: true }), s.deps)).toBe(false)
     expect(handleUnansweredFollowUp(obj({ status: 'review' }), s.deps)).toBe(false)
     expect(s.calls).toHaveLength(0)
+  })
+})
+
+/** Duck-typed stand-in for session-followup.ts's FollowUpQueuedError. */
+class FakeFollowUpQueuedError extends Error {
+  sessionId: string
+  constructor(sessionId: string, message: string) {
+    super(message)
+    this.name = 'FollowUpQueuedError'
+    this.sessionId = sessionId
+  }
+}
+
+describe('handleUnansweredFollowUp — seat busy (obj 902752)', () => {
+  function setupWithDb(lines: string[]) {
+    const jsonl = path.join(tmp, `${SID}.jsonl`)
+    fs.writeFileSync(jsonl, lines.join('\n') + '\n')
+    const db = new Database(':memory:')
+    db.exec("CREATE TABLE objectives (id INTEGER PRIMARY KEY, status TEXT, updated_at TEXT)")
+    db.prepare("INSERT INTO objectives (id, status, updated_at) VALUES (?, 'working', datetime('now'))").run(900412)
+    initFollowUpQueueSchema(db)
+    let now = T0 + MIN_AGE_MS
+    const deps: UnansweredDeps = {
+      jsonlPathFor: () => jsonl,
+      deliver: () => { throw new FakeFollowUpQueuedError(SID, 'No healthy Claude seat for follow-up — queued for auto-retry once one frees up.') },
+      stamp: (m) => `[stamp] ${m}`,
+      noteStart: () => {},
+      now: () => now,
+      log: () => {},
+      db,
+    }
+    return { jsonl, db, deps, advance: (ms: number) => { now += ms } }
+  }
+
+  it('parks the message in followup_queue and moves the card off working, without counting as a failed retry', () => {
+    const s = setupWithDb([line({ type: 'result' }), line({ type: 'followup', text: 'keep going', sender: casey, timestamp: iso(T0) })])
+    expect(handleUnansweredFollowUp(obj(), s.deps)).toBe(true)
+    const row = s.db.prepare('SELECT status FROM objectives WHERE id = ?').get(900412) as { status: string }
+    expect(row.status).toBe('review')
+    const pending = listPendingFollowUps(s.db, 900412)
+    expect(pending).toHaveLength(1)
+    expect(pending[0].message).toBe('keep going')
+  })
+
+  it('never gives up (writes "did not start") when every attempt is seat-busy, not a real failure', () => {
+    const s = setupWithDb([line({ type: 'result' }), line({ type: 'followup', text: 'keep going', sender: casey, timestamp: iso(T0) })])
+    for (let i = 0; i < 10; i++) {
+      handleUnansweredFollowUp(obj(), s.deps)
+      s.advance(RETRY_GAP_MS)
+    }
+    const tail = fs.readFileSync(s.jsonl, 'utf8').trim().split('\n').map(l => JSON.parse(l))
+    expect(tail.some(e => e.type === 'error')).toBe(false)
   })
 })
 

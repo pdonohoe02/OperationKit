@@ -1,5 +1,6 @@
 import { describe, it, expect } from 'vitest'
-import { chooseProviderId, createProvider, toAnthropicMessages, ProviderError } from './providers.js'
+import { availableProviders, chooseProviderId, createProvider, resolveModel, toAnthropicMessages, ProviderError, ProviderUnavailableError } from './providers.js'
+import { BackendError } from '../llm-gateway/claude-cli-backend.js'
 import type { ChatAgent } from './agent-defs.js'
 import type { ToolSpec } from './tools.js'
 
@@ -8,7 +9,7 @@ const agent: ChatAgent = {
   knowledge_folders: [], tools: ['search'], model: null, provider: null, schedules: [], version: null, author: null, how_to_use: '', example_prompts: [], source: 'file', file: 'x',
 }
 const tools: ToolSpec[] = [{ type: 'function', function: { name: 'search', description: 'Search', parameters: { type: 'object', properties: { q: { type: 'string' } } } } }]
-const none = { hasPoolAccount: () => false }
+const none = { hasPoolAccount: () => false, hasAntigravitySeat: () => false }
 
 function fakeFetch(reply: unknown, seen: { url?: string; init?: RequestInit }[]) {
   return (async (url: string, init: RequestInit) => {
@@ -173,5 +174,67 @@ describe('images in the conversation', () => {
     expect(seen[0].prompt).toContain('look')
     // The base64 never gets pasted into the text prompt.
     expect(seen[0].prompt).not.toContain(PNG_B64)
+  })
+})
+
+describe('Gemini (Google AI subscription) provider (obj 902680)', () => {
+  it('availableProviders reflects the connected Google AI seat state', () => {
+    expect(availableProviders({ env: {}, hasPoolAccount: () => false, hasAntigravitySeat: () => false }).gemini).toBe(false)
+    expect(availableProviders({ env: {}, hasPoolAccount: () => false, hasAntigravitySeat: () => true }).gemini).toBe(true)
+  })
+
+  it('chooseProviderId picks gemini when explicitly set, when a Neon model is set on a connected seat, or as fallback', () => {
+    expect(chooseProviderId({ ...agent, provider: 'gemini' }, 'claude', { env: {}, ...none })).toBe('gemini')
+    expect(chooseProviderId({ ...agent, model: 'gemini-4-neon-high' }, 'claude', { env: {}, hasPoolAccount: () => true, hasAntigravitySeat: () => true })).toBe('gemini')
+    expect(chooseProviderId(agent, null, { env: {}, hasPoolAccount: () => false, hasAntigravitySeat: () => true })).toBe('gemini')
+    // Claude still wins automatic order when both seats exist and no provider/model was picked.
+    expect(chooseProviderId(agent, null, { env: {}, hasPoolAccount: () => true, hasAntigravitySeat: () => true })).toBe('claude')
+  })
+
+  it('resolveModel keeps Gemini ids on gemini and never forwards a Claude model id to agy (or vice versa)', () => {
+    expect(resolveModel('gemini', { model: 'gemini-4-neon-xhigh' }, {})).toBe('gemini-4-neon-xhigh')
+    expect(resolveModel('gemini', { model: 'claude-opus-5-5' }, {})).toBe('gemini-4-neon-high')
+    expect(resolveModel('gemini', { model: null }, { AGENT_CHAT_GEMINI_MODEL: 'gemini-4-neon-low' })).toBe('gemini-4-neon-low')
+    expect(resolveModel('claude', { model: 'gemini-4-neon-high' }, {})).toBe('claude-sonnet-5')
+  })
+
+  it('drives the Antigravity CLI backend with tool emulation and parses <tool_calls>', async () => {
+    const seen: { model: string; systemPrompt: string; prompt: string }[] = []
+    const p = createProvider('gemini', { ...agent, provider: 'gemini', model: 'gemini-4-neon-high' }, {
+      env: {},
+      geminiBackend: async req => {
+        seen.push({ model: req.model, systemPrompt: req.systemPrompt, prompt: req.prompt })
+        return {
+          text: '<tool_calls>[{"name":"search","arguments":{"q":"roadmap"}}]</tool_calls>',
+          usage: { prompt_tokens: 10, completion_tokens: 8, total_tokens: 18 },
+          stopReason: 'end_turn',
+          slot: 'g1',
+          costUsd: 0,
+          ttftMs: 40,
+          attempts: 1,
+          servedModel: 'gemini-4-neon-high',
+        }
+      },
+    })
+    expect(p.id).toBe('gemini')
+    expect(p.label).toBe('Gemini (Google AI)')
+    expect(p.model).toBe('gemini-4-neon-high')
+    expect(p.supportsImages).toBe(false)
+    const out = await p.complete({ system: 'You are PA.', messages: [{ role: 'user', content: 'find roadmap' }], tools, agent })
+    expect(seen[0].model).toBe('gemini-4-neon-high')
+    expect(seen[0].systemPrompt).toContain('You are PA.')
+    expect(seen[0].systemPrompt).toContain('search')
+    expect(out.toolCalls[0].function).toEqual({ name: 'search', arguments: '{"q":"roadmap"}' })
+  })
+
+  it('never falls back to Claude when no Google AI seat is available — surfaces a clear ProviderUnavailableError', async () => {
+    const p = createProvider('gemini', { ...agent, provider: 'gemini' }, {
+      env: {},
+      geminiBackend: async () => { throw new BackendError('no_account', 'no connected Google AI seat') },
+    })
+    await expect(p.complete({ system: 'SYS', messages: [{ role: 'user', content: 'hi' }], tools: [], agent }))
+      .rejects.toThrow(ProviderUnavailableError)
+    await expect(p.complete({ system: 'SYS', messages: [{ role: 'user', content: 'hi' }], tools: [], agent }))
+      .rejects.toThrow(/Google AI.*Settings → Seats/)
   })
 })

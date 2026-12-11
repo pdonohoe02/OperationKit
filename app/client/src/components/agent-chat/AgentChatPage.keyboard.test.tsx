@@ -101,7 +101,7 @@ const chrome = () => ({
   actions: host.querySelector('[data-testid="bot-header-actions"]'),
   // obj 902441: the view and lane tab rows are gone; the header's chips fold instead.
   chips: host.querySelector('[data-testid="bot-header-chips"]'),
-  header: host.querySelector('section[aria-label="Conversation with Alpha"] > header'),
+  header: host.querySelector('section[aria-label="Conversation with Alpha"] [data-testid="bot-header"]'),
 })
 
 describe('Enter in the bot chat composer (obj 901376)', () => {
@@ -198,9 +198,9 @@ describe('chat chrome folds while the phone keyboard is open (obj 901376)', () =
 })
 
 /* obj 902317 (Calm 9/9, Figma 38:269): on a phone the header's four actions
-   (Bot messages, read aloud, how to use, clear) fold into one More menu so the
-   thread keeps the screen. obj 902441: every screen does that now, and Setup
-   moved into the same menu. */
+   (read aloud, how to use, clear) fold into one More menu so the thread keeps
+   the screen. obj 902441: every screen does that now, and Settings moved into
+   the same menu. obj 902560: Bot messages is gone from it. */
 describe('bot chat header on a phone (obj 902317)', () => {
   const buttonNamed = (label: string) => [...host.querySelectorAll('button')].find(b => b.textContent?.trim() === label) ?? null
 
@@ -222,7 +222,8 @@ describe('bot chat header on a phone (obj 902317)', () => {
     more.click()
     await until(() => !!document.querySelector('[role="menu"]'))
     const items = [...document.querySelectorAll('[role="menuitem"]')].map(i => i.textContent?.trim())
-    expect(items).toEqual(expect.arrayContaining(['Agent messages', 'How to use Alpha', 'Clear conversation']))
+    expect(items).toEqual(expect.arrayContaining(['How to use Alpha', 'Clear conversation']))
+    expect(items).not.toContain('Agent messages')
     const howTo = [...document.querySelectorAll<HTMLElement>('[role="menuitem"]')].find(i => i.textContent?.trim() === 'How to use Alpha')!
     howTo.click()
     await until(() => !!host.querySelector('#agent-info-panel'))

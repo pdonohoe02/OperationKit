@@ -19,7 +19,7 @@
  * Needs bash + jq (present on the CI runner); skipped where either is missing.
  */
 import { describe, it, expect, beforeEach, afterEach } from 'vitest'
-import { spawnSync } from 'child_process'
+import { spawn, spawnSync } from 'child_process'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
@@ -45,7 +45,7 @@ function w(file: string, body: string, mode = 0o644) {
 }
 const read = (f: string) => (fs.existsSync(f) ? fs.readFileSync(f, 'utf8') : '')
 
-function setup(opts: { nothingNew?: boolean; originUrl?: string; verifyFails?: boolean; healthFailsUntilRollback?: boolean; updateFailsBeforeBackup?: boolean; partialBackup?: boolean; policy?: unknown[] } = {}) {
+function setup(opts: { lowDisk?: boolean; nothingNew?: boolean; originUrl?: string; verifyFails?: boolean; healthFailsUntilRollback?: boolean; updateFailsBeforeBackup?: boolean; partialBackup?: boolean; policy?: unknown[] } = {}) {
   T = fs.mkdtempSync(path.join(os.tmpdir(), 'cc-devops-runner-'))
   SRC = path.join(T, 'src')
   OPT = path.join(T, 'opt')
@@ -66,6 +66,7 @@ function setup(opts: { nothingNew?: boolean; originUrl?: string; verifyFails?: b
 echo "$@" >> "${LOGS}/update.args"
 ${opts.partialBackup ? `mkdir -p "${OPT}/backups/pre-update-$(date -u +%Y%m%dT%H%M%SZ)"; exit 1` : ''}
 ${opts.updateFailsBeforeBackup ? 'exit 1' : ''}
+${opts.lowDisk ? `echo "[00:00:00] STOP: LOW-DISK: not enough free disk space to update safely: 1.2 GiB free on the disk that holds ${OPT}, about 14.0 GiB needed. Nothing was changed. Biggest on this server: pre-update backups (5 folders in ${OPT}/backups): 61.0 GiB." >&2; exit 28` : ''}
 b="${OPT}/backups/pre-update-$(date -u +%Y%m%dT%H%M%SZ)"; mkdir -p "$b"; touch "$b/command-center.db" "$b/data.tar.gz"
 echo "pre-update-$(date -u +%Y%m%dT%H%M%SZ)" > "${LOGS}/image-tag"
 ${opts.nothingNew ? '' : `echo new1111111111111111111111111111111111111 > "${T}/head"`}
@@ -133,7 +134,8 @@ function run(args: string[], stdin = ''): { code: number; stdout: string; stderr
     input: stdin,
     encoding: 'utf8',
     timeout: 60_000,
-    env: { PATH: `${BIN}:${process.env.HOME}/bin:/usr/local/bin:/usr/bin:/bin`, HOME: T, OK_DEVOPS_CF_API: 'https://api.cloudflare.test/client/v4', OK_DEVOPS_PAUSE: '0' },
+    // Only this test's own temp folder counts as "an update.sh is running" (files run in parallel).
+    env: { PATH: `${BIN}:${process.env.HOME}/bin:/usr/local/bin:/usr/bin:/bin`, HOME: T, OK_DEVOPS_CF_API: 'https://api.cloudflare.test/client/v4', OK_DEVOPS_PAUSE: '0', OK_DEVOPS_UPDATE_RE: `bash ${T.replace(/[.[\]()*+?^$|\\]/g, '\\$&')}/[^ ]*install/update\\.sh` },
   })
   const lines = (r.stdout || '').trim().split('\n').filter(l => l.startsWith('{'))
   let json: Record<string, unknown> | null = null
@@ -191,7 +193,7 @@ describe.skipIf(!READY)('host-runner.sh: the commit before and after (obj 901495
     w(path.join(T, 'head'), '0123456789abcdef0123456789abcdef01234567\n')
     const r = run(['src-info', SRC, CONF])
     expect(r.code).toBe(0)
-    expect(r.json).toEqual({ ok: true, code: 'ok', head: '0123456789abcdef0123456789abcdef01234567', origin_repo: 'acme/public', origin_main: 'fedcba9876543210fedcba9876543210fedcba98' })
+    expect(r.json).toEqual({ ok: true, code: 'ok', head: '0123456789abcdef0123456789abcdef01234567', origin_repo: 'acme/public', origin_main: 'fedcba9876543210fedcba9876543210fedcba98', update_running: false })
     const git = read(path.join(LOGS, 'git.args'))
     expect(git).toMatch(/rev-parse HEAD/)
     expect(git).toMatch(/ls-remote origin refs\/heads\/main/)
@@ -199,6 +201,18 @@ describe.skipIf(!READY)('host-runner.sh: the commit before and after (obj 901495
     expect(read(path.join(LOGS, 'update.args'))).toBe('')
     expect(read(path.join(LOGS, 'docker.args'))).toBe('')
     expect(read(path.join(LOGS, 'curl.argv'))).toBe('')
+  })
+
+  it('src-info says update_running while an update.sh runs on the server (obj 902598)', () => {
+    setup()
+    w(path.join(T, 'manual/install/update.sh'), '#!/usr/bin/env bash\nsleep 30\n', 0o755)
+    const bg = spawn('bash', [path.join(T, 'manual/install/update.sh')], { detached: true, stdio: 'ignore' })
+    try {
+      spawnSync('sleep', ['0.3'])
+      expect(run(['src-info', SRC, CONF]).json).toMatchObject({ ok: true, update_running: true })
+    } finally {
+      try { process.kill(-bg.pid!, 'SIGKILL') } catch { /* gone */ }
+    }
   })
 
   it('src-info never returns the origin URL: a token in it stays on the host', () => {
@@ -241,6 +255,26 @@ describe.skipIf(!READY)('host-runner.sh rollback', () => {
     expect(r.status.state).toBe('failed')
     expect(read(path.join(LOGS, 'backup.args'))).toBe('')
     expect(read(path.join(LOGS, 'git.args'))).not.toMatch(/checkout/)
+  })
+
+  it('too little free disk space (update.sh exit 28 + LOW-DISK line) → failed at preflight with free / needed, nothing rolled back (obj 902829)', () => {
+    setup({ lowDisk: true })
+    const r = deploy()
+    expect(r.status.state).toBe('failed')
+    expect(r.status.step).toBe('preflight')
+    expect(r.status.message).toMatch(/^refused before any change \(low_disk\): not enough free disk space to update safely: 1\.2 GiB free .* about 14\.0 GiB needed\. Nothing was changed\./)
+    expect(r.status.message).toMatch(/Biggest on this server: pre-update backups \(5 folders/)
+    expect(read(path.join(LOGS, 'backup.args'))).toBe('')
+    expect(read(path.join(LOGS, 'git.args'))).not.toMatch(/checkout/)
+    expect(read(path.join(LOGS, 'verify.args'))).toBe('')
+  })
+
+  it('exit 28 with no LOW-DISK line is an ordinary failed update, not a disk refusal', () => {
+    setup({ updateFailsBeforeBackup: true })
+    fs.writeFileSync(path.join(SRC, 'install/update.sh'), '#!/usr/bin/env bash\nexit 28\n', { mode: 0o755 })
+    const r = deploy()
+    expect(r.status.state).toBe('failed')
+    expect(r.status.step).toBe('update')
   })
 
   it('a half-written backup folder (backup.sh failed) is not a backup: failed, nothing rolled back', () => {

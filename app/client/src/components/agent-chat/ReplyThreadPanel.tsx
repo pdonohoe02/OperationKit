@@ -1,17 +1,29 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ClipboardEvent, type KeyboardEvent, type ReactNode } from 'react'
-import { ChevronLeft, MoreHorizontal, Paperclip, Pin, Square, X } from 'lucide-react'
+import { ChevronLeft, FileText, MoreHorizontal, Paperclip, Pin, Square, X } from 'lucide-react'
 import { api, isRequestTimeout } from '../../lib/api'
 import { actionErrorMessage } from '../../lib/format'
 import { composerEnterKeyHint, enterSends } from '../../lib/composerKeys'
 import { useFileDrop, filesFromClipboard } from '../../hooks/useFileDrop'
+import { useMediaQuery } from '../../hooks/useMediaQuery'
+import { useOnScreenKeyboard } from '../../hooks/useOnScreenKeyboard'
+import { useSpokenReplies } from '../../hooks/useSpokenReplies'
 import { Alert, Button, IconButton, cn } from '../ui'
 import { Menu, MenuContent, MenuItem, MenuSeparator, MenuTrigger } from '../ui/Menu'
 import { ThinkingIndicator } from '../design/primitives'
 import { AgentAvatar, UserBubble } from './ChatItems'
+import { PasteSecretGuard } from './PasteSecretGuard'
 import { collectImages, humanSize, toWireImages, type PendingImage } from './attachments'
 import { fetchMessages, messagesKey, useCached, writeCache } from './chat-cache'
 import { SEND_AGAIN_QUESTION, duplicateNote, mergeThread, newClientMsgId, sendMayHaveLanded, shouldAskSendAgain } from './thread-merge'
-import { ACCEPTED_IMAGE_TYPES, type ChatAgentInfo, type ChatMessage, type LaneTurn, type ThreadResponse } from './types'
+import {
+  ATTACHMENT_FILE_ACCEPT,
+  documentBadgeLabel,
+  isImageMediaType,
+  type ChatAgentInfo,
+  type ChatMessage,
+  type LaneTurn,
+  type ThreadResponse,
+} from './types'
 
 /* Reply in thread (obj 901373).
 
@@ -92,6 +104,9 @@ export function ReplyThreadPanel({
   const scroller = useRef<HTMLDivElement>(null)
   const input = useRef<HTMLTextAreaElement>(null)
   const filePicker = useRef<HTMLInputElement>(null)
+  const narrow = useMediaQuery('(max-width: 639px)')
+  const keyboard = useOnScreenKeyboard()
+  const compact = narrow && keyboard.open
 
   // A different thread starts with an empty box, and the box takes focus so the
   // person can type the reply straight away.
@@ -109,6 +124,10 @@ export function ReplyThreadPanel({
     el.style.height = `${Math.min(el.scrollHeight, COMPOSER_MAX_PX)}px`
     el.style.overflowY = el.scrollHeight > COMPOSER_MAX_PX ? 'auto' : 'hidden'
   }, [text])
+
+  // obj 902802 (L-27 C1/C3): the same device-wide "Read replies aloud" switch
+  // (toggled from the main conversation's header) reads new bot replies here too.
+  const spoken = useSpokenReplies(thread?.messages, key)
 
   const working = !!pending || !!thread?.turn?.running
   const delivered = useMemo(() => (thread?.messages ?? []).filter(m => !m.meta?.queued), [thread?.messages])
@@ -155,9 +174,24 @@ export function ReplyThreadPanel({
   const newestId = thread?.messages.length ? thread.messages[thread.messages.length - 1].id : 0
   const activity = useRef(onActivity)
   activity.current = onActivity
+  // obj 902646: a reply thread has its own read marker. Seeing its newest message
+  // here reads the thread: its unread mark in the conversation clears (onChanged
+  // re-reads it) and its replies leave the bot's badge (onActivity).
+  const isReplyThread = parent !== null
   useEffect(() => {
-    if (newestId) activity.current?.()
-  }, [newestId])
+    if (!newestId) return
+    if (!isReplyThread) {
+      activity.current?.()
+      return
+    }
+    let gone = false
+    api
+      .post(`${base}/threads/${threadId}/read`, {})
+      .then(() => { if (!gone) changed.current?.() })
+      .catch(() => { /* the next read of the conversation shows the truth */ })
+      .finally(() => { if (!gone) activity.current?.() })
+    return () => { gone = true }
+  }, [newestId, isReplyThread, base, threadId])
 
   const addFiles = useCallback(async (files: ArrayLike<File>) => {
     const r = await collectImages(files, images.length)
@@ -215,6 +249,7 @@ export function ReplyThreadPanel({
     if (!msg && attached.length === 0) return
     if (sentDraft.current && sentDraft.current.text === raw && sentDraft.current.images === attached) return
     sentDraft.current = { text: raw, images: attached }
+    spoken.silence()
     // obj 901488: the same text sent again after a failed send is the same send (same id).
     const retry = failedSend.current
     const id = retry && retry.text === msg && attached.length === 0 ? retry.id : newClientMsgId()
@@ -341,7 +376,7 @@ export function ReplyThreadPanel({
               value={renameTo}
               onChange={e => setRenameTo(e.target.value)}
               onKeyDown={e => { if (e.key === 'Escape') setRenameTo(null) }}
-              className="min-h-[36px] min-w-0 flex-1 rounded-md border border-line bg-surface-0 px-2 text-sm text-fg-0 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30"
+              className="min-h-[36px] min-w-0 flex-1 rounded-md border border-line bg-surface-0 px-2 text-lg text-fg-0 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:text-sm"
             />
             <Button type="submit" variant="ghost" size="sm">Save</Button>
             <Button type="button" variant="ghost" size="sm" onClick={() => setRenameTo(null)}>Cancel</Button>
@@ -429,15 +464,22 @@ export function ReplyThreadPanel({
       </div>
 
       <form
+        data-compact={compact ? 'true' : undefined}
         className={cn(
-          'border-t border-line bg-surface-1 px-3 pb-[max(env(safe-area-inset-bottom),12px)] pt-3 transition-colors duration-fast',
+          'chat-composer-box chat-composer-form shrink-0 border-t border-line bg-surface-1 transition-colors duration-fast',
+          // Layout <main> already clears bottom tabs and env(safe-area-inset-bottom)
+          // across bottom-tab, edge-rail and sm:+ shells (obj 902749/902781).
+          compact ? 'py-0.5' : 'pb-2 pt-2 sm:pb-3',
           isDragging && 'bg-accent/5 ring-1 ring-inset ring-accent/40',
         )}
         onSubmit={e => { e.preventDefault(); void send(text) }}
         {...dropProps}
       >
+        <div className="chat-composer-inner px-3">
         {sendError && <p role="alert" className="mb-2 text-sm text-danger">{sendError}</p>}
         {notice && <p role="status" data-testid="duplicate-note" className="mb-2 text-xs text-fg-2">{notice}</p>}
+        {/* obj 902802 (L-27 C3): a pasted key gets the same secure-save offer here as in Main. */}
+        <PasteSecretGuard slug={slug} threadId={threadId} text={text} onChangeText={setText} />
         {askAgain && (
           <div role="group" aria-label="Send again?" data-testid="send-again-prompt" className="mb-2 flex flex-wrap items-center gap-2 rounded-md border border-line bg-surface-2 px-3 py-2 text-sm text-fg-1">
             <span className="mr-auto">{SEND_AGAIN_QUESTION}</span>
@@ -445,29 +487,49 @@ export function ReplyThreadPanel({
             <Button type="button" size="sm" variant="primary" onClick={() => { const t = askAgain.text; setAskAgain(null); sentDraft.current = null; void send(t, [], true) }}>Send again</Button>
           </div>
         )}
-        {isDragging && <p className="mb-2 text-sm text-accent">Drop the image to attach it</p>}
+        {isDragging && <p className="mb-2 text-sm text-accent">Drop images or documents to attach (PNG, JPEG, GIF, WebP, PDF, CSV, TXT, MD)</p>}
         {images.length > 0 && (
-          <ul aria-label="Images attached to this reply" className="mb-2 flex flex-wrap gap-2">
-            {images.map(i => (
-              <li key={i.key} className="relative">
-                <img src={i.dataUrl} alt={i.name} title={`${i.name} · ${humanSize(i.size)}`} className="h-14 w-14 rounded-md border border-line object-cover" />
-                <button
-                  type="button"
-                  aria-label={`Remove ${i.name}`}
-                  onClick={() => setImages(cur => cur.filter(x => x.key !== i.key))}
-                  className="absolute -right-1.5 -top-1.5 grid h-5 w-5 place-items-center rounded-full border border-line bg-surface-0 text-xs leading-none text-fg-1 transition-colors duration-fast hover:border-line-strong hover:text-fg-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+          <ul aria-label="Files attached to this reply" className="mb-2 flex flex-wrap gap-2">
+            {images.map(i => {
+              const isImg = isImageMediaType(i.media_type)
+              return (
+                <li
+                  key={i.key}
+                  data-testid="reply-attached-file"
+                  data-attachment-kind={isImg ? 'image' : 'document'}
+                  className="flex min-h-[44px] max-w-full items-center gap-2 rounded-md border border-line bg-surface-0 pl-1.5 pr-1 text-xs text-fg-0 sm:min-h-[36px]"
                 >
-                  <X aria-hidden="true" className="h-3 w-3" />
-                </button>
-              </li>
-            ))}
+                  {isImg ? (
+                    <img src={i.dataUrl} alt={i.name} title={`${i.name} · ${humanSize(i.size)}`} className="h-8 w-8 shrink-0 rounded object-cover" />
+                  ) : (
+                    <span
+                      aria-hidden="true"
+                      className="inline-flex h-7 shrink-0 items-center gap-1 rounded bg-surface-2 px-1.5 text-xs font-semibold uppercase tracking-eyebrow text-fg-2"
+                    >
+                      <FileText className="h-3.5 w-3.5" />
+                      {documentBadgeLabel(i.media_type, i.name)}
+                    </span>
+                  )}
+                  <span className="max-w-[140px] truncate font-medium">{i.name}</span>
+                  <span className="hidden shrink-0 text-fg-3 sm:inline">{humanSize(i.size)}</span>
+                  <button
+                    type="button"
+                    aria-label={`Remove ${i.name}`}
+                    onClick={() => setImages(cur => cur.filter(x => x.key !== i.key))}
+                    className="grid h-10 w-10 shrink-0 place-items-center rounded-sm text-fg-2 transition-colors duration-fast hover:bg-surface-2 hover:text-fg-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 sm:h-6 sm:w-6 [@media(pointer:coarse)]:h-10 [@media(pointer:coarse)]:w-10"
+                  >
+                    <X aria-hidden="true" className="h-3.5 w-3.5" />
+                  </button>
+                </li>
+              )
+            })}
           </ul>
         )}
-        <div className="flex items-end gap-2">
+        <div className="thread-composer-row flex items-end gap-2">
           <input
             ref={filePicker}
             type="file"
-            accept={ACCEPTED_IMAGE_TYPES.join(',')}
+            accept={ATTACHMENT_FILE_ACCEPT}
             multiple
             className="hidden"
             data-testid="reply-thread-file-input"
@@ -477,7 +539,7 @@ export function ReplyThreadPanel({
               e.target.value = ''
             }}
           />
-          <IconButton type="button" label="Attach an image to this reply" onClick={() => filePicker.current?.click()}>
+          <IconButton type="button" label="Attach an image or document to this reply" onClick={() => filePicker.current?.click()} className="shrink-0">
             <Paperclip aria-hidden="true" className="h-5 w-5" />
           </IconButton>
           <label htmlFor="reply-thread-input" className="sr-only">{side ? `Message in ${side.title}` : 'Reply in this thread'}</label>
@@ -491,26 +553,32 @@ export function ReplyThreadPanel({
             enterKeyHint={composerEnterKeyHint()}
             onPaste={onPaste}
             placeholder={side ? `Message in ${side.title}…` : 'Reply in thread…'}
-            className="max-h-40 min-h-[44px] min-w-0 flex-1 resize-none rounded-lg border border-line bg-surface-0 px-3 py-2.5 text-lg text-fg-0 placeholder:text-fg-3 transition-colors duration-fast hover:border-line-strong focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:text-base"
+            className={cn(
+              'thread-composer-input max-h-40 min-w-0 flex-1 resize-none rounded-lg border border-line bg-surface-0 px-3 text-lg text-fg-0 placeholder:text-fg-3 transition-colors duration-fast hover:border-line-strong focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:text-base',
+              compact ? 'min-h-[36px] py-1.5' : 'min-h-[44px] py-2.5',
+            )}
           />
-          {working && (
-            <Button
-              type="button"
-              variant="secondary"
-              onClick={() => void stop()}
-              loading={stopping}
-              aria-label={`Stop ${agent.name}'s reply in this thread`}
-              leftIcon={<Square aria-hidden="true" className="h-3.5 w-3.5 fill-current" />}
-              className="min-h-[44px] sm:min-h-[44px]"
-            >
-              Stop
+          <div className="thread-composer-actions flex shrink-0 items-center gap-1.5">
+            {working && (
+              <Button
+                type="button"
+                variant="secondary"
+                onClick={() => void stop()}
+                loading={stopping}
+                aria-label={`Stop ${agent.name}'s reply in this thread`}
+                leftIcon={<Square aria-hidden="true" className="h-3.5 w-3.5 fill-current" />}
+                className="min-h-[44px] sm:min-h-[44px]"
+              >
+                Stop
+              </Button>
+            )}
+            <Button type="submit" variant="primary" disabled={!text.trim() && images.length === 0} aria-label={side ? 'Send message' : 'Send reply'} className="min-h-[44px] sm:min-h-[44px]">
+              {side ? 'Send' : 'Reply'}
             </Button>
-          )}
-          <Button type="submit" variant="primary" disabled={!text.trim() && images.length === 0} aria-label={side ? 'Send message' : 'Send reply'} className="min-h-[44px] sm:min-h-[44px]">
-            {side ? 'Send' : 'Reply'}
-          </Button>
+          </div>
         </div>
-        <p className="mt-1.5 hidden text-xs text-fg-2 sm:block">Enter to send · Shift+Enter for a new line · paste, drop or attach a screenshot</p>
+        <p className="mt-1.5 hidden text-xs text-fg-2 sm:block">Enter to send · Shift+Enter for a new line · paste, drop or attach images or documents (PDF, CSV, TXT, MD)</p>
+        </div>
       </form>
     </aside>
   )

@@ -29,6 +29,7 @@ import {
   verifySessionToken,
 } from '../lib/session-trust.js'
 import { readFlag } from '../lib/settings.js'
+import { SECRETS_BROKER_LOCATION, SECRETS_BROKER_ON_BUTTON } from '@operationkit/shared'
 import { sessionTokenRequestRefusal, sessionUserRefusal } from '../lib/session-token-guard.js'
 
 const router = Router()
@@ -51,7 +52,18 @@ interface BrokerRequest extends AuthRequest {
 router.use((req: BrokerRequest, res, next) => {
   const token = sessionTokenFromHeaders(req.headers)
   if (!token) return requireAuth(req, res, next)
-  const claims = readFlag(getDb, SESSION_SECRET_ACCESS_FLAG) ? verifySessionToken(token) : null
+  // obj 902603: with the switch off every session token is refused, and the
+  // old body ("Invalid or expired session token") sent people chasing a token
+  // problem. Say what is actually wrong and where to fix it. The flag-on path
+  // (a genuinely bad or expired token) is unchanged.
+  if (!readFlag(getDb, SESSION_SECRET_ACCESS_FLAG)) {
+    res.status(401).json({
+      error: `The secrets broker is off on this install (session_secret_access), so cards cannot use bot access. An admin turns it on at ${SECRETS_BROKER_LOCATION} ("${SECRETS_BROKER_ON_BUTTON}").`,
+      code: 'broker_disabled',
+    })
+    return
+  }
+  const claims = verifySessionToken(token)
   if (!claims) {
     res.status(401).json({ error: 'Invalid or expired session token' })
     return

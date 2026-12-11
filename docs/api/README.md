@@ -29,6 +29,7 @@ This is the **board / PM surface**. It is not the whole server. Admin, secrets, 
 | Agent / Grok Bot | Settings → You → **Agent keys** → *New agent key*: one named, scoped key per bot (below). Copy `cc_live_…`; it is never shown again. |
 | Legacy full-access key | Settings → You → **Generate API key**. Acts as you everywhere. Kept working for existing integrations; retire it once every bot has its own key. |
 | Password script | `POST /api/auth/token` → short-lived JWT (7 days) |
+| Hosted agent (Claude.ai, ChatGPT) on `/api/mcp` | OAuth 2.1: discovery from the `401`, dynamic registration, code + PKCE, a 1-hour `cc_oat_…` token that acts like an agent key with the scopes and workspaces you approved. Valid on `/api/mcp` only. **Off by default:** an admin turns it on in Settings → API & MCP → Connected apps. See [MCP OAuth](../wiki/MCP-OAuth.md). |
 
 Every board call:
 
@@ -109,8 +110,13 @@ every turn. The loop is:
 4. On an `entered_review` / `verdict` / `session_ended` / `pr_merged` event, fetch that one card
    (`GET /api/objectives/:id`). Do not re-pull the board.
 5. `POST /api/objectives` with an **`Idempotency-Key`** header (always) — and `"start": true` to create + dispatch
-   in one call. Without `start`, it lands in `queue` / `planning` and does not start a session.
+   in one call. Without `start`, it lands in `queue` / `planning` and does not start a session. `project` is a board
+   project or a registered repo name in that workspace (resolved to `project_id` and the repo link; anything else is a
+   400 `unknown_project` listing what is registered), or pass `project_id`. No `model` = the board default, the same as
+   a card made in the app.
 6. `POST /api/objectives/:id/message` `{ "message": "…" }` (with an `Idempotency-Key`) — follow up in the thread.
+   On a card waiting in `queue` / `planning` the message is **stored for its next start and does not start it**
+   (`delivery: "stored_for_next_start"`); add `"wake": true` (needs `board:start`) to start it now.
 7. `GET /api/objectives/:id/output` — read the thread (`?view=timeline` for the collapsed view).
    While it runs, `GET /api/objectives/:id/progress` answers "how's it going" without reading the whole thread.
 8. `PATCH …/status` `{ "status": "done" }` — **the human** signs off. Bot keys lack `board:done` and get
@@ -165,14 +171,15 @@ Over MCP the loop is the same with typed tools: `whoami` → `get_attention` →
 | PUT | `/api/objectives/:id` | Edit fields (not status) |
 | PATCH | `/api/objectives/:id/status` | Move the card / start / reopen / done |
 | DELETE | `/api/objectives/:id` | Delete |
-| POST | `/api/objectives/:id/message` | Follow-up (starts/resumes worker) |
-| GET | `/api/objectives/:id/output` | Thread |
+| POST | `/api/objectives/:id/message` | Follow-up: resumes a working/review worker; on a queue/planning card it is stored for the next start unless `wake: true` |
+| GET | `/api/objectives/:id/output?session_id=` | Thread (all runs; `session_id` = one earlier run) |
+| GET | `/api/objectives/:id/sessions` | The card's runs, oldest first, each with its `end_reason` when it stopped early |
 | GET | `/api/objectives/:id/timeline` | Session events |
-| GET | `/api/objectives/:id/progress?limit=&before=` | **How's it going** — latest worker snapshot, paged events, transcript fallback, children roll-up, session starts (who/what restarted it) |
+| GET | `/api/objectives/:id/progress?limit=&before=` | **How's it going** — latest worker snapshot, paged events, transcript fallback, children roll-up, session starts (who/what restarted it), `end_reason` (why the last run stopped early: `oom` / `time_limit` / `budget` / `usage_limit` / `crash` / `startup_failure` / `no_output`, with a plain `sentence`) |
 | POST | `/api/objectives/:id/progress` | Write a snapshot (owner/admin) |
 | GET | `/api/objectives/:id/artifacts` | Live partial outputs in the card memory dir (mid-run) |
 | GET | `/api/objectives/:id/artifacts/file?path=&tail_bytes=` | Read one (secret-redacted, ≤1 MB per read) |
-| POST | `/api/objectives/:id/stop` | Kill session, park in review |
+| POST | `/api/objectives/:id/stop` | Kill session, park in review (`{"requeue": true}` parks it in queue: stop + re-queue) |
 | GET | `/api/briefing/briefing` | Working / blocked / needs-you |
 | GET | `/api/agent/changes?since=` | Cursor-paged deltas (control layer) |
 | GET | `/api/agent/attention` | Compact “needs a decision” brief (control layer) |
@@ -467,7 +474,7 @@ Each row carries `ref` (`L-12`), `title`, `goal`, `state`, `display_status` and 
 (`needs_you`, `stuck`, `working`, `review` = complete and waiting for sign-off, `closed`, `dropped`) or `active`
 (the default: open + review), `open`, `needs_person` (needs_you + review: the nav badge) or `all`.
 `requested_by` is a user id or `me`. Any other query parameter is a `400` with `unknown_params` +
-`supported_params`. The web app's Feed page reads `GET /api/loops/feed?workspace=&owner_bot=&requested_by=&cursor=&limit=` (`board:read` for a key since obj 902338; MCP `loop_feed`): `pinned` loops that need a decision (first page only, with `pinned_total`), then `loops` open → review → closed by last worked on (each row has `group`: `active`, `review` or `closed`; a pinned row has `decision {id, question, created_at}`), `next_cursor` for the next page, passed back verbatim as `cursor`; `null` = the end. Later pages carry `pinned: null` and never repeat a loop (limit 1-50, default 20; a cursor the server did not hand out is a 400). A key's workspace list narrows it like every loops read. `GET /api/loops/summary?workspace=&owner_bot=` gives the counts per display status (`owner_bot`: only that bot's own loops). `GET /api/loops/status` answers `{enabled}` with a 200 even while loops are off (every other loops route is then `403 loops_disabled`). `GET /api/loops/:id`
+`supported_params`. The web app's Feed page reads `GET /api/loops/feed?workspace=&owner_bot=&requested_by=&cursor=&limit=` (`board:read` for a key since obj 902338; MCP `loop_feed`): `pinned` loops that need a decision (first page only, with `pinned_total`), then `loops` open → review → closed by last worked on (each row has `group`: `active`, `review` or `closed`; a pinned row has `decision {id, question, created_at}`), `next_cursor` for the next page, passed back verbatim as `cursor`; `null` = the end. The first page also carries `decisions {total, on_loops, outside}` (obj 902670): the caller's Needs you decisions (the same list as `GET /api/decisions/queue/count`), split into the ids on an open or in-review loop the caller can see (`on_loops`; these are what pins a loop, and a pinned row's `open_decisions` counts only these) and every other one (`outside`: a card in no loop, or in a closed or dropped loop). `on_loops` + `outside` is always `total`, whatever filters the request carries. Later pages carry `pinned: null` and `decisions: null` and never repeat a loop (limit 1-50, default 20; a cursor the server did not hand out is a 400). A key's workspace list narrows it like every loops read. `GET /api/loops/summary?workspace=&owner_bot=` gives the counts per display status (`owner_bot`: only that bot's own loops). `GET /api/loops/status` answers `{enabled}` with a 200 even while loops are off (every other loops route is then `403 loops_disabled`). `GET /api/loops/:id`
 (`12` or `L-12`) is the loop page's data: goal and context, the quoted request, owner and helpers, the linked
 cards you can open (status, PR and merged state; the rest only as `hidden_cards`), open decisions, the completion
 summary and outcomes, every goal change (`goal_changes`, old and new goal), each finished card's
@@ -514,18 +521,32 @@ assistant loop-capable, register it (with a chat slug) in the bot registry (`set
 | `POST /api/loops/:id/cards {card_ids, include_children?, move?}` · `DELETE /api/loops/:id/cards/:cardId` | owner bot · person | One loop per card (`409 card_in_other_loop` names the other); same workspace only; child cards come along by default |
 | `POST /api/loops/:id/helpers {bot}` · `DELETE /api/loops/:id/helpers/:slug` | owner bot · person (a helper may remove itself) | The helper must be installed and allowed in the workspace |
 | `POST /api/loops/:id/handoff {to_bot, note?, keep_old_owner_as_helper?}` | owner bot · person | The new owner must pass the same checks |
-| `POST /api/loops/:id/complete {summary, outcomes:[{criterion, evidence, card_ids?, pr_urls?}]}` | **owner bot only** | open → review. `409 cards_running` while a linked card is queued or running; `409 open_decisions` while a decision on the loop or a linked card is open |
+| `POST /api/loops/:id/complete {summary, outcomes:[{criterion, evidence, card_ids?, pr_urls?}], fyi?}` | **owner bot only** | open → review. With `fyi: true` the loop closes at once as "Completed (FYI)" when the server finds no linked card with a pull request or an outside write (`409 fyi_not_allowed` otherwise). `409 cards_running` while a linked card is queued or running; `409 open_decisions` while a decision on the loop or a linked card is open |
 
 Refusals: `403 not_owner` (only the owner bot may do that), `403 not_allowed` (a bot or person not allowed in the
 workspace, or a bot that is neither owner nor helper), `409 not_active` (the loop is closed or dropped), `404` for a
 loop or card outside your view.
+
+**Unstick is a person's click too.** `POST /api/loops/:id/unstick` (no body) wakes the owner bot of a stuck loop right
+away, then the workspace fallback bot if the owner cannot be woken; it answers `{ok, unstick: {stage, bot, reason, woken,
+message}, loop}` and `409 not_stuck` for a loop that is not stuck. A person signed in to the web app only (never an
+agent key or a bearer token; no MCP tool). The wake is the bot: it cannot approve a merge, deploy, migration or decision,
+and cannot close or drop the loop. Feed rows and `GET /api/loops/:id` carry `unstick_stage`, `needs_person_reason` and
+`can_unstick`.
 
 **Close, send back, drop, reopen are a person's click in the browser.** `POST /api/loops/:id/close` · `/send-back`
 · `/drop` · `/reopen` `{note}` (note required for send-back and drop) need a person signed in to the web app (the
 httpOnly cookie) who is an **admin of the loop's workspace or the person who asked**. Never an agent key (off the
 agent surface: `403`, `missing_scope: null`), never a bearer token (`403 browser_only`), never a bot, never a
 delegated grant, and there is no MCP tool for them. Each is a timeline item plus an activity-feed line. Nothing
-auto-closes.
+auto-closes, except a loop its owner bot completed as an FYI (`fyi: true`, above).
+
+`close` also takes `close_review_cards: true`: the loop's linked cards in `review` are marked done in the same
+click, except a card with an unmerged pull request, a failed AI review, an open decision or a blocker, which stays
+open and comes back in `held_cards` (`closed_cards` lists the ones marked done). `POST /api/loops/:id/undo-close`
+(the person who closed it, within a few minutes) puts the loop and those cards back in review.
+`POST /api/loops/bulk-close {ids, close_review_cards?}` closes up to 50 loops, each checked on its own
+(`results[]`). Same rule as close: a person in the browser only.
 
 ## Memory search (event log)
 
@@ -594,7 +615,7 @@ workspace list only sees those workspaces. `GET /api/decisions/:id` is one decis
 the outcome and the Q&A thread (outside the key's list = `404`). `get_attention` items carry `decision_id` when the
 card has an open decision. The badge count, the history, the log, raising and the Q&A thread stay off the key surface.
 
-**Answering** (`board:decide`). `POST /api/decisions/:id/decide {choice, answer?, note_for_audit, dry_run?}`. The
+**Answering** (`board:decide`). `POST /api/decisions/:id/decide {choice, answer?, note_for_audit, source_ref?, owner_bot?, dry_run?}`. The
 browser still answers with the person's cookie, unchanged. An API key takes a separate, narrower branch and every
 one of these must hold:
 
@@ -618,8 +639,17 @@ The answer goes down the same path as a browser answer (the card restarts with i
 loop-only answer goes to the loop's owner bot), but it is recorded as **`<username> via key <label>`**, never the plain
 username. The card timeline gets "Decision #N answered by an assistant key, `<label>`" with the quoted note; a loop's
 timeline gets the same line on its `decision_answered` item; the card's `objective_audit` gets an `agent_action` row
-with `actor = agent_key:<id>:<label>`; and the activity log row carries the key id, label, workspace and note. The
-choice reaches the worker under the key's own `AGENT: <label> (relayed, not verified)` stamp.
+with `actor = agent_key:<id>:<label>`; and the activity log row carries the key id, label, workspace and note, plus
+(obj 902596) the relaying bot (`owner_bot`, else the key label), the answer time and the optional `source_ref` (where the
+person said it, up to 300 characters; audit only, grants nothing).
+
+**What the worker sees (obj 902596).** When the key's person is an install admin (the owner), the choice reaches the
+card's worker under a server stamp written from the decision record, not framed as untrusted:
+`OWNER-DECISION: decision #N answered by <Owner> (owner) — option X — via key <label> (#id), relayed by <bot> at <time> — counts for decision #N only`.
+The worker prompt treats it as the owner's answer for THAT decision only (it lifts card rules that conflict with the
+chosen option, for that decision, and approves nothing else). Any other key person keeps the
+`AGENT: <label> (relayed, not verified)` stamp. A plain `send_message` stays an unverified relay whatever its text says
+(a typed `OWNER-DECISION:` is neutralised), so relay the owner's answer to an open decision with `answer_decision`.
 
 **Granting it.** Settings → You → **Agent keys** → *New agent key* → tick `board:decide` (unchecked by default, marked
 *human*, with the warning). A key's scopes are fixed when it is minted, so an existing key gets the scope by minting a
@@ -718,19 +748,19 @@ or wait for review) whenever loops are switched on.
 | List cards | `GET /api/objectives` | `list_objectives(workspace?, status?, limit?, offset?)` | board:read |
 | Search cards (incl. done/cancelled) | `GET /api/objectives/search` | `search_objectives(q, workspace?, limit?)` · alias `search_cards` | board:read |
 | Read one card (+ PR link) | `GET /api/objectives/:id` | `get_objective(id)` · alias `get_card`. Returns `pr_url` and card `url` | board:read |
-| Create in a workspace | `POST /api/objectives` (+ `Idempotency-Key`) | `create_objective(title, workspace, …, create_pr?, queue_hold?, blocked_by?, owner_bot?, idempotency_key?)`. **`workspace` is required** and validated against `list_workspaces` | board:write |
+| Create in a workspace | `POST /api/objectives` (+ `Idempotency-Key`) | `create_objective(title, workspace, …, project?, project_id?, create_pr?, queue_hold?, blocked_by?, owner_bot?, idempotency_key?)`. **`workspace` is required** and validated against `list_workspaces` | board:write |
 | Create + start | `POST /api/objectives {"start":true}` | `create_objective(…, start: true)`. A 409 (cap) still returns the created card | board:write + board:start |
 | Start / restart | `PATCH /api/objectives/:id/status {"status":"working"}` | `start_objective(id)`. Retries **once** on a 5xx and re-reads the card first, so it never double-starts. 4xx is not retried | board:start |
 | Fresh AI review | `POST /api/objectives/:id/request-review [{"dry_run":true}]` | `request_ai_review(id, dry_run?)`. Card in review with a PR and no verdict, or a verdict for an older commit (the PR moved since that review). 409 `same_head` when the verdict is already for the current head; `iteration_cap` at the review cap. The work is not re-run | board:start |
 | Park / reopen | `PATCH …/status {"status":"queue"\|"planning"}` | `update_status(id, status)` | board:write |
 | Cancel a duplicate | `PATCH …/status {"status":"cancelled"}` | `update_status(id, "cancelled")` | **board:cancel** |
 | Sign off (done) | `PATCH …/status {"status":"done"[, "override_reason"]}` | `update_status(id, "done"[, override_reason])` | **board:done** (no bot key has it) |
-| Edit title / brief / goal | `PUT /api/objectives/:id` | `update_objective(id, title?, description?, completion_goal?, agent_context?, project?, model?, effort?, owner_bot?, create_pr?, queue_hold?, blocked_by?)`. `create_pr` can change only until a session has started the card (`409 create_pr_locked`) | board:write |
-| Follow-up message | `POST /api/objectives/:id/message` (+ `Idempotency-Key`) | `send_message(id, message, idempotency_key?)` | board:write |
+| Edit title / brief / goal | `PUT /api/objectives/:id` | `update_objective(id, title?, description?, completion_goal?, agent_context?, project?, project_id?, model?, effort?, owner_bot?, create_pr?, queue_hold?, blocked_by?)`. `create_pr` can change only until a session has started the card (`409 create_pr_locked`) | board:write |
+| Follow-up message | `POST /api/objectives/:id/message` (+ `Idempotency-Key`) | `send_message(id, message, wake?, idempotency_key?)`. A queue/planning card stores it for its next start unless `wake: true` | board:write (+ board:start with `wake`) |
 | How's it going | `GET /api/objectives/:id/progress` | `get_progress(id, limit?)` | board:read |
 | Thread / output | `GET /api/objectives/:id/output[?view=timeline]` | `get_output(id, view?, limit?)` | board:read |
 | Deliverables mid-run | `GET /api/objectives/:id/artifacts[/file]` | `get_artifacts(id, path?, tail_bytes?)` | board:read |
-| Stop a stuck worker | `POST /api/objectives/:id/stop` | `stop_objective(id)` | board:write |
+| Stop a stuck worker (or stop and re-queue) | `POST /api/objectives/:id/stop` (`{"requeue": true}`) | `stop_objective(id, requeue?)` | board:write |
 | Open secret requests | `GET /api/agent/secret-requests` · `GET /api/objectives/:id/secret-requests` | `list_secret_requests(workspace?)` | board:read |
 | Relay a secret request | `POST /api/objectives/:id/secret-requests/:request_id/upload-token` | `fulfill_secret_request(request_id, scope?)` | board:secrets_request |
 | Secrets you may use (names) | `GET /api/secrets-broker/list` | `list_usable_secrets(workspace?)` | secrets:use |
@@ -778,7 +808,7 @@ or wait for review) whenever loops are switched on.
 | Close / send back / drop / reopen a loop | `POST /api/loops/:id/close` · `/send-back` · `/drop` · `/reopen` | **none on purpose** | not on the agent surface — a person (workspace admin or the requester), signed in to the web app |
 | The person's pending decisions | `GET /api/decisions/queue` | `list_decisions(workspace?)`: id, question, options with pros / cons / next, recommendation, card or loop with URL, age | board:read |
 | Read one decision | `GET /api/decisions/:id` | `get_decision(id)`: state, chosen, who answered, outcome, Q&A thread | board:read |
-| Relay the person's answer | `POST /api/decisions/:id/decide` | `answer_decision(id, choice, answer?, note_for_audit, dry_run?)`: named key only, quoted `note_for_audit` required, recorded as `<user> via key <label>`; never reopens a card | **board:decide** (never a default) |
+| Relay the person's answer | `POST /api/decisions/:id/decide` | `answer_decision(id, choice, answer?, note_for_audit, source_ref?, owner_bot?, dry_run?)`: named key only, quoted `note_for_audit` required, recorded as `<user> via key <label>`; never reopens a card | **board:decide** (never a default) |
 | Raise a decision / ask in its Q&A thread / reopen and apply | `POST /api/decisions` · `/:id/questions` · `decide {reopen:true}` | **none on purpose** | raising is a card worker's; the thread and reopen are the person's, in the web app |
 | Search the event log | `GET /api/memory/search` | `memory_search(q, workspace?, kinds?, card?, call?, company?, since?, until?, limit?, cursor?)` | board:read |
 | Read events, a call, a card timeline | `GET /api/memory/events/:id` · `/calls/:id` · `/cards/:id/timeline` | `memory_read(event_id \| call_id \| card_id, workspace?, …)` | board:read |
@@ -845,7 +875,7 @@ Messages API MCP connector (beta `mcp-client-2025-11-20`). This needs both halve
 }
 ```
 
-**Claude.ai custom connector** (Settings → Integrations → Add custom connector): set the URL to `https://<your-install-host>/api/mcp`. Claude.ai connectors authenticate with OAuth or not at all. They cannot send a static `Authorization` header, so a Claude.ai connector gets `401` until the OAuth resource-server follow-up ships. Until then, use the Messages API or Claude Code snippets above.
+**Claude.ai custom connector** (Settings → Connectors → Add custom connector). First, an admin turns on **Let hosted AI apps sign in (MCP OAuth)** in Settings → API & MCP → Connected apps; it is off by default. Then set the URL to `https://<your-install-host>/api/mcp` and nothing else. Claude.ai discovers our OAuth server from the `401`, registers itself, and opens the consent screen, where you pick the workspaces and permissions it gets. ChatGPT connectors work the same way. Connected apps are listed (and disconnected) in Settings → API & MCP. On a Cloudflare Access install, the OAuth discovery/token paths and `/api/mcp` must bypass Access first — see [MCP OAuth](../wiki/MCP-OAuth.md).
 
 ### Raw JSON-RPC (debugging)
 

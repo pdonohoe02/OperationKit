@@ -20,6 +20,10 @@ export { addHelper, removeHelper, handoffLoop, type BotCheck, type HandoffOption
 export { postLoopUpdate, editLoop, type EditLoopInput } from './updates.js'
 export {
   completeLoop, closeLoop, sendBackLoop, dropLoop, reopenLoop, mayPersonCloseLoop,
-  openDecisionIdsForLoop, unfinishedCardsForLoop, UNFINISHED_CARD_STATUSES,
+  openDecisionIdsForLoop, unfinishedCardsForLoop, UNFINISHED_CARD_STATUSES, fyiRefusals, assertPersonMayClose,
   type CompleteLoopInput, type PersonActionInput,
 } from './lifecycle.js'
+export {
+  loopCloseCards, closeLoopWithCards, undoCloseLoop,
+  type CloseCardFn, type CloseCardResult, type CloseLoopWithCardsInput, type CloseLoopWithCardsResult, type UndoCloseResult,
+} from './close-cards.js'

@@ -60,7 +60,9 @@ jobs:
   unsigned-build:
     name: unsigned build (iOS Simulator + device)
     needs: shell-checks
-    runs-on: macos-latest
+    # obj 902678: the Xcode 27 image (Xcode 27.1+). `macos-latest` is macOS 26, whose
+    # newest Xcode is 26.6: an app built there is framed on a foldable iPhone.
+    runs-on: xcode-27
     timeout-minutes: 45
     env:
       OK_IOS_APP_URL: ${{ vars.OK_IOS_APP_URL }}
@@ -75,12 +77,13 @@ jobs:
           node-version: 24
           cache: npm
           cache-dependency-path: mobile/package-lock.json
-      - name: Use the newest Xcode on the runner
-        run: |
-          set -euo pipefail
-          xcode="$(ls -d /Applications/Xcode_*.app 2>/dev/null | grep -v -i beta | sort -V | tail -1 || true)"
-          if [ -n "$xcode" ]; then sudo xcode-select -s "$xcode/Contents/Developer"; fi
-          xcodebuild -version
+      # obj 902678: the SDK the app is built with decides whether a foldable iPhone
+      # shows it full screen or in a small compatibility window. See the script.
+      - name: Use the newest Xcode on the runner (iOS 27.1 SDK or newer, or fail)
+        # Run from its own folder: the public-tree check reads any `scripts/<file>` named
+        # in a workflow as a path under the repo's top-level scripts folder.
+        working-directory: mobile/scripts
+        run: bash select-xcode.sh
       - run: npm ci --no-audit --no-fund
       - name: Sync the Capacitor iOS project
         run: npm run sync
@@ -107,6 +110,18 @@ jobs:
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$plist")" = com.operationkit.app
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$plist")" = 'Operation Kit'
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleURLTypes:0:CFBundleURLSchemes:0' "$plist")" = operationkit
+          # Full screen on a big screen (obj 902575): iPhone AND iPad family, no
+          # UIRequiresFullScreen, every orientation. An iPhone-only app is letterboxed
+          # in a compatibility box on an unfolded foldable or an iPad.
+          test "$(/usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily:0' "$plist")" = 1
+          test "$(/usr/libexec/PlistBuddy -c 'Print :UIDeviceFamily:1' "$plist")" = 2
+          test "$(/usr/libexec/PlistBuddy -c 'Print :UIRequiresFullScreen' "$plist")" = false
+          test "$(/usr/libexec/PlistBuddy -c 'Print :UISupportedInterfaceOrientations' "$plist" | grep -c UIInterfaceOrientation)" = 4
+          # obj 902678: built with the iOS 27.1 SDK or newer. An older SDK is what put
+          # the app in a compatibility window with black bars on a foldable iPhone.
+          built_sdk="$(/usr/libexec/PlistBuddy -c 'Print :DTPlatformVersion' "$plist")"
+          echo "Built with the iOS $built_sdk SDK"
+          test "$(printf '%s\n27.1\n' "$built_sdk" | sort -V | head -1)" = 27.1
           /usr/libexec/PlistBuddy -c 'Print :CFBundleIcons:CFBundlePrimaryIcon:CFBundleIconName' "$plist"
           test -f "$app/Assets.car"
           test -f "$app/public/offline.html"

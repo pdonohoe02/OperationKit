@@ -43,12 +43,6 @@ export const PWA_PAIR_PATH = '/api/pwa/pair'
 /** A pass that is not used for this long expires; every use pushes it out again. */
 export const PASS_IDLE_MS = 90 * 24 * 60 * 60 * 1000
 export const CODE_TTL_MS = 10 * 60 * 1000
-/**
- * A path Cloudflare Access really guards (NOT on the bypass list), so a request
- * there with the service token comes back with a CF_Authorization cookie. A
- * tiny static file the app serves to everyone who got past Access.
- */
-export const CF_PROBE_PATH = '/theme-init.js'
 
 /** No 0/O, 1/I/L: easy to read off one screen and type on another. */
 const CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789'

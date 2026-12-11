@@ -124,6 +124,17 @@ describe('friendlyError', () => {
     expect(friendlyError(new Error('Failed to fetch')).message).toMatch(/reach the server/)
     expect(friendlyError(new Error('boom'))).toEqual({ message: 'Something went wrong. Try again in a moment.', detail: 'boom' })
   })
+  it('reads the status off an ApiError instead of the vaguest sentence (obj 902560)', async () => {
+    const { ApiError } = await import('./api')
+    // A deploy restart's 502: the System cost card showed "Something went wrong" with no hint.
+    const e502 = friendlyError(new ApiError(502, null, 'Request failed: 502'))
+    expect(e502.message).toBe('Something went wrong on our side. Try again in a moment.')
+    expect(e502.detail).toBe('Request failed: 502')
+    expect(friendlyError(new ApiError(429, { error: 'Too many requests' }, 'Too many requests')).message).toMatch(/Too many requests right now/)
+    expect(friendlyError(new ApiError(403, { error: 'Admin access required' }, 'Admin access required')).message).toMatch(/do not have access/)
+    // A client-side timeout carries status 0: not an HTTP status, keep the old path.
+    expect(friendlyError(new ApiError(0, null, 'Request timed out', true)).message).toBe('Something went wrong. Try again in a moment.')
+  })
   it('never puts "HTTP 500" in the message', () => {
     for (const s of [400, 401, 403, 404, 409, 413, 429, 500, 503]) {
       expect(friendlyError(s).message).not.toMatch(/HTTP|\d{3}/)

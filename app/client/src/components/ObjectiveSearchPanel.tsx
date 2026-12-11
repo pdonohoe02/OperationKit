@@ -172,7 +172,7 @@ export function ObjectiveSearchPanel({ open, workspace, onClose, onSelect }: Obj
       labelledBy={titleId}
       size="lg"
       placement="top"
-      panelClassName="flex max-h-[72vh] flex-col overflow-hidden bg-surface-2"
+      panelClassName="flex max-h-[72dvh] flex-col overflow-hidden bg-surface-2"
     >
       <h2 id={titleId} className="sr-only">Search cards</h2>
       <Command

@@ -15,12 +15,21 @@
 // out of the count and the preview, the same way they are left out of the lane
 // strip.
 //
+// REPLY THREADS (obj 902646). A reply thread ("Reply in thread" on one message)
+// is easy to miss: its replies never show in the main chat. So its replies are
+// measured against the THREAD's own read marker
+// (agent_chat_threads.last_read_message_id) instead of the bot's: opening the
+// bot does not read them, opening the thread does (threads.ts
+// markReplyThreadRead), and "Mark as read" reads everything. The main
+// conversation and named side threads are counted exactly as before.
+//
 // BACK-COMPAT. Every conversation that already exists ends on a bot reply, so
 // a read marker starting at 0 would light up every bot the moment this ships.
 // Instead a person's row is created with last_read_message_id = their newest
 // message with that bot at that moment (ensureRows): history from before the
 // sidebar existed counts as read, and only what arrives afterwards is unread.
 import { getDb } from '../../db/index.js'
+import { unmaskOwn } from './own-address.js'
 
 export class SidebarRejected extends Error {
   constructor(readonly status: number, message: string) {
@@ -81,16 +90,24 @@ export function listSections(userId: number): SidebarSection[] {
 
 /** Unread replies per bot slug for this person (see the header for the rule). */
 export function unreadCounts(userId: number): Map<string, number> {
+  return new Map([...unreadBreakdown(userId)].map(([slug, c]) => [slug, c.total]))
+}
+
+/** {@link unreadCounts}, plus how many of each bot's unread replies sit in reply threads (obj 902646). */
+export function unreadBreakdown(userId: number): Map<string, { total: number; threads: number }> {
   const rows = getDb()
     .prepare(
-      `SELECT m.agent_slug AS slug, COUNT(*) AS n
+      `SELECT m.agent_slug AS slug, COUNT(*) AS n,
+              SUM(CASE WHEN t.parent_message_id IS NOT NULL THEN 1 ELSE 0 END) AS in_threads
          FROM agent_chat_messages m
          LEFT JOIN agent_chat_threads t ON t.id = m.thread_id
          LEFT JOIN agent_chat_sidebar_bots p ON p.user_id = m.user_id AND p.agent_slug = m.agent_slug
         WHERE m.user_id = ?
           AND m.role = 'assistant'
           AND (m.thread_id IS NULL OR t.archived = 0)
-          AND m.id > COALESCE(p.last_read_message_id, 0)
+          AND m.id > CASE WHEN t.parent_message_id IS NOT NULL
+                          THEN COALESCE(t.last_read_message_id, 0)
+                          ELSE COALESCE(p.last_read_message_id, 0) END
           AND m.id > COALESCE((
                 SELECT MAX(u.id) FROM agent_chat_messages u
                  WHERE u.user_id = m.user_id AND u.agent_slug = m.agent_slug
@@ -98,8 +115,8 @@ export function unreadCounts(userId: number): Map<string, number> {
               ), 0)
         GROUP BY m.agent_slug`,
     )
-    .all(userId) as { slug: string; n: number }[]
-  return new Map(rows.map(r => [r.slug, Number(r.n)]))
+    .all(userId) as { slug: string; n: number; in_threads: number | null }[]
+  return new Map(rows.map(r => [r.slug, { total: Number(r.n), threads: Number(r.in_threads ?? 0) }]))
 }
 
 /** The newest user/assistant message per bot, over the main conversation and open side threads. */
@@ -130,7 +147,8 @@ export function lastMessages(userId: number): Map<string, SidebarLastMessage> {
     }[]
   const out = new Map<string, SidebarLastMessage>()
   for (const r of rows) {
-    let preview = previewText(r.content ?? '')
+    // The person's own connected address reads as itself, as in the chat (obj 902648).
+    let preview = previewText(unmaskOwn(r.content ?? '', userId))
     if (!preview && Number(r.images) > 0) preview = Number(r.images) === 1 ? 'Sent an image' : `Sent ${r.images} images`
     out.set(r.agent_slug, {
       id: r.id,
@@ -158,12 +176,12 @@ export function sidebarState(userId: number, slugs: string[]): SidebarState {
   )
   const sections = listSections(userId)
   const known = new Set(sections.map(s => s.id))
-  const unread = unreadCounts(userId)
+  const unread = unreadBreakdown(userId)
   const last = lastMessages(userId)
   const bots: Record<string, SidebarBot> = {}
   for (const slug of slugs) {
     const p = prefs.get(slug)
-    const count = unread.get(slug) ?? 0
+    const count = unread.get(slug)?.total ?? 0
     const marked = Number(p?.marked_unread ?? 0) === 1
     bots[slug] = {
       pinned: Number(p?.pinned ?? 0) === 1,
@@ -172,6 +190,7 @@ export function sidebarState(userId: number, slugs: string[]): SidebarState {
       hidden: Number(p?.hidden ?? 0) === 1,
       marked_unread: marked,
       unread_count: count,
+      thread_unread_count: unread.get(slug)?.threads ?? 0,
       unread: marked || count > 0,
       last_message: last.get(slug) ?? null,
     }
@@ -250,9 +269,22 @@ export function updateBotPrefs(userId: number, slug: string, patch: BotPrefsPatc
   })()
 }
 
-/** Opening a bot reads it: every message so far (all lanes) is read, and "Mark as unread" is cleared. */
-export function markRead(userId: number, slug: string): void {
+/**
+ * Opening a bot reads it: every message so far in the main conversation and the
+ * named side threads is read, and "Mark as unread" is cleared. Reply threads
+ * keep their own marker (obj 902646) and are read only with `all` ("Mark as
+ * read" in the bot's menu) or by opening the thread.
+ */
+export function markRead(userId: number, slug: string, opts: { all?: boolean } = {}): void {
   const db = getDb()
+  if (opts.all) {
+    db.prepare(
+      `UPDATE agent_chat_threads
+          SET last_read_message_id = MAX(COALESCE(last_read_message_id, 0),
+                COALESCE((SELECT MAX(m.id) FROM agent_chat_messages m WHERE m.thread_id = agent_chat_threads.id), 0))
+        WHERE user_id = ? AND agent_slug = ? AND parent_message_id IS NOT NULL`,
+    ).run(userId, slug)
+  }
   const { last } = db.prepare('SELECT COALESCE(MAX(id), 0) AS last FROM agent_chat_messages WHERE user_id = ? AND agent_slug = ?').get(userId, slug) as {
     last: number
   }

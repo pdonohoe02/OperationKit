@@ -262,12 +262,61 @@ function squashOneLine(text: string): string {
   return text.replace(/\s+/g, ' ').trim()
 }
 
+// obj 902606 (client issue #12) — what the most recent ensureWorktree() call
+// for an objective branched from: the base ref, its commit, and whether the
+// fetch before it worked. A card once started from a main 46 minutes old and
+// missed a merged PR; the fetch failure was silent. The caller (startSession)
+// writes this to the session log + activity_log and puts one line in front of
+// the worker. Cleared at the top of every call; a reused worktree records nothing.
+export interface WorktreeBaseInfo {
+  /** The ref the branch was cut from (origin/main, a parent branch, HEAD), or the existing branch when it was reattached. */
+  base_ref: string
+  /** Full commit sha of base_ref at creation time; null when it could not be read. */
+  base_sha: string | null
+  /** Whether the fetch right before branching succeeded. */
+  fetched: boolean
+  /** ISO time of a successful fetch; null when it failed. */
+  fetched_at: string | null
+  /** The card's branch already existed and was attached as-is (not cut from base_ref now). */
+  branch_existed: boolean
+}
+const worktreeBaseInfos = new Map<number, WorktreeBaseInfo>()
+
+/** Base ref / sha / fetch status of the most recent successful ensureWorktree() that CREATED a worktree for this objective. */
+export function worktreeBaseInfo(objectiveId: number): WorktreeBaseInfo | null {
+  return worktreeBaseInfos.get(objectiveId) ?? null
+}
+
+/** One prompt line naming the base commit; a failed fetch adds the stale-base warning. Pure. */
+export function worktreeBasePromptLine(info: WorktreeBaseInfo): string {
+  const sha = info.base_sha ? info.base_sha.slice(0, 12) : 'an unreadable commit'
+  const head = info.branch_existed
+    ? `Your branch already existed and was reattached as-is (at ${sha}).`
+    : `You started from ${info.base_ref} at ${sha}`
+  if (info.fetched) {
+    const when = info.fetched_at ? `${info.fetched_at.slice(0, 16).replace('T', ' ')} UTC` : 'just now'
+    return info.branch_existed ? `${head} origin was fetched ${when}.` : `${head} (fetched ${when}).`
+  }
+  return `${info.branch_existed ? head : `${head}.`} WARNING: fetch failed, base may be stale: run git fetch first and check what origin/main has that you do not (git log --oneline HEAD..origin/main).`
+}
+
+function revParseOrNull(projectDir: string, ref: string): string | null {
+  try {
+    const out = execFileSync('git', ['-C', projectDir, 'rev-parse', '--verify', '--quiet', `${ref}^{commit}`], { timeout: 5000, stdio: 'pipe' })
+    const sha = out.toString().trim()
+    return /^[0-9a-f]{40,64}$/.test(sha) ? sha : null
+  } catch {
+    return null
+  }
+}
+
 export function ensureWorktree(objective: Objective, branchName: string): string | null {
   const projectDir = resolveWorkdir(objective).replace(/\/+$/, '')
   // Root operates on operator-owned repos below: trust THIS checkout (only).
   ensureProjectSafeDirectory(projectDir)
   const worktreePath = `/tmp/cc-worktree-${objective.id}`
   worktreeFailureReasons.delete(objective.id)
+  worktreeBaseInfos.delete(objective.id)
   try {
     // obj 1451 — refuse to operate on a non-repo. resolveWorkdir already fails
     // closed for a project-linked objective that maps to nothing, but if it ever
@@ -307,7 +356,8 @@ export function ensureWorktree(objective: Objective, branchName: string): string
     // the fetch authenticates via a credential-helper script that reads the token
     // from the git child's env — never argv, never the remote URL, never logged.
     // No token → the exact unauthenticated command as before. Never fatal.
-    bestEffortFetch(projectDir, resolveGitFetchToken(objective), { helperDir: TMUX_SCRIPT_DIR })
+    const fetched = bestEffortFetch(projectDir, resolveGitFetchToken(objective), { helperDir: TMUX_SCRIPT_DIR }) === true
+    const fetchedAt = fetched ? new Date().toISOString() : null
     execFileSync('git', ['-C', projectDir, 'worktree', 'prune'], { timeout: 10000, stdio: 'pipe' })
     const base = resolveWorktreeBase(objective, projectDir)
     // Does the branch already exist (PR reopened / prior spawn)? If so attach to
@@ -317,11 +367,16 @@ export function ensureWorktree(objective: Objective, branchName: string): string
       execFileSync('git', ['-C', projectDir, 'rev-parse', '--verify', '--quiet', branchName], { timeout: 5000, stdio: 'pipe' })
       branchExists = true
     } catch {}
+    // obj 902606: read the commit BEFORE `worktree add`, so it is exactly what the branch starts from.
+    const baseInfo: WorktreeBaseInfo = branchExists
+      ? { base_ref: branchName, base_sha: revParseOrNull(projectDir, branchName), fetched, fetched_at: fetchedAt, branch_existed: true }
+      : { base_ref: base, base_sha: revParseOrNull(projectDir, base), fetched, fetched_at: fetchedAt, branch_existed: false }
     if (branchExists) {
       execFileSync('git', ['-C', projectDir, 'worktree', 'add', worktreePath, branchName], { timeout: 20000, stdio: 'pipe' })
     } else {
       execFileSync('git', ['-C', projectDir, 'worktree', 'add', '-b', branchName, worktreePath, base], { timeout: 20000, stdio: 'pipe' })
     }
+    worktreeBaseInfos.set(objective.id, baseInfo)
     // obj 900829: record the branch's upstream NOW, from the trusted control
     // plane. A jailed session sees the repo's `config` READ-ONLY (it is where a
     // hook path or core.fsmonitor would be planted), so `git push -u` inside the
@@ -387,6 +442,7 @@ export function ensureWorktree(objective: Objective, branchName: string): string
     const reason = squashOneLine(stderrText.trim() || (err instanceof Error ? err.message : String(err)))
     console.error(`[session-manager] ensureWorktree FAILED for objective ${objective.id}: ${reason}`)
     worktreeFailureReasons.set(objective.id, reason)
+    worktreeBaseInfos.delete(objective.id)
     return null
   }
 }

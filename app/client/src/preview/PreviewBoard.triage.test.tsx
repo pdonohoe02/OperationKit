@@ -203,6 +203,9 @@ describe('PreviewBoard — Needs You bulk triage (obj 900869)', () => {
     expect(ids()).toHaveLength(3)
     expect(q('[data-testid="triage-count"]')?.textContent).toBe('2 of 3 selected')
 
+    // obj 902607: the button that closes cards says Mark done; nothing on the bar says Approve.
+    expect(q('[data-testid="triage-approve"]')?.textContent?.trim()).toBe('Mark done')
+    expect(q('[data-testid="triage-bar"]')?.textContent).not.toMatch(/approve/i)
     await click(q('[data-testid="triage-approve"]'))
     // Before the person confirms, only the dry run is sent: it changes nothing.
     expect(realPosts()).toHaveLength(0)
@@ -210,16 +213,17 @@ describe('PreviewBoard — Needs You bulk triage (obj 900869)', () => {
     expect(dryPosts()[0][1]).toEqual({ action: 'approve', objective_ids: [1, 3], dry_run: true })
     const dialog = q('[role="alertdialog"]')
     expect(dialog?.textContent).toContain('nothing has been changed yet')
-    expect(dialog?.textContent).toContain('Approve 2 cards?')
+    expect(dialog?.textContent).toContain('Mark done 2 cards?')
+    expect(dialog?.textContent).not.toMatch(/approve/i)
     expect(dialog?.textContent).toContain('#1 card 1')
     expect(dialog?.textContent).toContain('#3 card 3')
 
-    await click(buttonByText('Approve 2'))
+    await click(buttonByText('Mark done 2'))
     expect(realPosts()).toHaveLength(1)
     expect(realPosts()[0][0]).toBe('/board-triage/batches')
     expect(realPosts()[0][1]).toEqual({ action: 'approve', objective_ids: [1, 3] })
     const result = q('[data-testid="triage-result"]')
-    expect(result?.textContent).toContain('2 approved')
+    expect(result?.textContent).toContain('2 marked done')
     expect(result?.textContent).toContain('#41')
   })
 
@@ -284,7 +288,7 @@ describe('PreviewBoard — Needs You bulk triage (obj 900869)', () => {
     await click(q('[data-testid="triage-toggle"]'))
     await click(buttonByText('Select all 3'))
     await click(q('[data-testid="triage-approve"]'))
-    expect(q('[role="alertdialog"]')?.textContent).toContain('Nothing to approve')
+    expect(q('[role="alertdialog"]')?.textContent).toContain('Nothing to mark done')
     await click(buttonByText('OK'))
     expect(realPosts()).toHaveLength(0)
   })
@@ -298,8 +302,8 @@ describe('PreviewBoard — Needs You bulk triage (obj 900869)', () => {
     await click(q('[data-testid="triage-toggle"]'))
     await click(buttonByText('Select all 3'))
     await click(q('[data-testid="triage-approve"]'))
-    expect(q('[role="alertdialog"]')?.textContent).toContain('Approve 3 cards?')
-    await click(buttonByText('Approve 3'))
+    expect(q('[role="alertdialog"]')?.textContent).toContain('Mark done 3 cards?')
+    await click(buttonByText('Mark done 3'))
     expect(realPosts()).toHaveLength(1)
   })
 

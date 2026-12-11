@@ -51,6 +51,7 @@ import type Database from 'better-sqlite3'
 import type { Objective } from '@operationkit/shared'
 import { openTranscriptSync } from './jail-path-guard.js'
 import { readFlag, readSetting } from '../lib/settings.js'
+import { claimFailureAlert, type SessionFailureType } from './session-failure-alerts.js'
 
 // ── Config ───────────────────────────────────────────────────────────────────
 
@@ -263,6 +264,13 @@ export interface StallDeps {
   spawnStartMs: (sessionId: string) => number | null
   /** Cards whose idleness is by design (pending wakeup, 529 retry, arena cohort). */
   isExempt: (row: StallCardRow) => boolean
+  /**
+   * obj 902840: what the card is WAITING on, if anything — free disk space or a
+   * free seat (every seat of its engine busy / limited). A restart cannot help
+   * either (it would hit the same wall), so such a card is neither restarted nor
+   * flagged; the disk tick / the seat queue drain starts it again.
+   */
+  waitingOn?: (row: StallCardRow) => 'disk' | 'seat' | null
   /** Kill the stalled session and release its leases. */
   stop: (row: StallCardRow) => Promise<void>
   /** Spawn a fresh session; returns the new session id. Throws on failure. */
@@ -278,6 +286,8 @@ export interface StallTickResult {
   restarted: number[]
   flagged: number[]
   cleared: number[]
+  /** obj 902840: working cards skipped because they wait on disk space or a seat. */
+  waiting: number[]
 }
 
 /** SQLite `datetime('now')` text or ISO → epoch ms (UTC). */
@@ -307,16 +317,24 @@ export function flagStalled(
   row: StallCardRow,
   reason: string,
   d: StallDecision | null,
+  failureType: Extract<SessionFailureType, 'stall' | 'crash'> = 'stall',
 ): boolean {
   const iso = new Date(deps.now()).toISOString()
   const res = deps.db.prepare(
     "UPDATE objectives SET stalled_at = ?, stall_reason = ? WHERE id = ? AND status = 'working' AND stalled_at IS NULL",
   ).run(iso, reason.slice(0, 500), row.id)
   if (res.changes !== 1) return false
+  // obj 902840: count (card, failure type). The needs_agent ladder (a later
+  // tick) reads it to wake the owner bot only for the FIRST stall / crash of a
+  // card, and the alert below goes out only then. Repeats stay on the card.
+  const claim = claimFailureAlert(deps.db, row.id, failureType, reason, deps.now())
   logActivity(deps.db, row, 'error', 'session_stalled', reason, {
     kind: 'session_stalled', class: d?.class ?? null, idle_ms: d?.idleMs ?? null, auto_restarts: Number(row.stall_restarts) || 0,
+    failure_type: failureType, occurrences: claim.occurrences, owner_alerted: claim.first,
   })
-  try { deps.notify(row, reason) } catch { /* alert delivery is best-effort */ }
+  if (claim.first) {
+    try { deps.notify(row, reason) } catch { /* alert delivery is best-effort */ }
+  }
   deps.broadcast(row.id)
   deps.log?.(`[stall-watchdog] #${row.id} FLAGGED stalled — ${reason}`)
   return true
@@ -367,7 +385,7 @@ export async function restartStalled(deps: StallDeps, row: StallCardRow, d: Stal
  */
 export async function runStallWatchdogTick(deps: StallDeps): Promise<StallTickResult> {
   const db = deps.db
-  const out: StallTickResult = { heartbeats: 0, restarted: [], flagged: [], cleared: [] }
+  const out: StallTickResult = { heartbeats: 0, restarted: [], flagged: [], cleared: [], waiting: [] }
   const cfg = deps.config ?? resolveStallConfig(db)
   const nowMs = deps.now()
 
@@ -419,6 +437,17 @@ export async function runStallWatchdogTick(deps: StallDeps): Promise<StallTickRe
           out.cleared.push(row.id)
           deps.broadcast(row.id)
         }
+        continue
+      }
+
+      const waiting = deps.waitingOn?.(row) ?? null
+      if (waiting) {
+        if (row.stalled_at) {
+          db.prepare('UPDATE objectives SET stalled_at = NULL, stall_reason = NULL WHERE id = ?').run(row.id)
+          out.cleared.push(row.id)
+          deps.broadcast(row.id)
+        }
+        out.waiting.push(row.id)
         continue
       }
 
@@ -503,7 +532,15 @@ export async function maybeRunStallWatchdog(nowMs = Date.now()): Promise<StallTi
         import('../ws/index.js'),
         import('../config.js'),
       ])
+    const [router, hostDisk, diskCleanup] = await Promise.all([
+      import('./account-router.js'),
+      import('../lib/host-disk.js'),
+      import('./host-disk-cleanup.js'),
+    ])
     const db = getDb()
+    const diskWaiting = new Set(diskCleanup.diskWaitingCards(db))
+    const disk = hostDisk.readHostDisk()
+    const diskBlocked = !!disk && hostDisk.diskAction(disk) === 'block'
     const transcriptPath = (sid: string): string => {
       const canonical = registry.activeSessions.get(sid)?.jsonlPath || path.join(cfg.TRANSCRIPT_DIR, `${sid}.jsonl`)
       return jail.jailEnabled() ? tmux.resolveSessionTranscript(canonical, sid) : canonical
@@ -520,6 +557,10 @@ export async function maybeRunStallWatchdog(nowMs = Date.now()): Promise<StallTi
         if (arena.hasArenaCohort(row.id)) return true
         if (mgr.isOverloadRetryPending(row.session_id)) return true
         return control.transcriptHasPendingWork(row.session_id).pending
+      },
+      waitingOn: (row) => {
+        if (diskWaiting.has(row.id) || diskBlocked) return 'disk'
+        return router.isQueuedForSeat(row.id) ? 'seat' : null
       },
       stop: async (row) => {
         if (row.session_id) await control.stopSession(row.session_id).catch(() => {})

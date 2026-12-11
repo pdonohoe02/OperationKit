@@ -10,6 +10,7 @@
  *   GET  /:id/artifacts/file      read one (redacted, byte-capped)
  *   GET  /:id/artifacts/image     read one as real bytes (png/jpg/gif/webp only, obj 901028)
  */
+import { endReasonView } from '../services/session-end-reason.js'
 import path from 'path'
 import { Router, type Response } from 'express'
 import type { Database } from 'better-sqlite3'
@@ -59,6 +60,8 @@ export interface ProgressView {
    *  row) — 'queue_autostart' when the queue auto-starter launched it (obj 900625). */
   last_start_reason: string | null
   last_start_at: string | null
+  /** obj 902605: why the last run stopped early, or null. */
+  end_reason: ReturnType<typeof endReasonView>
   /** obj 900625: queue auto-start state — workspace on/off, the card's start
    *  request, hold, blocked_by, and why it has not started yet. */
   queue_autostart: QueueAutostartCardView
@@ -121,6 +124,7 @@ export function buildProgressView(
     session_starts: listSessionStarts(db, objective.id, 10),
     last_start_reason: (objective as { last_start_reason?: string | null }).last_start_reason ?? null,
     last_start_at: (objective as { last_start_at?: string | null }).last_start_at ?? null,
+    end_reason: endReasonView(objective as unknown as Record<string, unknown>),
     queue_autostart: queueAutostartCardView(db, objective),
   }
 }

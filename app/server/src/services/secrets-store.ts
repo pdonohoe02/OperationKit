@@ -602,13 +602,7 @@ export const MCP_SERVER_SECRET_PREFIX = 'CC_MCP_SERVER_'
  * broker call or boot hydration into the shared process env may carry it; the
  * server reads it at call time (services/cf-access-token.ts).
  */
-export const SERVER_ONLY_SECRET_KEYS: readonly string[] = [
-  'CC_SERVER_CF_ACCESS_SYNC_TOKEN',
-  // Issue 21: Linear intake reads these at call time (routes/linear-intake.ts). A card
-  // session holding the API key could edit any issue in the Linear workspace.
-  'CC_SERVER_LINEAR_WEBHOOK_SECRET',
-  'CC_SERVER_LINEAR_API_KEY',
-]
+export const SERVER_ONLY_SECRET_KEYS: readonly string[] = ['CC_SERVER_CF_ACCESS_SYNC_TOKEN']
 export function isServerOnlySecretKey(key: string): boolean {
   return key.startsWith(SERVER_ONLY_SECRET_PREFIX) || key.startsWith(MCP_SERVER_SECRET_PREFIX)
     || SERVER_ONLY_SECRET_KEYS.includes(key)

@@ -98,4 +98,20 @@ describe('PWA icons (obj 901869)', () => {
     expect(html).toContain('<meta name="apple-mobile-web-app-capable" content="yes" />')
     expect(html).toContain('<meta name="mobile-web-app-capable" content="yes" />')
   })
+
+  // obj 902678: nothing on the web side may pin the app to one orientation or one
+  // size. (The framed window on a foldable iPhone came from the SDK the native app
+  // was built with; these keep the web side from ever becoming a second cause.)
+  it('the manifest never locks the orientation', () => {
+    const { env, dir } = tmpDataDir()
+    expect(Object.keys(brandManifest(env, dir))).not.toContain('orientation')
+  })
+
+  it('the page fills the screen edge to edge and never blocks zoom', () => {
+    const html = fs.readFileSync(path.resolve(import.meta.dirname, '..', '..', '..', 'client', 'index.html'), 'utf8')
+    const viewport = /<meta name="viewport" content="([^"]*)"/.exec(html)?.[1] ?? ''
+    expect(viewport).toContain('width=device-width')
+    expect(viewport).toContain('viewport-fit=cover')
+    expect(viewport).not.toMatch(/user-scalable|maximum-scale|minimum-scale/)
+  })
 })

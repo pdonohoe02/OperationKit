@@ -100,15 +100,24 @@ export function answerPrompt(input: DecisionAnswerInput, botName: string): { sys
         { objectiveId: o.id, workspace: o.workspace ?? null },
       )
     : '(the card no longer exists)'
+  const secretBlock = (d.secret_needs ?? []).length
+    ? (d.secret_needs ?? []).map(s =>
+        `- ${s.name}${s.label && s.label !== s.name ? ` (${s.label})` : ''} [${s.saved ? 'already saved' : 'needed'}]: ${s.instructions || '(no retrieval instructions given)'}`,
+      ).join('\n')
+    : ''
   const system = [
     `You are ${botName}. You asked a person to make a decision on ${d.objective_id != null ? `card #${d.objective_id}` : `loop L-${d.loop_id ?? '?'}`}, and they have a question about it before they choose.`,
     'Answer their question directly, in plain words, in under 120 words. Use the briefing and the card context below. If you do not know, say so and say what you would check.',
+    ...(secretBlock
+      ? ['If they ask how or where to find a required secret, give clear step-by-step plain-language instructions. Never ask them to paste a secret into this question thread — tell them to enter it into the secure masked form right on this decision.']
+      : []),
     'Do not take any action, do not decide for them and do not claim anything was approved: approve/deny stays with the person, right under your answer.',
     'Do not repeat the whole briefing; answer only what was asked.',
   ].join('\n')
   const user = [
     '## The decision you raised',
     briefing,
+    ...(secretBlock ? ['', '## Required secret(s) on this decision', secretBlock] : []),
     '',
     '## The card',
     card,

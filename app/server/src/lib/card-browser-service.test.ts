@@ -15,7 +15,10 @@ import {
   CardBrowserRefusedError,
   cardBrowserServiceProblem,
   cardBrowserServiceUrl,
+  pingCardBrowser,
+  remoteCardBrowserPageTitle,
   remoteCardBrowserScreenshot,
+  titleFromEvaluate,
   writeRemotePlaywrightMcpConfig,
 } from './card-browser-service.js'
 
@@ -38,6 +41,9 @@ function stubMcp(navText: (url: string) => { text: string; isError?: boolean }) 
       if (msg.method === 'tools/call' && msg.params.name === 'browser_navigate') {
         const r = navText(msg.params.arguments.url)
         result = { content: [{ type: 'text', text: r.text }], ...(r.isError ? { isError: true } : {}) }
+      }
+      if (msg.method === 'tools/call' && msg.params.name === 'browser_evaluate') {
+        result = { content: [{ type: 'text', text: '### Result\n"Evaluated title"\n### Ran Playwright code\nawait page.evaluate()' }] }
       }
       if (msg.method === 'tools/call' && msg.params.name === 'browser_take_screenshot') {
         result = { content: [{ type: 'text', text: 'shot' }, { type: 'image', data: PNG, mimeType: 'image/png' }] }
@@ -102,5 +108,51 @@ describe('remoteCardBrowserScreenshot — the chat tool over MCP', () => {
   it('fails (never hangs) when the container is not reachable', async () => {
     await expect(remoteCardBrowserScreenshot('http://127.0.0.1:1/mcp', 'https://ops.example.com/', { widthPx: 800, heightPx: 600, waitMs: 0, timeoutMs: 1000 }))
       .rejects.toThrow()
+  })
+})
+
+describe('remoteCardBrowserPageTitle — the smoke test over MCP (obj 902618)', () => {
+  const stub = stubMcp((url) => {
+    if (url.includes('refused')) return { text: '### Page\n- Page URL: http://x/\n- HTTP status: 403 Forbidden' }
+    if (url.includes('untitled')) return { text: `### Page\n- Page URL: ${url}` }
+    return { text: `### Page\n- Page URL: ${url}\n- Page Title: Acme Ops` }
+  })
+  let endpoint = ''
+  beforeAll(async () => {
+    await new Promise<void>((r) => stub.server.listen(0, '127.0.0.1', () => r()))
+    endpoint = `http://127.0.0.1:${(stub.server.address() as AddressInfo).port}/mcp`
+  })
+  afterAll(async () => { await new Promise<void>((r) => stub.server.close(() => r())) })
+
+  it('opens the page, reads the title from the navigate reply, and closes the session', async () => {
+    stub.calls.length = 0
+    const r = await remoteCardBrowserPageTitle(endpoint, 'http://localhost:3002/', { timeoutMs: 5000 })
+    expect(r).toEqual({ finalUrl: 'http://localhost:3002/', title: 'Acme Ops' })
+    expect(stub.calls.filter((c) => c.method === 'tools/call').map((c) => c.name)).toEqual(['browser_navigate', 'browser_close'])
+    expect(stub.deleted).toContain('sess-1')
+  })
+
+  it('falls back to document.title when the navigate reply has no title line', async () => {
+    const r = await remoteCardBrowserPageTitle(endpoint, 'http://localhost:3002/untitled', { timeoutMs: 5000 })
+    expect(r.title).toBe('Evaluated title')
+  })
+
+  it('a refused page is a refusal, and an unreachable container fails fast', async () => {
+    await expect(remoteCardBrowserPageTitle(endpoint, 'http://refused/', { timeoutMs: 5000 })).rejects.toBeInstanceOf(CardBrowserRefusedError)
+    await expect(remoteCardBrowserPageTitle('http://127.0.0.1:1/mcp', 'http://x/', { timeoutMs: 1000 })).rejects.toThrow()
+  })
+
+  it('ping is a handshake only: no tool call, no browser launched', async () => {
+    stub.calls.length = 0
+    await pingCardBrowser(endpoint, 3000)
+    expect(stub.calls.filter((c) => c.method === 'tools/call')).toEqual([])
+    expect(stub.calls[0].method).toBe('initialize')
+  })
+
+  it('titleFromEvaluate reads the JSON string after ### Result', () => {
+    expect(titleFromEvaluate('### Result\n"Hello"\n### Ran Playwright code')).toBe('Hello')
+    expect(titleFromEvaluate('"Bare"')).toBe('Bare')
+    expect(titleFromEvaluate('### Result\n42')).toBeNull()
+    expect(titleFromEvaluate('')).toBeNull()
   })
 })

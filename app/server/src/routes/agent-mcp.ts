@@ -37,7 +37,15 @@
  * Over MCP the legacy key stays read-only; minting a named key unlocks writes
  * under that key's scopes (`docs/api/bots/SETUP.md`).
  *
- * Auth is Bearer only (cc_live_ API key or JWT), resolved by the shared
+ * OAuth 2.1 (obj 900912): hosted agents (Claude.ai, ChatGPT) connect with a
+ * `cc_oat_` access token from our own authorization server (lib/mcp-oauth.ts).
+ * A 401 here carries the RFC 9728 challenge (`resource_metadata=…`) so the
+ * client can discover it. The token resolves to the same principal as a named
+ * key, so the tools below see no difference. Its forwarded calls also carry
+ * `X-CC-MCP-Forward`: an OAuth token is audience-bound to /api/mcp and
+ * the REST routes accept it only on this server's own forwards.
+ *
+ * Auth is Bearer only (cc_live_ API key, OAuth access token or JWT), resolved by the shared
  * `requireAuth`. Cookies are ignored so a browser cannot drive the endpoint
  * cross-site, and the forwarded call carries exactly the token that was
  * validated — never a secret value, only the caller's own key.
@@ -72,6 +80,7 @@ export {
 } from './agent-mcp-helpers.js'
 export { WORKFLOW_TOOL_ROUTES, type WorkflowToolName } from './agent-mcp-workflows.js'
 export { LOOPS_MODEL, LOOP_TOOL_ROUTES, type LoopToolName } from './agent-mcp-loops.js'
+import { MCP_FORWARD_HEADER, issuerFor, mcpChallenge, mcpForwardNonce, mcpOAuthEnabled } from '../lib/mcp-oauth.js'
 
 export const MCP_PATH = '/api/mcp'
 /** Header stamped on forwarded REST calls so attribution can tell MCP traffic apart. */
@@ -153,6 +162,9 @@ function restCaller(req: AuthRequest, token: string): RestCall {
         ...extraHeaders,
         Authorization: `Bearer ${token}`,
         [MCP_CLIENT_HEADER]: 'mcp',
+        // Per-process nonce: lets an OAuth token (audience /api/mcp) through on
+        // THIS server's own forward, and nowhere else (lib/mcp-oauth.ts).
+        [MCP_FORWARD_HEADER]: mcpForwardNonce(),
         ...(body !== undefined ? { 'Content-Type': 'application/json' } : {}),
       },
       body: body !== undefined ? JSON.stringify(body) : undefined,
@@ -295,13 +307,17 @@ function mcpAuth(req: AuthRequest, res: Response, next: NextFunction): void {
   if (header && !/^bearer\s/i.test(header) && !header.includes(' ')) req.headers.authorization = `Bearer ${header}`
   else if (header && /^bearer\s/i.test(header)) req.headers.authorization = `Bearer ${header.slice(6).trim()}`
   if (!req.headers.authorization?.startsWith('Bearer ') || req.headers.authorization.length <= 7) {
-    res.set('WWW-Authenticate', 'Bearer realm="command-center"')
-    res.status(401).json(rpcError(null, -32001, 'Authentication required: Authorization: Bearer cc_live_…'))
+    // RFC 9728 §5.1 / MCP authorization spec: point the client at our
+    // protected-resource metadata so a hosted agent can start OAuth — only
+    // while MCP OAuth is switched on. Off (the default) = main's exact answer.
+    const oauthOn = mcpOAuthEnabled()
+    res.set('WWW-Authenticate', mcpChallenge(issuerFor(req)))
+    res.status(401).json(rpcError(null, -32001, oauthOn ? 'Authentication required: Authorization: Bearer cc_live_… (or connect with OAuth)' : 'Authentication required: Authorization: Bearer cc_live_…'))
     return
   }
   if (req.cookies) delete req.cookies.token
   // Set before requireAuth (which may answer 401 itself); cleared on success.
-  res.set('WWW-Authenticate', 'Bearer realm="command-center", error="invalid_token"')
+  res.set('WWW-Authenticate', mcpChallenge(issuerFor(req), 'invalid_token'))
   requireAuth(req, res, () => {
     res.removeHeader('WWW-Authenticate')
     next()

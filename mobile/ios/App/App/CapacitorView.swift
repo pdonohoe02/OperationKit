@@ -23,6 +23,11 @@ public struct CapacitorView: UIViewControllerRepresentable {
 ///      rotation never flashes white while WebKit re-lays the page out;
 ///   3. after every size change it tells the page once, with the new size and
 ///      insets (`ok-native-resize`), so the page can re-measure anything it cached.
+///
+/// Full screen on every screen (obj 902575) is the project's job, not this class's:
+/// the target is iPhone AND iPad (`TARGETED_DEVICE_FAMILY = "1,2"`), Info.plist sets
+/// `UIRequiresFullScreen` false and lists all four orientations, so iOS never puts
+/// the app in a letterboxed compatibility window on an unfolded foldable or an iPad.
 final class OperationKitBridgeViewController: CAPBridgeViewController {
     private var lastAnnouncedSize: CGSize = .zero
 
@@ -36,6 +41,15 @@ final class OperationKitBridgeViewController: CAPBridgeViewController {
         // A sideways swipe is the web app's own gesture (drawers, two-pane lists),
         // never WebKit's history navigation.
         webView?.allowsBackForwardNavigationGestures = false
+        // The web view IS this controller's view, so it already follows the window
+        // through every resize (fold, unfold, rotation, Split View, Stage Manager).
+        // A size-class change can land with no bounds change (an iPad window
+        // regaining its regular width), so tell the page then too (obj 902575).
+        if #available(iOS 17.0, *) {
+            registerForTraitChanges([UITraitHorizontalSizeClass.self, UITraitVerticalSizeClass.self]) { (self: Self, _: UITraitCollection) in
+                self.announceResize(force: true)
+            }
+        }
     }
 
     override func viewWillTransition(to size: CGSize, with coordinator: UIViewControllerTransitionCoordinator) {

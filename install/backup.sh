@@ -26,8 +26,18 @@
 #   secrets.tar.gz     secrets/ (stack.env holds the key that decrypts the
 #                      secrets stored in the database — a restore needs both)
 #   client.conf, install.env, MANIFEST (commit, image, sizes, sha256)
-# Only the newest BACKUP_KEEP_LOCAL (default 7) nightly folders are kept, and 5
-# pre-update ones. memory.tar.gz is kept for MEMORY_BACKUP_KEEP_DAYS (default 30)
+# Only the newest BACKUP_KEEP_LOCAL (default 4) nightly folders are kept, and the
+# newest BACKUP_KEEP_PRE_UPDATE (default 2, never fewer than 1) pre-update ones
+# (obj 902830 lowered both; install/disk-cleanup.sh applies the same rules hourly).
+# "Newest" counts FINISHED folders only (obj 902829): a run that died half way (a
+# full disk) leaves a folder with no MANIFEST, which is never counted as a kept
+# backup and is removed once a newer finished one exists; the folder a run just
+# wrote and the newest finished one are never removed. pre-restore-<time>/ folders
+# (the data a restore moved aside) are capped too: the newest
+# BACKUP_KEEP_PRE_RESTORE (default 2) stay, plus any younger than 7 days. Before it
+# writes anything a run checks there is room for the backup and stops with how much
+# is free and how much is needed if there is not (install/lib.sh, "Disk hygiene").
+# memory.tar.gz is kept for MEMORY_BACKUP_KEEP_DAYS (default 30)
 # and no longer (docs/design/EVENT-LOG-MEMORY.md §12 "Backups"): an older folder
 # loses it (its MANIFEST then says memory=expired), and off the server it goes in
 # its own restic snapshot (tag operationkit-memory) that restic forgets after the
@@ -178,12 +188,15 @@ tar_dir() { # SRC_DIR OUT.tar.gz [tar options…] — a live folder: files chang
   [ "$rc" -le 1 ] || die "could not archive $src (tar exit $rc)"
 }
 
-prune_local() { # LABEL KEEP
-  local label=$1 keep=$2
-  # Folder names sort by time (UTC stamp), newest last.
-  find "$BACKUPS" -mindepth 1 -maxdepth 1 -type d -name "$label-*" | sort | head -n "-$keep" | while read -r old; do
-    rm -rf --one-file-system "$old"; log "  removed old backup $(basename "$old")"
-  done
+prune_local() { # LABEL KEEP [JUST_WRITTEN_DIR] — install/lib.sh "Disk hygiene" has the rules
+  ok_prune_backups "$BACKUPS" "$1" "$2" "${3:-}"
+}
+
+# The data a restore moved aside (pre-restore-<time>/) is a full copy of state/data
+# (and home, when the backup held one). Nothing removed them before obj 902829, so
+# every rolled-back deploy left one behind for good.
+prune_pre_restore() { # [JUST_WRITTEN_DIR]
+  ok_prune_backups "$BACKUPS" pre-restore "$(conf BACKUP_KEEP_PRE_RESTORE 2)" "${1:-}" aside
 }
 
 prune_memory_local() { # DAYS — memory.tar.gz older than DAYS leaves every local folder (§12 "Backups")
@@ -236,6 +249,10 @@ do_run() {
     [ "$home_how" != offsite ] || log "  [dry-run] would send $OK_STATE/home to $TARGET as its own restic snapshot (BACKUP_HOME=offsite)"
     return 0
   fi
+  # Room first (obj 902829): a backup that runs out of disk half way leaves a broken
+  # folder behind and the server with no space at all. Stops before writing anything.
+  ok_space_check "$BACKUPS" $(( $(ok_backup_estimate_bytes "$BACKUPS" "$LABEL" "$OK_STATE" "$home_how") + OK_GIB )) \
+    "for the $LABEL backup" "$OK_DIR"
   install -d -m 700 "$BACKUPS"; install -d -m 700 "$dir"
   snapshot_db "$dir/command-center.db"
   snapshot_memory "$dir/memory.tar.gz"
@@ -258,9 +275,10 @@ do_run() {
   log "  done: $(du -sh "$dir" | cut -f1) in $dir"
 
   case "$LABEL" in
-    nightly) prune_local nightly "$(conf BACKUP_KEEP_LOCAL 7)" ;;
-    pre-update) prune_local pre-update 5 ;;
+    nightly) prune_local nightly "$(conf BACKUP_KEEP_LOCAL 4)" "$dir" ;;
+    pre-update) prune_local pre-update "$(conf BACKUP_KEEP_PRE_UPDATE 2)" "$dir" ;;
   esac
+  prune_pre_restore
   prune_memory_local "$MEMORY_KEEP_DAYS"
 
   if [ "$sends" -eq 1 ]; then
@@ -313,6 +331,12 @@ do_restore() {
   sed -n 's/^\(label\|created\|commit\)=/  \1: /p' "$src/MANIFEST" 2>/dev/null || true
   if [ "$DRY_RUN" -eq 1 ]; then log "  [dry-run] would stop the app, move the current data aside, restore, start the app"; return 0; fi
   [ "$YES" -eq 1 ] || die "this replaces the database, data, home and secrets of $(site_label). Re-run with --yes to confirm."
+  # Room first (obj 902829): the current data is MOVED aside and the backup is unpacked
+  # beside it, so the disk must hold about one more copy of what is there now. Checked
+  # before the app is stopped: a restore that runs out of disk half way leaves no data.
+  local need_restore; need_restore=$(ok_dir_bytes "$OK_STATE/data" 300); need_restore=${need_restore:-0}
+  if [ -f "$src/home.tar.gz" ]; then local hb; hb=$(ok_dir_bytes "$OK_STATE/home" 600); need_restore=$((need_restore + ${hb:-0})); fi
+  ok_space_check "$OK_STATE" $((need_restore + OK_GIB)) "to restore $(basename "$src")" "$OK_DIR"
 
   ts=$(date -u +%Y%m%dT%H%M%SZ); aside=$BACKUPS/pre-restore-$ts
   install -d -m 700 "$BACKUPS" "$aside"
@@ -370,6 +394,7 @@ do_restore() {
   dc up -d command-center >/dev/null
   local waited; waited=$(wait_healthy 240) || die "the app did not become healthy after the restore — docker logs --tail 100 command-center. The previous data is in $aside"
   log "  app healthy after ${waited}s. Previous data kept in $aside (delete it when you are happy)."
+  prune_pre_restore "$aside"
 }
 
 # ── fetch ─────────────────────────────────────────────────────────────────────

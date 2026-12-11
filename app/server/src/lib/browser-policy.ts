@@ -305,6 +305,19 @@ export function strictChatBrowserPolicy(policy: BrowserPolicy): BrowserPolicy {
   return { ...policy, allowLoopback: false, allowPrivateNetwork: false, allowMetadata: false }
 }
 
+/**
+ * May the chat bots' browser open ANY public web page (obj 902618)?
+ * `CARD_BROWSER_CHAT_PUBLIC_WEB` (client.conf BROWSER_BOTS_PUBLIC_WEB), default
+ * on: a bot's browser is as useful out of the box as its `web_fetch`, which
+ * already reads public pages. Loopback, private network and cloud metadata stay
+ * refused by resolved address on every hop (decideEgress), whatever this says;
+ * "off" narrows it back to this install's allowed origins. The reviewer
+ * browser is not affected.
+ */
+export function chatBrowserPublicWeb(env: NodeJS.ProcessEnv = process.env): boolean {
+  return truthy(env.CARD_BROWSER_CHAT_PUBLIC_WEB, true)
+}
+
 /** True for loopback in either family. */
 export function isLoopbackAddress(ip: string): boolean {
   const bare = ip.toLowerCase().replace(/^\[|\]$/g, '')

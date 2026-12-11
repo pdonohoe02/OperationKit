@@ -84,9 +84,16 @@ export interface ConnectorCredentialRequest {
   /**
    * obj 901330 — the session belongs to a SCOPED bot (services/bot-session-scope.ts).
    * The connector must be on the bot's pack AND the owner's connector_access rule
-   * must name the bot explicitly; "no rule = everyone" is not a grant here.
+   * must cover the bot: either it names the bot (its slug, or a worker-persona
+   * alias declared on the pack), or — for the connectors in
+   * EVERYONE_RULE_COVERS_SCOPED_BOTS only (obj 902823) — it is "All agents".
    */
-  botScope?: { slugs: string[]; connectors: ReadonlySet<string> } | null
+  botScope?: {
+    slugs: string[]
+    connectors: ReadonlySet<string>
+    /** Other names a scoped slug answers to in a Who can use it list (pack `allowlistSlugs`). */
+    aliases?: Readonly<Record<string, readonly string[]>>
+  } | null
 }
 
 export type ConnectorDecision =
@@ -206,23 +213,36 @@ export function canUseConnectorCredential(req: ConnectorCredentialRequest): Conn
   }
 
   // obj 901330 — a scoped bot's session: the pack is the ceiling and the owner's
-  // "Who can use it" list must name the bot. Fails closed on an unreadable rule.
+  // "Who can use it" rule must cover the bot. Fails closed on an unreadable rule.
   if (req.botScope) {
+    const bots = req.botScope.slugs.join(', ')
     if (!req.botScope.connectors.has(connectorId)) {
-      return { allowed: false, reason: 'bot_scope', detail: "this connector is not on the bot's list" }
+      return {
+        allowed: false,
+        reason: 'bot_scope',
+        detail: `refused by the bot's own connector list (pack ${bots}): ${connectorId} is not on it`,
+      }
     }
-    if (!ownerNamesAgents(connectorId, owner, req.botScope.slugs)) {
+    const grant = scopedBotGrant(connectorId, owner, req.botScope.slugs, req.botScope.aliases)
+    if (grant === 'everyone_not_enough') {
       return {
         allowed: false,
         reason: 'no_grant',
-        detail: "the owner's Who can use it list does not name this bot",
+        detail: `refused by the Who can use it rule: it says All agents, but ${connectorId} must name the bot ${bots} explicitly`,
+      }
+    }
+    if (grant === 'not_named') {
+      return {
+        allowed: false,
+        reason: 'no_grant',
+        detail: `refused by the Who can use it rule: the list does not name the bot ${bots}`,
       }
     }
   } else if (req.use && (req.use.agent !== undefined || req.use.workspace !== undefined) && connectorDefaultDeny()) {
     // Enforce-plan step for every other agent (default OFF): with
     // settings.connector_access_default_deny='1', a connection with no rule is
     // no longer available to every agent — the rule must name the agent.
-    if (!ownerNamesAgents(connectorId, owner, [String(req.use.agent ?? '')])) {
+    if (scopedBotGrant(connectorId, owner, [String(req.use.agent ?? '')]) !== 'named') {
       return { allowed: false, reason: 'no_grant', detail: 'no Who can use it rule names this agent' }
     }
   }
@@ -246,14 +266,41 @@ export function connectorDefaultDeny(env: NodeJS.ProcessEnv = process.env): bool
   }
 }
 
-/** Does the owner's rule for this connector list EVERY one of these agents by name? */
-function ownerNamesAgents(connectorId: string, ownerUserId: number, agents: string[]): boolean {
+/**
+ * Connectors whose "All agents" rule (no list) also covers a SCOPED bot that
+ * has the connector on its pack (obj 902823). Settings shows that rule as
+ * "All agents", and the owner read it that way: cards of the Example CTO bot were
+ * refused GitHub (`github_no_grant`) while the screen said everyone may use it.
+ * The pack stays the ceiling, an explicit list still has to name the bot, and
+ * `connector_access_default_deny='1'` restores "must be named" for everyone.
+ * Google is deliberately NOT here: a scoped bot's mail and calendar access
+ * still needs the owner to name the bot (decision 2026-11-17, obj 901330).
+ */
+export const EVERYONE_RULE_COVERS_SCOPED_BOTS: ReadonlySet<string> = new Set(['github'])
+
+export type ScopedBotGrant = 'named' | 'everyone' | 'everyone_not_enough' | 'not_named'
+
+/**
+ * How the owner's rule for this connector covers these scoped bots. `named`:
+ * the list names EVERY one of them (by slug or a pack alias). `everyone`: the
+ * rule is All agents and that counts for this connector. Otherwise why not.
+ * An unreadable rule is `not_named` (fail closed).
+ */
+export function scopedBotGrant(
+  connectorId: string,
+  ownerUserId: number,
+  agents: string[],
+  aliases: Readonly<Record<string, readonly string[]>> = {},
+): ScopedBotGrant {
   try {
     const listed = getAccess(connectorId, ownerUserId).agents
-    if (listed === null) return false
-    return agents.length > 0 && agents.every(a => !!a && listed.includes(a))
+    if (listed === null) {
+      return EVERYONE_RULE_COVERS_SCOPED_BOTS.has(connectorId) && !connectorDefaultDeny() ? 'everyone' : 'everyone_not_enough'
+    }
+    const named = (a: string) => !!a && (listed.includes(a) || (aliases[a] ?? []).some(x => listed.includes(x)))
+    return agents.length > 0 && agents.every(named) ? 'named' : 'not_named'
   } catch {
-    return false
+    return 'not_named'
   }
 }
 

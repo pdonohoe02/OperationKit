@@ -126,6 +126,11 @@ services:
       # Sandbox /tmp tmpfs size (obj 900402; was a hardcoded 256m) and optional
       # CLAUDE_CODE_TMPDIR on the disk-backed sandbox HOME. Replaces the OVH docker shim.
       SESSION_JAIL_TMP_SIZE: ${OK_JAIL_TMP_SIZE:-2g}
+      # Sandbox memory cap (--memory = --memory-swap, no extra swap) and process cap
+      # (obj 902605). Empty = the server's default: about half of host RAM, at least
+      # 4g; 4096 processes. "unlimited" turns either off. See client.conf.example.
+      SESSION_JAIL_MEMORY: ${OK_JAIL_MEMORY:-}
+      SESSION_JAIL_PIDS_LIMIT: ${OK_JAIL_PIDS_LIMIT:-}
       SESSION_JAIL_CLAUDE_TMPDIR: ${OK_JAIL_CLAUDE_TMPDIR:-}
       SESSION_JAIL_HOST_PATH_MAP: /tmp=${OK_STATE}/tmp,/app/data=${OK_STATE}/data,${OK_APP_HOME}=${OK_STATE}/home
       # Sandboxes reach this app over the ok-jails network (see header, obj 900113).
@@ -277,6 +282,26 @@ services:
       - no-new-privileges:true
       - seccomp=../app/server/src/lib/jail-browser-seccomp.json
     pids_limit: 1024
+    # Resource cap (obj 902618): one runaway page cannot starve the app or the
+    # card sandboxes. client.conf BROWSER_MEMORY / BROWSER_CPUS change it.
+    mem_limit: ${OK_BROWSER_MEMORY:-4g}
+    memswap_limit: ${OK_BROWSER_MEMORY:-4g}
+    cpus: ${OK_BROWSER_CPUS:-2}
+    # No volumes (obj 901742). Saved browser logins (obj 902618) live in the
+    # APP's data volume (/app/data/card-browser/<endpoint>/storage-state.json),
+    # and the app hands them to this container over the internal network on
+    # the control port 8939 (services/card-browser-saved-logins.ts), so they
+    # survive restarts, reboots, rebuilds and install/update.sh.
+    # Same probe as the image's HEALTHCHECK, stated here so `docker ps` shows
+    # health on every install: both MCP servers and both guards accept a
+    # connection. The full smoke test (open a page, read its title) is
+    # install/verify.sh check 9 and Settings → Browser.
+    healthcheck:
+      test: ["CMD", "node", "-e", "const n=require('net');let k=0;for(const p of [8931,8932,3099,3097]){const s=n.connect(p,'127.0.0.1',()=>{s.end();if(++k===4)process.exit(0)});s.on('error',()=>process.exit(1))}setTimeout(()=>process.exit(1),4000)"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     networks:
       - browser
       - browser-egress
@@ -291,6 +316,9 @@ services:
       CARD_BROWSER_ALLOW_LOOPBACK: ${OK_BROWSER_ALLOW_LOOPBACK:-on}
       CARD_BROWSER_ALLOW_PRIVATE_NETWORK: ${OK_BROWSER_ALLOW_PRIVATE_NETWORK:-off}
       CARD_BROWSER_ALLOW_METADATA: "off"
+      # Chat bots' browser may open any PUBLIC page (obj 902618); loopback,
+      # private network and metadata stay refused. BROWSER_BOTS_PUBLIC_WEB.
+      CARD_BROWSER_CHAT_PUBLIC_WEB: ${OK_BROWSER_BOTS_PUBLIC_WEB:-on}
       OK_DOMAIN: ${OK_DOMAIN:-localhost}
       CORS_ORIGINS: https://${OK_DOMAIN}
       # "localhost" in the reviewer's browser = the app container, as before.

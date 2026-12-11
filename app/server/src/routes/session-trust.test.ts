@@ -224,6 +224,97 @@ describe('C. secret names in the prompt + broker via session token', () => {
     const tok = trust.mintSessionToken({ objectiveId: objId, workspace: WS, actingUserId: 1 })
     expect((await call('GET', '/api/secrets-broker/list', { 'X-CC-Session-Token': tok })).status).toBe(401)
   })
+
+  // obj 902603: say the broker is off instead of blaming the token.
+  it('flag off → 401 broker_disabled naming where to turn it on (valid and bogus tokens alike)', async () => {
+    setFlag(trust.SESSION_SECRET_ACCESS_FLAG, false)
+    const tok = trust.mintSessionToken({ objectiveId: objId, workspace: WS, actingUserId: 1 })
+    for (const t of [tok, `${trust.SESSION_TOKEN_PREFIX}forged.payload.sig`]) {
+      const r = await call('GET', '/api/secrets-broker/list', { 'X-CC-Session-Token': t })
+      expect(r.status).toBe(401)
+      expect(r.json.code).toBe('broker_disabled')
+      expect(r.json.error).toContain('secrets broker is off')
+      expect(r.json.error).toContain('Settings → Secrets → Shared → Agent env access')
+      expect(r.json.error).not.toContain('Invalid or expired session token')
+    }
+  })
+
+  it('flag on → a bad token is unchanged (401 Invalid or expired, no broker_disabled) and a good one works', async () => {
+    const bad = await call('GET', '/api/secrets-broker/list', { 'X-CC-Session-Token': `${trust.SESSION_TOKEN_PREFIX}forged.payload.sig` })
+    expect(bad.status).toBe(401)
+    expect(bad.json).toEqual({ error: 'Invalid or expired session token' })
+    const tok = trust.mintSessionToken({ objectiveId: objId, workspace: WS, actingUserId: 1 })
+    expect((await call('GET', '/api/secrets-broker/list', { 'X-CC-Session-Token': tok })).status).toBe(200)
+  })
+})
+
+describe('obj 902603: secrets broker switch + env allow list routes', () => {
+  it('GET /bot-access carries broker_enabled from the flag', async () => {
+    let r = await call('GET', '/api/secrets/bot-access', { Cookie: ownerCookie() })
+    expect(r.status).toBe(200)
+    expect(r.json.broker_enabled).toBe(true)
+    setFlag(trust.SESSION_SECRET_ACCESS_FLAG, false)
+    r = await call('GET', '/api/secrets/bot-access', { Cookie: ownerCookie() })
+    expect(r.json.broker_enabled).toBe(false)
+    // the rest of the payload is unchanged
+    expect(r.json).toHaveProperty('policy')
+    expect(r.json).toHaveProperty('blocked_keys')
+    expect(r.json).toHaveProperty('source')
+  })
+
+  it('PUT /session-broker: browser admin flips the flag and it is audited; Bearer and agent keys are refused', async () => {
+    setFlag(trust.SESSION_SECRET_ACCESS_FLAG, false)
+    expect((await call('PUT', '/api/secrets/session-broker', { Authorization: `Bearer ${ownerBearer()}` }, { enabled: true })).status).toBe(403)
+    expect((await call('PUT', '/api/secrets/session-broker', { Authorization: `Bearer ${agentToken}` }, { enabled: true })).status).toBe(403)
+    expect((await call('PUT', '/api/secrets/session-broker', { Cookie: ownerCookie() }, { enabled: 'yes' })).status).toBe(400)
+    expect((await call('GET', '/api/secrets/session-broker', { Cookie: ownerCookie() })).json).toEqual({ enabled: false })
+    const on = await call('PUT', '/api/secrets/session-broker', { Cookie: ownerCookie() }, { enabled: true })
+    expect(on.status).toBe(200)
+    expect(on.json).toEqual({ enabled: true })
+    expect((await call('GET', '/api/secrets/session-broker', { Cookie: ownerCookie() })).json).toEqual({ enabled: true })
+    const change = getDb().prepare("SELECT old_value, new_value, via FROM setting_changes WHERE key = 'session_secret_access' ORDER BY id DESC LIMIT 1").get() as any
+    expect(change?.via).toBe('PUT /api/secrets/session-broker') // values of a secret-named key are stored as [withheld]
+    const off = await call('PUT', '/api/secrets/session-broker', { Cookie: ownerCookie() }, { enabled: false })
+    expect(off.json).toEqual({ enabled: false })
+  })
+
+  it('env-policy allow list routes behave as before (add, idempotent re-add, remove, validation)', async () => {
+    const H = { Cookie: ownerCookie() }
+    const before = await call('GET', '/api/secrets/env-policy', H)
+    expect(before.status).toBe(200)
+    expect(['migration', 'enforce']).toContain(before.json.mode)
+    const add = await call('POST', '/api/secrets/env-policy/allowlist', H, { subjectType: 'agent', subject: 'cto', key: 'EXAMPLE_SLACK_TOKEN' })
+    expect(add.status).toBe(200)
+    expect(add.json.changed).toBe(true)
+    expect(add.json.allowlist.some((e: any) => e.subject === 'cto' && e.key === 'EXAMPLE_SLACK_TOKEN')).toBe(true)
+    expect(add.text).not.toContain('example_slack_value_zzz')
+    const again = await call('POST', '/api/secrets/env-policy/allowlist', H, { subjectType: 'agent', subject: 'cto', key: 'EXAMPLE_SLACK_TOKEN' })
+    expect(again.json.changed).toBe(false)
+    const bad = await call('POST', '/api/secrets/env-policy/allowlist', H, { subjectType: 'robot', subject: 'cto', key: 'X' })
+    expect(bad.status).toBe(400)
+    const rm = await call('DELETE', '/api/secrets/env-policy/allowlist', H, { subjectType: 'agent', subject: 'cto', key: 'EXAMPLE_SLACK_TOKEN' })
+    expect(rm.status).toBe(200)
+    expect(rm.json.changed).toBe(true)
+    expect(rm.json.allowlist.some((e: any) => e.subject === 'cto' && e.key === 'EXAMPLE_SLACK_TOKEN')).toBe(false)
+  })
+
+  it('the enforce-mode prompt names the exact section and button, and the agent to allow', async () => {
+    setFlag(trust.SESSION_SECRET_ACCESS_FLAG, false)
+    const db = getDb()
+    const prevMode = (db.prepare("SELECT value FROM settings WHERE key = 'secrets_session_env_mode'").get() as any)?.value ?? null
+    db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('secrets_session_env_mode', 'enforce')").run()
+    try {
+      const obj = db.prepare('SELECT * FROM objectives WHERE id = ?').get(objId) as any
+      const block = buildSessionTrustBlock(obj).join('\n')
+      expect(block).toContain('NOT in your environment')
+      expect(block).toContain('Settings → Secrets → Shared → Agent env access')
+      expect(block).toContain('"Allow"')
+      expect(block).toContain('agent `cto`')
+    } finally {
+      if (prevMode === null) db.prepare("DELETE FROM settings WHERE key = 'secrets_session_env_mode'").run()
+      else db.prepare("INSERT OR REPLACE INTO settings (key, value) VALUES ('secrets_session_env_mode', ?)").run(prevMode)
+    }
+  })
 })
 
 describe('D. needs_secret round trip', () => {

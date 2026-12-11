@@ -8,7 +8,7 @@ import { describe, it, expect } from 'vitest'
 import fs from 'fs'
 import path from 'path'
 import { fileURLToPath } from 'url'
-import { hostDockerArgs, RUNNER_PATH } from './host-exec.js'
+import { hostDockerArgs, isHostRunnerOffRefusal, RUNNER_PATH } from './host-exec.js'
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const policyPath = path.resolve(here, '../../../../../install/docker-proxy/policy.mjs')
@@ -54,6 +54,7 @@ describe('host runner argv ↔ docker policy sidecar', () => {
   const script = fs.readFileSync(RUNNER_PATH, 'utf8')
   const cases: Array<[string, string[], { detached?: boolean; name?: string }]> = [
     ['deploy', ['deploy', '/opt/operationkit-src', '/opt/operationkit-src/client.conf', '7', 'https://ai.example.test/api/health', '/srv/ok/state/data'], { detached: true, name: 'ok-dev-ops-deploy-7' }],
+    ['loop-deploy', ['loop-deploy', '/opt/operationkit-src', '/opt/operationkit-src/client.conf', '8', 'https://ai.example.test/api/health', '/srv/ok/state/data', '/opt/operationkit-private.git', 'c'.repeat(40), '/srv/ok/state/home/projects/operationkit'], { detached: true, name: 'ok-dev-ops-loopdeploy-8' }],
     ['src-info', ['src-info', '/opt/operationkit-src', '/opt/operationkit-src/client.conf'], {}],
     ['access-add', ['access-add', '/opt/operationkit-src', '/opt/operationkit-src/client.conf'], {}],
   ]
@@ -70,8 +71,36 @@ describe('host runner argv ↔ docker policy sidecar', () => {
       expect(policy.checkCreate(body, new URLSearchParams(name ? { name } : {}), cfg(false, script), () => null)).toMatch(/HOST_RUNNER="on"/)
     })
   }
+  it('loop-deploy (obj 902598): a bad bare path, a short target, another data folder or a bad / missing checkout path is refused', () => {
+    const base = ['loop-deploy', '/opt/operationkit-src', '/opt/operationkit-src/client.conf', '8', 'https://ai.example.test/api/health', '/srv/ok/state/data', '/opt/operationkit-private.git', 'c'.repeat(40), '/srv/ok/state/home/projects/operationkit']
+    const bad = [
+      base.map((a, i) => (i === 6 ? '/opt/../etc/x.git' : a)),
+      base.map((a, i) => (i === 6 ? '/opt/operationkit-private' : a)),
+      base.map((a, i) => (i === 7 ? 'c'.repeat(12) : a)),
+      base.map((a, i) => (i === 5 ? '/srv/other' : a)),
+      base.slice(0, 7),
+      base.slice(0, 8),
+      base.map((a, i) => (i === 8 ? '/srv/../etc' : a)),
+      base.map((a, i) => (i === 8 ? 'relative/checkout' : a)),
+      [...base, 'extra'],
+    ]
+    for (const args of bad) {
+      const { body, name } = createBodyFromArgv(hostDockerArgs('operationkit-app:local', args, { detached: true, name: 'ok-dev-ops-loopdeploy-8' }, script))
+      expect(policy.checkCreate(body, new URLSearchParams({ name }), cfg(true, script), () => null), args.join(' ')).toMatch(/loop-deploy arguments|argument/)
+    }
+  })
   it('a changed script is refused even when HOST_RUNNER=on', () => {
     const { body } = createBodyFromArgv(hostDockerArgs('operationkit-app:local', ['src-info', '/opt/operationkit-src', '/opt/operationkit-src/client.conf'], {}, script + '\nid'))
     expect(policy.checkCreate(body, new URLSearchParams(), cfg(true, script), () => null)).toMatch(/script is not the one/)
+  })
+})
+
+describe('HOST_RUNNER off is recognised (obj 902635)', () => {
+  it('the sidecar refusal wording maps to host_runner_off; other refusals do not', () => {
+    const why = policy.checkHostRunner({}, {}, { hostRunner: { enabled: false } }) as string
+    expect(isHostRunnerOffRefusal(`docker: Error response from daemon: ${why}.`)).toBe(true)
+    expect(isHostRunnerOffRefusal(policy.checkHostRunner({}, {}, { hostRunner: { enabled: true } }))).toBe(false)
+    expect(isHostRunnerOffRefusal('exit 1')).toBe(false)
+    expect(isHostRunnerOffRefusal(null)).toBe(false)
   })
 })

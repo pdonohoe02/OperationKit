@@ -25,16 +25,22 @@
  * A new install gets work done with no SKILL.md at all — sessions take their
  * procedure from the card, the repo's own docs and Context. Skill files stay as
  * an escape hatch, so `?tab=graph` still opens the same graph.
+ *
+ * obj 902574 added a Usage view inside that tab (`?tab=graph&view=usage`,
+ * SkillUsagePanel): loads per skill, the weekly ignored list and the
+ * correlation-only time/cost comparison. It stays inside the advanced tab so no
+ * other tab sells skills.
  */
 import type { Workspace } from '@operationkit/shared'
 import { SkillGraphTab } from '../SkillGraph'
 import { useSearchParams } from 'react-router-dom'
-import { Card, PageContainer, PageHeader, Tabs, type TabItem } from '../ui'
+import { Card, PageContainer, PageHeader, SegmentedControl, Tabs, type TabItem } from '../ui'
 import { AgentsPage } from '../AgentsPage'
 import { AgentTemplatesPage } from '../AgentTemplatesPage'
 import { SettingsAgents } from '../settings/SettingsAgents'
 import { AGENTS_TABS, type AgentsTab } from '../../lib/routes'
 import { CreateAgentGuide } from './CreateAgentGuide'
+import { SkillUsagePanel } from '../config/SkillUsagePanel'
 
 /** Order is the order of importance: skill files are the advanced, last tab (obj 901765). */
 export const TABS: TabItem[] = [
@@ -48,9 +54,20 @@ export const TABS: TabItem[] = [
 const COPY: Record<AgentsTab, string> = {
   registry: 'Every agent on this install — including built-in and starter-pack agents — and who can use them.',
   assignments: 'Narrow an agent to one workspace, project or user instead of it applying everywhere.',
-  graph: 'Advanced. Skill files are optional: agents work out how to do a task from the card, your project’s docs and Context. Add a skill file only for a rare procedure that must be followed exactly.',
+  graph: 'Advanced. Skill files are optional: agents work out how to do a task from the card, your project’s docs and Context. Add a skill file only for a rare procedure that must be followed exactly. Usage shows which skills get loaded and which are ignored.',
   board: 'Which agent and tool files a project’s cards actually run on.',
   templates: 'Add a starter agent, or import and export agent files.',
+}
+
+/** The two views of the Skills (advanced) tab: the graph, and how much each skill is used (obj 902574). */
+export const SKILL_VIEWS: TabItem[] = [
+  { key: 'graph', label: 'Graph' },
+  { key: 'usage', label: 'Usage' },
+]
+export type SkillView = 'graph' | 'usage'
+/** `?tab=graph&view=usage` opens the Usage view; anything else is the graph. */
+export function resolveSkillView(params: URLSearchParams): SkillView {
+  return params.get('view') === 'usage' ? 'usage' : 'graph'
 }
 
 /** Resolve the active tab. Old `/agents?project=…` links meant the board-layer view. */
@@ -63,6 +80,7 @@ export function resolveAgentsTab(params: URLSearchParams): AgentsTab {
 export function AgentsHub({ workspace }: { workspace: Workspace }) {
   const [params, setParams] = useSearchParams()
   const tab = resolveAgentsTab(params)
+  const skillView = resolveSkillView(params)
 
   const select = (next: string) => {
     // Each tab owns its own query params; switching starts that tab clean.
@@ -78,9 +96,21 @@ export function AgentsHub({ workspace }: { workspace: Workspace }) {
         {tab === 'registry' && <SettingsAgents showSetupPrompt={false} view="roster" />}
         {tab === 'assignments' && <SettingsAgents showSetupPrompt={false} view="assignments" />}
         {tab === 'graph' && (
-          <Card inset className="h-[70vh] overflow-hidden">
-            <SkillGraphTab />
-          </Card>
+          <div className="space-y-4">
+            <SegmentedControl
+              label="Skills view"
+              items={SKILL_VIEWS}
+              value={skillView}
+              onChange={v => setParams(v === 'usage' ? { tab: 'graph', view: 'usage' } : { tab: 'graph' }, { replace: true })}
+            />
+            {skillView === 'usage' ? (
+              <SkillUsagePanel workspace={workspace} />
+            ) : (
+              <Card inset className="h-[70vh] overflow-hidden">
+                <SkillGraphTab />
+              </Card>
+            )}
+          </div>
         )}
         {tab === 'board' && <AgentsPage workspace={workspace} embedded />}
         {tab === 'templates' && <AgentTemplatesPage embedded />}

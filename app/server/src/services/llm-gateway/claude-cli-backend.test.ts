@@ -120,6 +120,16 @@ describe('stream-json parsing', () => {
     expect(s.rateLimited).toBeNull()
   })
 
+  it('records the served model and CLI version from events it already reads (obj 902573)', () => {
+    const s = st()
+    applyStreamLine(JSON.stringify({ type: 'system', subtype: 'init', model: 'claude-test-alias', claude_code_version: '9.9.9' }), s, 0)
+    expect(s.servedModel).toBe('claude-test-alias')
+    expect(s.cliVersion).toBe('9.9.9')
+    applyStreamLine(JSON.stringify({ type: 'stream_event', event: { type: 'message_start', message: { model: 'claude-test-alias-20990101' } } }), s, 0)
+    expect(s.servedModel).toBe('claude-test-alias-20990101')
+    expect(s.text).toBe('')
+  })
+
   it('never streams the CLI\'s synthetic error text as content', () => {
     const s = st()
     const deltas: string[] = []

@@ -44,6 +44,7 @@
 import type Database from 'better-sqlite3'
 import {
   DENY_CHOICE,
+  HELD_FOR_GROUP_PREFIX,
   chosenLabel,
   optionChatActions,
   optionFor,
@@ -56,7 +57,7 @@ import {
 } from '@operationkit/shared'
 import type { MessageSender } from '../lib/message-provenance.js'
 import { isLockedStatus, runMachineStatusUpdate } from '../lib/status-lock.js'
-import { setOutcome } from './decisions.js'
+import { getDecision, setOutcome } from './decisions.js'
 import { appendLoopEvent } from './loops/events.js'
 
 export interface ApplyDeps {
@@ -89,7 +90,17 @@ export interface ApplyDeps {
    * Returns the bot's display name, or null when it could not be handed over
    * (the outcome is then `recorded`).
    */
-  deliverToLoop?: (db: Database.Database, decision: DecisionView, loop: ApplyLoop) => { name: string } | null
+  deliverToLoop?: (db: Database.Database, decision: DecisionView, loop: ApplyLoop, opts?: LoopDeliveryOpts) => { name: string } | null
+}
+
+/**
+ * obj 902656 — batching: the answers to several questions on ONE loop reach its
+ * owner bot together. `wake: false` hands an answer over without its own wake;
+ * `together` lists every decision id the single wake carries.
+ */
+export interface LoopDeliveryOpts {
+  wake?: boolean
+  together?: number[]
 }
 
 /** The loop columns the apply path reads (obj 902219). */
@@ -202,7 +213,10 @@ export function applyDecision(
     } catch (err) {
       console.warn(`[decisions] could not post decision ${decision.id} to its bot's chat:`, err instanceof Error ? err.message : String(err))
     }
-    if (to) return finish('to_chat', null, to.name, action)
+    if (to) {
+      try { clearDecisionBlocker(db, objective.id) } catch { /* best effort */ }
+      return finish('to_chat', null, to.name, action)
+    }
   }
 
   const text = decisionFollowUpText({ decisionId: decision.id, briefing: decision.briefing, chosen, note: decision.decision_note })
@@ -240,6 +254,7 @@ export function applyDecision(
       deps.recordInJsonl(sessionId, text, p.sender, true)
       deps.enqueue(db, fresh.id, sessionId, text, p.sender)
       try { liftDecisionHold(db, fresh.id, decision, chosen) } catch { /* best effort */ }
+      try { clearDecisionBlocker(db, fresh.id) } catch { /* best effort */ }
       return finish('queued')
     } catch (err) {
       return finish('failed', err instanceof Error ? err.message : String(err))
@@ -255,6 +270,9 @@ export function applyDecision(
   }
   // obj 901277: the card was waiting for THIS answer; it has it now and is starting.
   try { liftDecisionHold(db, fresh.id, decision, chosen) } catch { /* best effort: never block the restart */ }
+  // obj 902783: answering a decision unblocks the card — clear stale blocker/stall flags
+  // so loop card_counts.needs_you and bot-status do not keep reporting needs_you: 1 after answer.
+  try { clearDecisionBlocker(db, fresh.id) } catch { /* best effort: never block the restart */ }
   const working = loadObjective(db, fresh.id) as Objective
   deps.broadcast(working)
   const result = finish(reopened ? 'reopened' : 'sent')
@@ -301,13 +319,42 @@ function applyLoopOnly(
   }
   const loop = loadLoop(db, decision.loop_id)
   if (!loop || (loop.state !== 'open' && loop.state !== 'review') || !deps.deliverToLoop) return finish('recorded')
+  // obj 902656: while other questions on this loop still wait for the person,
+  // hold this answer so the owner bot gets them all in one go.
+  const stillOpen = openLoopOnlyIds(db, loop.id, decision.id)
+  if (stillOpen.length && !p.reopen) {
+    const text = `${HELD_FOR_GROUP_PREFIX} the ${stillOpen.length} other question${stillOpen.length === 1 ? '' : 's'} on loop L-${loop.id} once you answer ${stillOpen.length === 1 ? 'it' : 'them'}. You chose: ${chosenLabel(decision.briefing, decision.chosen, decision.decision_note) ?? decision.chosen}.`
+    const updated = setOutcome(db, decision.id, 'recorded', text)
+    return { outcome: 'recorded', outcome_text: text, decision: updated, objective: null }
+  }
+  const held = heldLoopAnswers(db, loop.id, decision.id)
   let to: { name: string } | null = null
   try {
-    to = deps.deliverToLoop(db, decision, loop)
+    for (const h of held) deps.deliverToLoop(db, h, loop, { wake: false })
+    to = deps.deliverToLoop(db, decision, loop, held.length ? { together: [...held.map(h => h.id), decision.id] } : undefined)
   } catch (err) {
     console.warn(`[decisions] could not deliver decision ${decision.id} to loop ${loop.id}:`, err instanceof Error ? err.message : String(err))
   }
+  if (to) {
+    for (const h of held) {
+      const t = decisionOutcomeText({ objectiveId: null, loopId: loop.id, briefing: h.briefing, chosen: h.chosen as string, outcome: 'delivered', note: h.decision_note, bot: to.name })
+      setOutcome(db, h.id, 'delivered', `${t} (sent together with decision${held.length ? 's' : ''} ${[...held.map(x => `#${x.id}`), `#${decision.id}`].join(', ')})`)
+    }
+  }
   return to ? finish('delivered', null, to.name) : finish('recorded')
+}
+
+/** obj 902656: other loop-only questions on this loop still waiting for the person. */
+function openLoopOnlyIds(db: Database.Database, loopId: number, exceptId: number): number[] {
+  return (db.prepare("SELECT id FROM decisions WHERE loop_id = ? AND objective_id IS NULL AND state = 'open' AND incomplete = 0 AND id != ?").all(loopId, exceptId) as { id: number }[]).map(r => r.id)
+}
+
+/** obj 902656: answers on this loop held back for the rest of the group. */
+function heldLoopAnswers(db: Database.Database, loopId: number, exceptId: number): DecisionView[] {
+  const ids = (db
+    .prepare("SELECT id FROM decisions WHERE loop_id = ? AND objective_id IS NULL AND state = 'decided' AND outcome = 'recorded' AND delivered_to IS NULL AND outcome_text LIKE ? AND id != ? ORDER BY id")
+    .all(loopId, `${HELD_FOR_GROUP_PREFIX}%`, exceptId) as { id: number }[]).map(r => r.id)
+  return ids.map(id => getDecision(db, id)).filter((d): d is DecisionView => !!d)
 }
 
 // ── the hold that waited for this answer (obj 901277) ──
@@ -375,4 +422,32 @@ function liftDecisionHold(db: Database.Database, objectiveId: number, decision: 
       JSON.stringify({ kind: 'decision_hold_lifted', decision_id: decision.id, previous_queue_hold: row.queue_hold }),
     )
   } catch { /* activity_log is a record, not a gate */ }
+}
+
+/**
+ * obj 902783: when a person answers a decision on a card and the card resumes
+ * (or moves back to chat), clear stale `has_blockers` / `stalled_at` flags that
+ * were set before the decision was answered so loop card counts and bot-status
+ * badges do not stay stuck on `needs_you: 1` with `open_decisions: 0`.
+ */
+function clearDecisionBlocker(db: Database.Database, objectiveId: number): void {
+  const cols = new Set(
+    (db.prepare('PRAGMA table_info(objectives)').all() as Array<{ name: string }>).map(c => c.name),
+  )
+  const sets: string[] = []
+  const conds: string[] = []
+  if (cols.has('has_blockers')) {
+    sets.push('has_blockers = 0')
+    conds.push('COALESCE(has_blockers, 0) != 0')
+  }
+  if (cols.has('stalled_at')) {
+    sets.push('stalled_at = NULL')
+    conds.push('stalled_at IS NOT NULL')
+  }
+  if (cols.has('stall_reason')) {
+    sets.push('stall_reason = NULL')
+  }
+  if (sets.length === 0 || conds.length === 0) return
+  if (cols.has('updated_at')) sets.push("updated_at = datetime('now')")
+  db.prepare(`UPDATE objectives SET ${sets.join(', ')} WHERE id = ? AND (${conds.join(' OR ')})`).run(objectiveId)
 }

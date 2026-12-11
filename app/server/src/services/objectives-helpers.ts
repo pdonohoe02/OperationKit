@@ -12,6 +12,7 @@ import { resolveAvailable } from './resource-assignments.js'
 import { DEFAULT_AGENT_CONTEXT, cardOwner, type NeedsSecretItem, type Objective } from '@operationkit/shared'
 import { listBots, registryKey, type BotDefinition } from './bots/bot-registry.js'
 import { clearInstalledChatBotCache, installedChatBots } from './bots/card-owner.js'
+import { openAnswerableDecisionIdsByCard } from './decisions.js'
 
 /**
  * Lightweight card projection for the board LIST (obj 700512). This is EVERY
@@ -265,7 +266,11 @@ export function resolveBotOwner(row: Pick<Objective, 'owner_bot' | 'agent_contex
   return chat ? { id: chat.name, name: chat.name, external: false } : null
 }
 
-export function mapObjective(row: Objective, userMap?: Map<number, string>): Objective {
+export function mapObjective(
+  row: Objective,
+  userMap?: Map<number, string>,
+  opts?: { openDecisionIds?: ReadonlySet<number> },
+): Objective {
   const r = row as unknown as Record<string, unknown>
   let acceptance: unknown = null
   const raw = r.acceptance_criteria
@@ -314,6 +319,15 @@ export function mapObjective(row: Objective, userMap?: Map<number, string>): Obj
     created_by_username: createdBy,
     current_owner: currentOwner,
     needs_secret: parseNeedsSecret(r.needs_secret),
+    has_open_decision: opts?.openDecisionIds
+      ? opts.openDecisionIds.has(row.id)
+      : (() => {
+          try {
+            return openAnswerableDecisionIdsByCard(getDb(), [row.id]).has(row.id)
+          } catch {
+            return false
+          }
+        })(),
     has_blockers: !!r.has_blockers,
     create_pr: !!r.create_pr,
     delegate_mode: !!r.delegate_mode,

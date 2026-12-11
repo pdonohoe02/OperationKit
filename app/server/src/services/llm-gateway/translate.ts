@@ -317,21 +317,29 @@ function findEnvelope(text: string): { triggerStart: number; body: string } | nu
 
 /** Parse a complete model reply into OpenAI message content + tool_calls. */
 export function parseAssistantOutput(text: string, toolNames: string[]): ParsedOutput {
-  if (toolNames.length === 0) return { content: text, toolCalls: [] }
-
   const envelope = findEnvelope(text)
   if (envelope) {
-    const calls = parseToolCallsJson(envelope.body, toolNames)
-    if (calls) {
-      const before = text.slice(0, envelope.triggerStart).trim()
-      return { content: before || null, toolCalls: calls }
-    }
+    // toolNames can be empty when this call offered no tools at all (e.g. the
+    // step-limit summary turn, or a tool-less Q&A/About completion) — the
+    // model can still hallucinate the <tool_calls> protocol from earlier turns
+    // in its context. Either way, a malformed envelope, or one naming a
+    // call that is not on the allowed list, never parses into a real call.
+    const calls = toolNames.length ? parseToolCallsJson(envelope.body, toolNames) : null
+    const before = text.slice(0, envelope.triggerStart).trim()
+    if (calls) return { content: before || null, toolCalls: calls }
+    // A tool-call envelope was found but it did not parse into a real tool
+    // call (bad JSON, an unknown/disallowed name, or no tools offered this
+    // turn at all). Never surface the raw <tool_calls> markup to a person —
+    // drop it and keep only whatever real prose came before it (obj 902787).
+    return { content: before || null, toolCalls: [] }
   }
 
-  // No envelope tag found (or it didn't parse) — the model may have skipped
-  // the envelope entirely and replied with a bare JSON tool call. Only treat
-  // the WHOLE reply as a bare call (no prefix/suffix text tolerated here,
-  // unlike the tagged case above) so ordinary prose is never misread as JSON.
+  if (toolNames.length === 0) return { content: text, toolCalls: [] }
+
+  // No envelope tag found — the model may have skipped the envelope entirely
+  // and replied with a bare JSON tool call. Only treat the WHOLE reply as a
+  // bare call (no prefix/suffix text tolerated here, unlike the tagged case
+  // above) so ordinary prose is never misread as JSON.
   const bareCalls = parseToolCallsJson(text, toolNames)
   if (bareCalls) return { content: null, toolCalls: bareCalls }
 
@@ -371,7 +379,10 @@ export class ToolEnvelopeStreamer {
       this.toolBuf += delta
       return ''
     }
-    if (this.toolNames.length === 0) return delta
+    // No early return for toolNames.length === 0: even with no tools offered
+    // this turn, the model can hallucinate the <tool_calls> envelope from
+    // earlier context, and it must be caught and stripped the same way (obj
+    // 902787) rather than streamed straight through.
     this.pending += delta
 
     const m = this.pending.match(ENVELOPE_TRIGGER_RE)
@@ -408,8 +419,12 @@ export class ToolEnvelopeStreamer {
     }
     const close = this.toolBuf.indexOf(TOOL_CALLS_CLOSE)
     const body = close >= 0 ? this.toolBuf.slice(0, close) : this.toolBuf
-    const calls = parseToolCallsJson(body, this.toolNames)
-    if (!calls) return { text: this.triggerText + this.toolBuf, toolCalls: [] }
+    const calls = this.toolNames.length ? parseToolCallsJson(body, this.toolNames) : null
+    // A failed parse never surfaces the raw envelope text (obj 902787): the
+    // "before" text was already streamed out before buffering started, so
+    // dropping the buffered tag + body here is enough — there is nothing left
+    // worth showing for a tool call that did not resolve into a real one.
+    if (!calls) return { text: '', toolCalls: [] }
     return { text: '', toolCalls: calls }
   }
 }

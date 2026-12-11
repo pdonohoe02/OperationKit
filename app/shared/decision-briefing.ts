@@ -1,4 +1,7 @@
 import { clip } from './text.js'
+import { accessWordingErrors } from './decision-access.js'
+import { normalizeSecretEntry, type SecretEntryField, type SecretEntryKind } from './secret-entry.js'
+import { SECRET_REQUEST_SCOPES, type SecretRequestScope } from './types-core.js'
 
 /**
  * Decision briefings (obj 901059).
@@ -20,6 +23,7 @@ import { clip } from './text.js'
  * Nothing here talks to a database or the network.
  */
 
+
 export const DECISION_STATES = ['open', 'decided', 'withdrawn'] as const
 export type DecisionState = (typeof DECISION_STATES)[number]
 
@@ -40,6 +44,7 @@ export const DECISION_OUTCOMES = [
   'to_chat', //         the option needs a chat-only tool (deploy / merge): the choice went to the bot's chat, where the person types the word to run it (obj 901453)
   'recorded', //        nothing to restart (no worker session) — the choice is recorded for the bot
   'failed', //          recorded, but the restart failed
+  'waiting_access', //  the option needs access (e.g. Gmail read) that is not connected yet: the card resumes by itself once it is (obj 902654)
 ] as const
 export type DecisionOutcome = (typeof DECISION_OUTCOMES)[number]
 
@@ -68,6 +73,8 @@ export const DECISION_LIMITS = {
   questionBodyMax: 1000,
   /** A free-text answer (OWN_ANSWER_CHOICE). */
   ownAnswerMax: 2000,
+  /** Plain-language retrieval instructions for a decision's required secret (obj 902688). */
+  secretInstructionsMax: 500,
 } as const
 
 export interface DecisionOption {
@@ -86,6 +93,45 @@ export interface DecisionBriefing {
   options: DecisionOption[]
   recommended: string
   recommended_why: string
+}
+
+/**
+ * Optional secret a decision needs from the person (obj 902688).
+ * Supplied by whichever bot/worker raised the decision, or derived from the
+ * card's pending `objectives.needs_secret`. Never holds a secret value.
+ */
+export interface DecisionSecretNeed {
+  /** UPPER_SNAKE store name, e.g. GROK_SESSION_COOKIE. */
+  name: string
+  /** Short heading for the inline form, e.g. "Grok session cookie". Defaults to `name`. */
+  label: string
+  /** Plain-language instructions on where to find / gather the credential. */
+  instructions: string
+  /** Suggested store bucket ('workspace' | 'global' | 'workspace_user'). */
+  scope: SecretRequestScope
+  /** 'token' = one masked field; 'login' = multi-field form. */
+  kind: SecretEntryKind
+  /** Fields the inline form renders. */
+  fields: SecretEntryField[]
+}
+
+/**
+ * Browser view of one required secret on a decision (obj 902688).
+ * Metadata only — NEVER carries a secret value.
+ */
+export interface DecisionSecretNeedView extends DecisionSecretNeed {
+  /** 'decision' = supplied on the decision itself; 'card' = pending on objectives.needs_secret. */
+  source: 'decision' | 'card'
+  /** Store names written by this form (e.g. ['GROK_SESSION_COOKIE']). */
+  store_names: string[]
+  /** Store names that already hold a value in the suggested scope (→ button says Replace). */
+  existing: string[]
+  /** True once saved from this decision's inline form. */
+  saved?: boolean
+  /** Masked tail after saving (`••••abcd`), never more. */
+  tail?: string | null
+  /** Store scope label where it was saved (e.g. "workspace:operationkit"). */
+  saved_scope?: string | null
 }
 
 export type DecisionThreadRole = 'human' | 'bot' | 'system'
@@ -140,6 +186,12 @@ export interface DecisionView {
   can_reopen?: boolean
   /** obj 901151: the bot (chat slug) a choice on a finished card was delivered to, if any. */
   delivered_to?: string | null
+  /**
+   * obj 902688: required secret(s) for this decision (from `decisions.secret_request`
+   * and/or the card's pending `objectives.needs_secret`). Absent when the decision
+   * does not require any secret. Never carries a secret value.
+   */
+  secret_needs?: DecisionSecretNeedView[]
   thread: DecisionThreadMessage[]
   created_at: string
   updated_at: string
@@ -225,6 +277,9 @@ export function validateDecisionBriefing(input: DecisionBriefingInput | null | u
     if (!next) errors.push(`${n}${label ? ` ("${label}")` : ''}: next is required (what happens if this is chosen)`)
     options.push({ key, label, pros, cons, next })
   })
+  // obj 902654: an option about access must name the service, so the person
+  // gets a Connect button instead of "once access is on the card".
+  errors.push(...accessWordingErrors(options))
 
   let recommended = str(raw.recommended)
   if (recommended) {
@@ -244,6 +299,55 @@ export function validateDecisionBriefing(input: DecisionBriefingInput | null | u
   const words = briefingWordCount(briefing)
   const flags = words > DECISION_LIMITS.softWordLimit ? ['long'] : []
   return { ok: true, briefing, flags, words }
+}
+
+/**
+ * Validate an optional `secret_request` attached to a decision (obj 902688).
+ * Pure: shared by POST /api/decisions and the chat `raise_decision` tool.
+ * Refuses any payload that tries to include a value.
+ */
+export function validateDecisionSecretRequest(
+  raw: unknown,
+): { ok: true; need: DecisionSecretNeed } | { ok: false; error: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, error: 'secret_request must be an object with {name, instructions, label?, scope?, kind?, fields?}' }
+  }
+  const obj = raw as Record<string, unknown>
+  if ('value' in obj || 'values' in obj) {
+    return { ok: false, error: 'secret_request never takes a value; the person types it into the masked form on the decision' }
+  }
+  const entry = normalizeSecretEntry(obj)
+  if ('error' in entry) return { ok: false, error: `secret_request: ${entry.error}` }
+  const rawInstructions =
+    typeof obj.instructions === 'string' && obj.instructions.trim()
+      ? obj.instructions
+      : typeof obj.description === 'string' && obj.description.trim()
+        ? obj.description
+        : typeof obj.reason === 'string' && obj.reason.trim()
+          ? obj.reason
+          : ''
+  const instructions = clip(rawInstructions.replace(/\s+/g, ' ').trim(), DECISION_LIMITS.secretInstructionsMax)
+  if (!instructions) {
+    return { ok: false, error: `secret_request for ${entry.name}: instructions is required (plain-language steps on where to find or get this credential)` }
+  }
+  let scope: SecretRequestScope = 'workspace'
+  if (obj.scope !== undefined && obj.scope !== null && obj.scope !== '') {
+    if (typeof obj.scope !== 'string' || !(SECRET_REQUEST_SCOPES as string[]).includes(obj.scope)) {
+      return { ok: false, error: `secret_request for ${entry.name}: scope must be one of: ${SECRET_REQUEST_SCOPES.join(', ')}` }
+    }
+    scope = obj.scope as SecretRequestScope
+  }
+  return {
+    ok: true,
+    need: {
+      name: entry.name,
+      label: entry.label,
+      instructions,
+      scope,
+      kind: entry.kind,
+      fields: entry.fields,
+    },
+  }
 }
 
 /** The option a choice names, or null (deny / unknown). */
@@ -317,6 +421,8 @@ export function decisionOutcomeText(p: {
       return `${lead} Recorded on ${card}; there is no worker to restart, so the bot picks it up from here. ${next}`.trim()
     case 'failed':
       return `${lead} Your choice is recorded, but ${card} could not be restarted${p.error ? `: ${p.error}` : ''}.`
+    case 'waiting_access':
+      return `${lead} It needs access that is not connected yet: use the Connect button on this decision. ${cap(card)} resumes by itself once it is connected.`
   }
 }
 

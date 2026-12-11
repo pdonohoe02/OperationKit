@@ -62,7 +62,9 @@ describe('Layout — phone "Jump to page or card"', () => {
     expect(jumpRow(menu)).toBeUndefined()
   })
 
-  it('the palette reaches Full Auto, usage and Agents (also by its old name "bots") by name', () => {
+  it('the palette reaches Setup, Full Auto, usage and Agents (also by its old name "bots") by name', () => {
+    expect(palette.labels).toContain('Setup')
+    expect(palette.keywords['Setup']).toEqual(expect.arrayContaining(['onboarding', 'checklist']))
     expect(palette.labels).toContain('Full Auto')
     expect(palette.keywords['System']).toEqual(expect.arrayContaining(['usage']))
     // obj 902547: the Running work strip left the Agents page, so "running work" no longer points there.

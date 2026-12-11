@@ -68,7 +68,7 @@ function mount(path = '/chat') {
   return import('./AgentChatPage').then(({ AgentChatPage }) => {
     root.render(
       <MemoryRouter initialEntries={[path]}>
-        {mountWithBadge && <NeedsYouBadge />}
+        {mountWithBadge && <NeedsYouBadge workspace="ws" />}
         <Routes>
           <Route path="/chat" element={<AgentChatPage workspace="ws" />} />
           <Route path="/chat/:slug" element={<AgentChatPage workspace="ws" />} />
@@ -167,7 +167,7 @@ beforeEach(() => {
       return json({ section: sb.sections.find(s => s.id === id), ...sb })
     }
     if (url === '/api/agent-chat/sidebar') return json(sb)
-    if (url === '/api/decisions/queue/count') return json(needsCount)
+    if (url === '/api/decisions/queue/count' || url.startsWith('/api/decisions/queue/count?')) return json(needsCount)
     if (url.startsWith('/api/agent-chat/bot-status')) {
       // Card-based counts that DISAGREE with the decisions on purpose: the rows must follow the decisions.
       const entry = (slug: string, needs: number) => ({ slug, state: needs ? 'waiting' : 'idle', line: needs ? `${needs} need you` : 'Idle', focus_id: null, counts: { running: 0, review: 0, queued: 0, done: 0, needs_you: needs } })

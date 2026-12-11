@@ -89,7 +89,6 @@ function useAgentDetail(slug: string, onLoaded?: (a: ChatAgentInfo) => void) {
 const GENERIC_HOW_TO =
   'Write to this agent the way you would message a colleague. It keeps one ongoing conversation with you, so you can pick up where you left off.\n\n' +
   '- Be specific about what you want and what "done" looks like.\n' +
-  '- Use + Side thread for a separate topic; it runs alongside this conversation.\n' +
   '- Never paste a password or API key. Store it in Settings → Secrets and refer to it by name.'
 
 type Block = { kind: 'p'; text: string } | { kind: 'ul'; items: string[] }

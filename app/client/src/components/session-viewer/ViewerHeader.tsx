@@ -206,8 +206,11 @@ export function ViewerHeader({
       </div>
         <div className="flex shrink-0 items-center gap-1.5">
           {/* Action buttons stay inline on desktop; on mobile they drop to
-              the full-width row below so they don't crowd the title. */}
-          <div className="hidden flex-wrap items-center justify-end gap-1.5 sm:flex">
+              the full-width row below so they don't crowd the title.
+              obj 902678: "desktop" is from `lg` now. Between 640 and 1023px (an
+              unfolded foldable, a tablet upright) the inline buttons left the
+              title about 190px: "Bots do routi…". */}
+          <div className="hidden flex-wrap items-center justify-end gap-1.5 lg:flex">
             {actionButtons}
           </div>
           {/* Fullscreen ↔ half-screen toggle. Desktop: half-width drawer ↔ full-width.
@@ -230,8 +233,8 @@ export function ViewerHeader({
           </IconButton>
         </div>
       </div>
-      {/* Mobile-only action row — full width, wraps cleanly under the title. */}
-      <div className="mt-3 flex flex-wrap items-center gap-1.5 sm:hidden">
+      {/* Action row below `lg` — full width, wraps cleanly under the title. */}
+      <div className="mt-3 flex flex-wrap items-center gap-1.5 lg:hidden">
         {actionButtons}
       </div>
     </div>

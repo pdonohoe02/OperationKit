@@ -23,12 +23,16 @@ import {
   startSession,
   stopSession,
   sendFollowUp,
+  sendFollowUpHeld,
+  FollowUpQueuedError,
   getSessionOutput,
   reopenObjective,
   stopPlannerSession,
   BranchLeaseConflictError,
   SessionLeaseConflictError,
 } from '../services/session-manager.js'
+import { enqueueFollowUp, recoverSeatBusyFollowUp } from '../services/followup-queue.js'
+import { noteDiskWaitingCard } from '../services/host-disk-cleanup.js'
 import { workingStartAction, marksPriorSessionFailed } from '../lib/working-start.js'
 import { recordReopenFalsePass } from '../services/false-pass.js'
 import { logObjectiveAudit, checkHumanTerminalReactivation } from '../services/objective-audit.js'
@@ -38,6 +42,8 @@ import { releaseBranchLeasesForObjective } from '../services/branch-lease.js'
 import { listObjectivePRs } from '../services/objective-prs.js'
 import { enqueuePreviewTeardown, kickHostDrain } from '../services/preview-spool.js'
 import { mustRouteToHumanReview } from '../lib/human-tracked.js'
+import { decideReadOnlyAutoClose, recordReadOnlyAutoClose, type ReadOnlyAutoCloseDecision } from '../services/readonly-auto-close.js'
+import { hostReadOnlyAutoCloseDeps } from '../services/readonly-auto-close-host.js'
 import { cleanupOrphanedChildrenOnParentTerminal } from '../lib/cleanup-orphaned-children.js'
 import { scheduleObjectiveWorktreeReap } from '../services/worktree-reaper.js'
 import { PROJECTS_DIR } from '../config.js'
@@ -78,6 +84,7 @@ import {
 } from '../middleware/internal-board-auth.js'
 import { isLockedStatus, runMachineStatusUpdate } from '../lib/status-lock.js'
 import { diskAction, diskBlockReason, readHostDisk } from '../lib/host-disk.js'
+import { readDiskUsageHint } from '../lib/host-disk-usage.js'
 import { resolveFollowUpSessionId } from '../services/objective-sessions.js'
 import { noteStartReason } from '../services/session-start-reasons.js'
 import { findRunningTwinForStart, recordDedupe, duplicateStartConflictBody, duplicateGuardWindowHours } from '../lib/objective-dedupe.js'
@@ -536,7 +543,19 @@ router.patch('/objectives/:id/status', withSandboxCardGuard(async (req, res) => 
       // (routine_id) keep existing behavior so delegators can still accept children.
       // We redirect (HTTP 200) rather than 4xx-refuse so automated callers don't
       // error-loop. See 2026-06-21-stop-auto-done-human-tracked-objectives.md.
-      if (mustRouteToHumanReview(existing)) {
+      // obj 902832 (L-27 C3 option A): a finished read-only card with no pull
+      // request, linked to a loop, may be closed here (it would have closed
+      // itself at worker end). Only from `review`; everything else is redirected
+      // as before. Fail closed: "cannot tell" is a redirect.
+      let readOnlyClose: ReadOnlyAutoCloseDecision = { close: false, reason: 'not checked' }
+      if (existing.status === 'review' && mustRouteToHumanReview(existing)) {
+        try {
+          readOnlyClose = decideReadOnlyAutoClose(db, existing, hostReadOnlyAutoCloseDeps)
+        } catch (err) {
+          console.warn('[internal] read-only auto-close check failed:', (err as Error).message)
+        }
+      }
+      if (mustRouteToHumanReview(existing) && !readOnlyClose.close) {
         console.warn(
           `[internal] Redirected auto-done → review for human-tracked objective ${existing.id} ` +
           `("${existing.title}"). caller=${req.ip || 'unknown'} ua="${req.get('user-agent') || 'unknown'}"`
@@ -601,6 +620,10 @@ router.patch('/objectives/:id/status', withSandboxCardGuard(async (req, res) => 
         await stopSession(existing.session_id)
       }
       db.prepare("UPDATE objectives SET status = ?, session_id = NULL, updated_at = datetime('now') WHERE id = ?").run(status, req.params.id)
+      if (readOnlyClose.close) {
+        // The status audit row is written below with the rest of this route's moves.
+        recordReadOnlyAutoClose(db, existing, readOnlyClose, { fromStatus: existing.status, pathway: 'internal-patch-readonly-auto-close', audit: false })
+      }
 
       // Release branch lease on done (obj 994) + non-PR identity lease (obj 1075).
       releaseBranchLeasesForObjective(db, Number(req.params.id))
@@ -839,7 +862,22 @@ router.post('/objectives/:id/message', withSandboxCardGuard((req, res) => {
   }
   const disk = readHostDisk()
   if (disk && diskAction(disk) === 'block') {
-    res.status(507).json({ error: diskBlockReason(disk), skipped: true, reason: 'disk_full' })
+    // obj 902830: the card WAITS for disk instead of failing. The message is kept
+    // as a note for its next start, and the host-disk tick starts it again on its
+    // own once space is back. The caller must not raise a decision for this: the
+    // server keeps ONE Needs-you decision for the disk (services/host-disk-cleanup.ts).
+    try {
+      enqueueFollowUp(db, objective.id, existingSessionId || '', message, relaySender(fromId, identity === 'session_token' ? 'session_token' : 'self_declared'))
+      noteDiskWaitingCard(db, objective.id)
+    } catch (err) {
+      console.warn('[internal] disk_full: could not park message for #%s: %s', objective.id, (err as Error).message)
+      res.status(507).json({ error: diskBlockReason(disk, readDiskUsageHint()), skipped: true, reason: 'disk_full' })
+      return
+    }
+    res.status(202).json({
+      status: objective.status, skipped: true, reason: 'disk_full', delivery: 'waiting_for_disk',
+      note: `${diskBlockReason(disk, readDiskUsageHint())} The message is kept and the card restarts on its own once disk space is back. Do not raise a decision about it: the server has ONE disk decision for the person.`,
+    })
     return
   }
   const guarded = checkHumanTerminalReactivation(db, objective, 'internal-message-flip')
@@ -848,12 +886,16 @@ router.post('/objectives/:id/message', withSandboxCardGuard((req, res) => {
     return
   }
 
+  const sender = relaySender(fromId, identity === 'session_token' ? 'session_token' : 'self_declared')
   try {
     noteStartReason(objective.id, message.trimStart().startsWith('[child-complete]') ? 'delegator_wake' : 'follow_up', fromId !== null ? `obj:${fromId}` : 'internal-api')
     // obj 718944: a localhost relay is never the owner, whatever the text says.
-    const newSessionId = sendFollowUp(existingSessionId, message, objective, {
-      sender: relaySender(fromId, identity === 'session_token' ? 'session_token' : 'self_declared'),
-    })
+    // obj 902752: holdPollerForRespawn covers the gap between this call and the
+    // respawn actually showing up live, same as objectives-output.ts's deferred
+    // spawn — otherwise the poller can read a liveness snapshot taken before
+    // this respawn, decide the session died, and race handleSessionDeath's
+    // cleanupJailHome against the very spawn this call just made.
+    const newSessionId = sendFollowUpHeld(existingSessionId, message, objective, { sender })
     runMachineStatusUpdate(
       db,
       "UPDATE objectives SET status = 'working', session_id = ?, updated_at = datetime('now') WHERE id = ?",
@@ -878,6 +920,19 @@ router.post('/objectives/:id/message', withSandboxCardGuard((req, res) => {
     broadcast({ type: 'objective_updated', payload: updated })
     res.json(updated)
   } catch (err) {
+    if (err instanceof FollowUpQueuedError) {
+      // obj 902752 — every seat of this engine is busy (e.g. an exclusive
+      // `cli_login` seat like Antigravity/Codex already in use). Nothing
+      // spawned: recoverSeatBusyFollowUp parks the message instead of losing
+      // it, and moves the card off `working` so the account-router's later
+      // queue-drain PATCH is a real fresh_start instead of a no-op. See its
+      // doc comment in followup-queue.ts for why.
+      recoverSeatBusyFollowUp(db, objective, err.sessionId, message, sender)
+      const updated = db.prepare('SELECT * FROM objectives WHERE id = ?').get(req.params.id) as Objective
+      broadcast({ type: 'objective_updated', payload: updated })
+      res.json({ ...updated, delivery: 'queued_seat_busy', woken: false, note: err.message })
+      return
+    }
     console.error('[internal] message → sendFollowUp failed for %s:', req.params.id, err)
     res.status(500).json({ error: err instanceof Error ? err.message : 'Failed to send message' })
   }
@@ -1009,9 +1064,13 @@ router.post('/objectives/:id/job-disposition', withSandboxCardGuard((req, res) =
     const open = openDecisionForCard(db, objective.id)
     if (open) withdrawDecision(db, open.id, 'the job later finished as complete')
   }
+  // obj 902656: an ask the raise gate settled (not a person call, already
+  // answered, saved answer, over the cap) does not leave the job waiting on a
+  // person: the job finishes as complete with the default on its card line.
+  const settled = raised?.ok && raised.policy && raised.policy.action !== 'merged'
   db.prepare(
     "UPDATE objectives SET job_disposition = ?, job_review_note = ?, updated_at = datetime('now') WHERE id = ?"
-  ).run(disposition, reviewNote, req.params.id)
+  ).run(settled ? 'complete' : disposition, settled && raised?.ok && raised.policy ? `${reviewNote ? `${reviewNote}\n` : ''}${raised.policy.text}`.slice(0, 2000) : reviewNote, req.params.id)
 
   const updated = db.prepare('SELECT * FROM objectives WHERE id = ?').get(req.params.id) as Objective
   broadcast({ type: 'objective_updated', payload: updated })
@@ -1019,6 +1078,10 @@ router.post('/objectives/:id/job-disposition', withSandboxCardGuard((req, res) =
   // and must show ai: fail and BLOCKED. The note is re-checked after the reply (one
   // `gh pr view` per PR it names) so the worker's curl never waits on GitHub.
   if (reviewNote) guardJobReviewNote(db, objective.id, reviewNote)
+  if (raised?.ok && raised.policy) {
+    res.json({ ...updated, decision_id: raised.decision.id, asked: false, policy: raised.policy })
+    return
+  }
   if (raised?.ok) {
     res.json({
       ...updated,

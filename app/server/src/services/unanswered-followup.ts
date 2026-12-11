@@ -21,9 +21,22 @@
  * of going quiet.
  */
 import fs from 'fs'
+import type Database from 'better-sqlite3'
 import type { MessageSender, Objective } from '@operationkit/shared'
 import { readJsonlTail } from './session-jsonl.js'
-import { batchSender, combineQueuedFollowUps } from './followup-queue.js'
+import { batchSender, combineQueuedFollowUps, recoverSeatBusyFollowUp } from './followup-queue.js'
+import { isAgyEvent } from './antigravity-engine.js'
+
+/**
+ * Duck-typed check for `session-followup.ts`'s `FollowUpQueuedError` (every
+ * seat busy right now). Deliberately NOT an `instanceof` import of that
+ * class: `session-followup.ts` pulls in the tmux/pty spawn stack, which this
+ * module (and its unit tests) has no other reason to load.
+ */
+function isFollowUpQueuedError(err: unknown): err is { name: string; sessionId: string; message: string } {
+  return !!err && typeof err === 'object' && (err as { name?: unknown }).name === 'FollowUpQueuedError'
+    && typeof (err as { sessionId?: unknown }).sessionId === 'string'
+}
 
 export const MAX_RETRIES = 2
 /** Do not judge a message younger than this: its own spawn may still be on the way. */
@@ -37,8 +50,15 @@ export interface UnansweredMessage {
   timestamp: string
 }
 
-/** Events that mean the agent actually ran a turn after the message. */
-const ANSWER_TYPES = new Set(['assistant', 'result'])
+/**
+ * Events that mean the agent actually ran a turn after the message.
+ * `turn.completed` is Codex's per-turn usage event (session-intel-parse.ts,
+ * abnormal-end-retry.ts). Antigravity lines carry no `type` at all (an
+ * `event` field instead, e.g. `{"event":"result",…}` / `{"event":"step_update",…}`
+ * — see antigravity-engine.ts `isAgyEvent`), so they are recognized separately
+ * below rather than through this set.
+ */
+const ANSWER_TYPES = new Set(['assistant', 'result', 'turn.completed'])
 /** Our own markers / bubbles: they are neither an answer nor agent activity. */
 const NEUTRAL_TYPES = new Set(['followup_delivery', 'chain_reset', 'prompt'])
 
@@ -54,9 +74,13 @@ export function findUnansweredFollowUps(lines: string[]): UnansweredMessage[] {
   for (let i = lines.length - 1; i >= 0; i--) {
     const trimmed = lines[i].trim()
     if (!trimmed) continue
-    let e: { type?: string; text?: string; sender?: MessageSender; timestamp?: string }
+    let e: { type?: string; text?: string; sender?: MessageSender; timestamp?: string; event?: unknown }
     try { e = JSON.parse(trimmed) } catch { continue }
-    if (!e || typeof e.type !== 'string') continue
+    if (!e) continue
+    // Antigravity line (no `type`, an `event` field instead): the agent ran,
+    // same role as a Claude `assistant`/`result` line below.
+    if (isAgyEvent(e)) break
+    if (typeof e.type !== 'string') continue
     if (ANSWER_TYPES.has(e.type)) break
     if (e.type === 'error' && typeof e.text === 'string') break
     if (e.type === 'followup') {
@@ -149,6 +173,14 @@ export interface UnansweredDeps {
   noteStart: (objectiveId: number, actor: string | null) => void
   now?: () => number
   log?: (msg: string) => void
+  /**
+   * obj 902752 — needed only to recover from a `FollowUpQueuedError` (every
+   * seat busy right now): without it, a seat-busy resend is indistinguishable
+   * from a genuinely failed one, so it counts toward MAX_RETRIES and the net
+   * eventually gives up with "the agent did not start" even though the
+   * message is sitting safely queued for the next seat.
+   */
+  db?: Database.Database
 }
 
 /**
@@ -177,7 +209,10 @@ export function handleUnansweredFollowUp(objective: Objective, deps: UnansweredD
     return false
   }
 
-  if (resendUnanswered(objective, decision.messages, deps)) {
+  const result = resendUnanswered(objective, decision.messages, deps)
+  if (result === 'queued') {
+    log(`[unanswered-followup] obj ${objective.id} (${sessionId}): every seat was busy — parked the message and moved the card off 'working' for the queue drain to pick up.`)
+  } else if (result) {
     log(`[unanswered-followup] obj ${objective.id} (${sessionId}): message had no reply and the worker is gone — re-sent (attempt ${decision.attempt}/${MAX_RETRIES}).`)
   } else {
     const st = retryState.get(objective.id)
@@ -201,8 +236,14 @@ export function readUnansweredFollowUps(objective: Objective, jsonlPathFor: (ses
   }
 }
 
-/** Re-send `messages` to the card's session in one batch. True when the send went out. */
-export function resendUnanswered(objective: Objective, messages: UnansweredMessage[], deps: UnansweredDeps): boolean {
+/**
+ * Re-send `messages` to the card's session in one batch. `true` when the send
+ * went out, `'queued'` when every seat was busy right now (see
+ * `FollowUpQueuedError`) — the message is parked and the card moved off
+ * `working` instead of being treated as a failed resend attempt, `false` on a
+ * genuine delivery failure.
+ */
+export function resendUnanswered(objective: Objective, messages: UnansweredMessage[], deps: UnansweredDeps): boolean | 'queued' {
   const sessionId = objective.session_id
   if (!sessionId || messages.length === 0) return false
   const sender = batchSender(messages.map(m => ({ sender: m.sender })))
@@ -212,6 +253,11 @@ export function resendUnanswered(objective: Objective, messages: UnansweredMessa
     deps.deliver(sessionId, messages.map(m => m.text).join('\n\n'), objective, { skipJsonl: true, sender, sessionTextOverride: text })
     return true
   } catch (err) {
+    if (isFollowUpQueuedError(err) && deps.db) {
+      recoverSeatBusyFollowUp(deps.db, objective, err.sessionId, messages.map(m => m.text).join('\n\n'), sender)
+      forgetUnanswered(objective.id)
+      return 'queued'
+    }
     noteRetryError(objective.id, err)
     return false
   }

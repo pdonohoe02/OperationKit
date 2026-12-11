@@ -395,7 +395,8 @@ export function decideDelegatedApproval(
     return deny(400, 'approval_invalid', `approval must be one of: merge, prod_migration, deploy (got "${String(raw)}").`)
   }
   const action = raw
-  if (!req.agentKey || req.authVia !== 'agent_api_key' || !req.user) {
+  // obj 900912: an MCP OAuth token is not a named bot key and never carries a delegation.
+  if (!req.agentKey || req.agentKey.oauthGrantId || req.authVia !== 'agent_api_key' || !req.user) {
     return deny(403, 'approval_requires_bot_key', 'A delegated approval must come from a bot on a named agent key. The owner approves by typing in the card instead.')
   }
   const workspace = objective.workspace?.trim()

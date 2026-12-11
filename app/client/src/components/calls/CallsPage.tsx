@@ -64,7 +64,7 @@ function CallsView({ workspace, api, isAdmin }: { workspace: string; api: CallsA
     <PageContainer>
       <PageHeader
         title="Calls"
-        breadcrumbs={[{ label: 'Context', href: '/knowledge' }, { label: 'Calls' }]}
+        breadcrumbs={[{ label: 'Memory', href: '/knowledge' }, { label: 'Calls' }]}
         description="Meetings and phone calls in this workspace's memory. Every spoken turn is searchable, with who said it and when."
         actions={picker}
       />

@@ -6,7 +6,7 @@
 import { getDb } from '../../db/index.js'
 import { createDraft, type EmailDraft, type EventDraft } from './connectors.js'
 import { callerForChat, executeHttp, listForCaller, recordBrokerUse } from '../secrets-broker.js'
-import { botSecretGrants } from './bot-secret-access.js'
+import { botHasSecretsAccessInWorkspace, botSecretGrants } from './bot-secret-access.js'
 import { rateLimit } from '../file-access.js'
 import { userHasWorkspace } from '../../middleware/workspace.js'
 import { webFetch, webSearch, WebToolError } from './web-tools.js'
@@ -234,7 +234,9 @@ export async function runSecretTool(ctx: ToolContext, fnName: string, args: Reco
     const refusal = exclusionGate({ slug: ctx.agent.slug, botName: ctx.agent.name, workspace: ctx.workspace, userId: ctx.userId, call: secretCallShape(secretFn, args), now: ctx.now?.() })
     if (refusal) throw new ToolUseError(refusal)
   }
-  if (!agentHasTool(ctx.agent, 'secrets')) throw new ToolUseError(`Tool "${secretFn}" is not allowed for this agent.`)
+  if (!agentHasTool(ctx.agent, 'secrets') && !botHasSecretsAccessInWorkspace(ctx.agent, ctx.workspace, ctx.now?.())) {
+    throw new ToolUseError(`Tool "${secretFn}" is not allowed for this agent.`)
+  }
   if (!ctx.workspace) throw new ToolUseError(noWorkspaceMessage(ctx))
   const role = (getDb().prepare('SELECT role FROM users WHERE id = ?').get(ctx.userId) as { role?: string } | undefined)?.role
   if (role !== 'admin' && !userHasWorkspace(ctx.userId, ctx.workspace)) {

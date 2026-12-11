@@ -136,10 +136,16 @@ export interface FulfilInput {
   via?: string | null
   /** Tell + restart the worker even when the name was not requested ("+ Add secret"). */
   notifyUnrequested?: boolean
+  /**
+   * obj 902617: a login form — every field is its own secret (`NAME_USERNAME`,
+   * `NAME_PASSWORD`, …). When given, `value` is ignored and the request `name`
+   * is cleared once all of them are stored.
+   */
+  entries?: Array<{ name: string; value: string }>
 }
 
 export type FulfilResult =
-  | { ok: true; name: string; scope: string; requested: boolean; woke: boolean; needs_secret: NeedsSecretItem[] }
+  | { ok: true; name: string; saved: string[]; scope: string; requested: boolean; woke: boolean; needs_secret: NeedsSecretItem[] }
   | { ok: false; status: number; error: string }
 
 /**
@@ -148,17 +154,23 @@ export type FulfilResult =
  */
 export function fulfilSecret(input: FulfilInput): FulfilResult {
   const { objective, name, scope } = input
-  const value = input.value.trim()
   if (!SECRET_NAME_RE.test(name)) {
     return { ok: false, status: 400, error: 'name must be UPPER_SNAKE_CASE (e.g. APIFY_API_TOKEN)' }
   }
-  if (!value) return { ok: false, status: 400, error: 'value is required' }
-  if (value.length > SECRET_VALUE_MAX) return { ok: false, status: 413, error: 'value is too large to be a credential' }
+  const entries = (input.entries ?? [{ name, value: input.value }]).map(e => ({ name: e.name, value: e.value.trim() }))
+  if (entries.length === 0) return { ok: false, status: 400, error: 'value is required' }
+  for (const e of entries) {
+    if (!SECRET_NAME_RE.test(e.name)) return { ok: false, status: 400, error: `${e.name.slice(0, 64)} is not a valid secret name` }
+    if (!e.value) return { ok: false, status: 400, error: 'value is required' }
+    if (e.value.length > SECRET_VALUE_MAX) return { ok: false, status: 413, error: 'value is too large to be a credential' }
+  }
 
   const workspace = cardWorkspace(objective)
   const storeScope = storeScopeFor(scope, workspace, input.actorUserId)
   try {
-    setSecret({ scope: storeScope, key: name, value, actorUserId: input.actorUserId, via: input.via ?? null })
+    getDb().transaction(() => {
+      for (const e of entries) setSecret({ scope: storeScope, key: e.name, value: e.value, actorUserId: input.actorUserId, via: input.via ?? null })
+    })()
   } catch (err) {
     console.error('[secret-requests] store write failed', err instanceof Error ? err.name : 'unknown')
     return { ok: false, status: 500, error: 'Could not save the secret' }
@@ -171,28 +183,30 @@ export function fulfilSecret(input: FulfilInput): FulfilResult {
   const updated = requested ? saveNeedsSecret(objective.id, remaining) : mapObjective(fresh)
   const label = scopeLabel(storeScope)
 
+  const saved = entries.map(e => e.name)
   logActivity({
     project: objective.project || 'operationkit',
     workspace,
     objective_id: objective.id,
     event_type: 'milestone',
-    title: `Secret ${name} added (${label})${input.via ? ` — ${input.via}` : ''}`,
-    metadata: { secret_name: name, scope: label, by: input.actorLabel, via: input.via ?? null, requested },
+    title: `Secret ${saved.join(', ')} added (${label})${input.via ? ` — ${input.via}` : ''}`,
+    metadata: { secret_name: name, secret_names: saved, scope: label, by: input.actorLabel, via: input.via ?? null, requested },
   })
 
-  const woke = requested || input.notifyUnrequested ? wakeWithSecret(fresh, name, label, input.actorLabel) : false
-  return { ok: true, name, scope: label, requested, woke, needs_secret: updated.needs_secret ?? [] }
+  const woke = requested || input.notifyUnrequested ? wakeWithSecret(fresh, saved, label, input.actorLabel) : false
+  return { ok: true, name, saved, scope: label, requested, woke, needs_secret: updated.needs_secret ?? [] }
 }
 
 /** Respawn the worker so its env carries the new secret. Names only. Never fatal. */
-function wakeWithSecret(objective: Objective, name: string, label: string, actor: string): boolean {
+function wakeWithSecret(objective: Objective, names: string[], label: string, actor: string): boolean {
   if (isLockedStatus(objective.status)) return false
+  const name = names.join(', ')
   try {
     const db = getDb()
     const sessionId = resolveFollowUpSessionId(db, objective)
     const text =
-      `${name} is now available (secrets store, ${label}). It is in your environment as $${name} after this restart, ` +
-      `and usable now through the secrets broker as {{secret:${name}}} — use it by name, never print it. Continue the work that was waiting on it.`
+      `${name} ${names.length === 1 ? 'is' : 'are'} now available (secrets store, ${label}). In your environment as ${names.map(n => `$${n}`).join(', ')} after this restart, ` +
+      `and usable now through the secrets broker as ${names.map(n => `{{secret:${n}}}`).join(', ')} — use ${names.length === 1 ? 'it' : 'them'} by name, never print a value. Continue the work that was waiting on it.`
     const sender = systemSender(`secret ${name} added by ${actor}`)
     runMachineStatusUpdate(db, "UPDATE objectives SET status = 'working', session_id = ?, updated_at = datetime('now') WHERE id = ?", sessionId, objective.id)
     recordFollowUpInJsonl(sessionId, text, undefined, sender)

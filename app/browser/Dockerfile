@@ -15,7 +15,7 @@
 #
 # What the container gets at run time (install/docker-compose.yml): only the
 # CARD_BROWSER_* policy settings and the install's domain, a read-only root,
-# tmpfs scratch, no volumes, cap-drop ALL, no-new-privileges, the browser
+# tmpfs scratch, no volumes, a memory/CPU cap, cap-drop ALL, no-new-privileges, the browser
 # seccomp profile (Chromium's user-namespace sandbox), and two networks — an
 # internal one shared with the app only, and an egress one shared with nobody.
 #

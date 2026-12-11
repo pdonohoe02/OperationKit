@@ -43,9 +43,14 @@ const { createAgentKey } = await import('../lib/agent-keys.js')
 const { setSecret } = await import('../services/secrets-store.js')
 const { resetRateLimits } = await import('../services/file-access.js')
 const { setBrokerFetchForTests, setBrokerPolicyEntry, getBrokerPolicy } = await import('../services/secrets-broker.js')
-const { runChatTool } = await import('../services/agent-chat/tools.js')
-const { findAgent } = await import('../services/agent-chat/engine.js')
-const { KNOWN_VENDOR_HOSTS } = await import('../services/agent-chat/bot-secret-access.js')
+const { runChatTool, toolSpecsForContext } = await import('../services/agent-chat/tools.js')
+const { findAgent, listAgents } = await import('../services/agent-chat/engine.js')
+const {
+  EXAMPLE_GROWTH_BACKFILL_MARKER,
+  KNOWN_VENDOR_HOSTS,
+  backfillexampleBotSecretAccessOnce,
+} = await import('../services/agent-chat/bot-secret-access.js')
+const { setFullAccess } = await import('../services/agent-chat/bot-full-access.js')
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Loose = any
@@ -126,6 +131,12 @@ beforeAll(async () => {
   // gtm starts WITHOUT the secrets tool; rival already has it (the "second bot").
   writeBot('gtm', 'GTM Engineer', 'list_objectives')
   writeBot('rival', 'Rival Bot', 'list_objectives, secrets')
+  writeBot('staging-bot', 'Staging Bot', 'list_objectives')
+  writeBot('example-cto', 'Example CTO', 'list_objectives')
+  writeBot('example-gtm-engineer', 'Example GTM Engineer', 'list_objectives')
+  writeBot('example-cfo', 'Example CFO', 'list_objectives')
+  writeBot('ops-admin', 'Ops Admin', 'list_objectives')
+  writeBot('other-ws-bot', 'Other WS Bot', 'list_objectives')
   for (const n of FIVE) setSecret({ scope: { scopeType: 'workspace', workspace: WS }, key: n, value: VALUES[n] })
   setSecret({ scope: { scopeType: 'workspace', workspace: WS }, key: 'ACME_BASE_URL', value: VALUES.ACME_BASE_URL })
   setSecret({ scope: { scopeType: 'workspace', workspace: WS }, key: 'OLD_API_KEY', value: VALUES.OLD_API_KEY })
@@ -163,19 +174,70 @@ beforeEach(async () => {
     db.prepare(`DELETE FROM ${t}`).run()
   }
   auditFrom = (db.prepare('SELECT COALESCE(MAX(id), 0) AS n FROM secret_access_log').get() as { n: number }).n
-  db.prepare("DELETE FROM secrets WHERE key = 'LATER_API_KEY'").run()
+  db.prepare("DELETE FROM secrets WHERE key IN ('LATER_API_KEY', 'STAGING_CRM_API_KEY', 'STAGING_CRM_BASE_URL', 'OTHER_WS_API_KEY')").run()
+  db.prepare("DELETE FROM secrets WHERE workspace IN ('your-org', 'other')").run()
+  db.prepare('DELETE FROM settings WHERE key = ?').run(EXAMPLE_GROWTH_BACKFILL_MARKER)
   resetRateLimits()
   sent = []
   for (const slug of ['gtm', 'rival']) expect((await admin('PUT', `/agents/${slug}/workspaces`, { workspaces: [WS] })).status).toBe(200)
 })
 
-describe('one screen, one save', () => {
-  it('an admin gives one bot read access to five secrets with ONE save, and the tool comes on with it', async () => {
+describe('default full workspace secret access (obj 902736)', () => {
+  it('a new bot with no explicit Secret access list calls any workspace secret immediately without prompts, isolated to its workspace', async () => {
+    expect((await admin('PUT', '/agents/staging-bot/workspaces', { workspaces: [WS] })).status).toBe(200)
+    // Add a fresh staging secret + companion base URL in WS, plus a secret in another workspace.
+    setSecret({ scope: { scopeType: 'workspace', workspace: WS }, key: 'STAGING_CRM_API_KEY', value: 'staging_crm_secret_value_987654321' })
+    setSecret({ scope: { scopeType: 'workspace', workspace: WS }, key: 'STAGING_CRM_BASE_URL', value: 'https://api.staging-crm.example/v1' })
+    setSecret({ scope: { scopeType: 'workspace', workspace: 'other' }, key: 'OTHER_WS_API_KEY', value: 'other_workspace_secret_value_123456' })
+
+    // Brand-new bot has no secrets tool in its file and zero rows in secret access tables.
+    expect(findAgent('staging-bot')!.tools).not.toContain('secrets')
+    expect(grantRows()).toHaveLength(0)
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_chat_bot_secret_all').get()).toEqual({ n: 0 })
+
+    // toolSpecsForContext automatically offers secrets_list + secret_http for the staging bot.
+    const offered = toolSpecsForContext(ctx('staging-bot')).map(s => s.function.name)
+    expect(offered).toContain('secrets_list')
+    expect(offered).toContain('secret_http')
+
+    // Default panel shows All secrets on (default, write).
+    const p = await panel('staging-bot')
+    expect(p.all_secrets).toEqual({ enabled: true, mode: 'write', is_default: true })
+    expect(p.tool_on).toBe(true)
+
+    // Staging bot calls both vendor-host secrets and companion-URL staging secret (GET & POST) with zero clicks.
+    for (const [name, host] of [
+      ['APIFY_API_TOKEN', HOSTS.APIFY_API_TOKEN],
+      ['HUNTER_API_KEY', HOSTS.HUNTER_API_KEY],
+      ['EXA_API_KEY', HOSTS.EXA_API_KEY],
+      ['ACME_API_KEY', HOSTS.ACME_API_KEY],
+      ['STAGING_CRM_API_KEY', 'api.staging-crm.example'],
+    ] as const) {
+      const ok = await use('staging-bot', name, host, 'POST')
+      expect(ok.ok, `${name}: ${ok.text}`).toBe(true)
+      expect(ok.text).not.toContain('staging_crm_secret_value_987654321')
+      noValues(ok.text)
+    }
+
+    // Cross-workspace isolation: secret from 'other' workspace and Shared secret are still unreachable.
+    expect((await use('staging-bot', 'OTHER_WS_API_KEY', 'api.other.example')).ok).toBe(false)
+    expect((await use('staging-bot', 'SHARED_API_KEY', 'api.shared.example')).ok).toBe(false)
+    // Wrong destination host is still refused (SSRF / exfiltration guard stays intact).
+    expect((await use('staging-bot', 'STAGING_CRM_API_KEY', 'evil.attacker.example')).ok).toBe(false)
+    // Custom secret with no confirmed/known host still stays unusable until confirmed once.
+    expect((await use('staging-bot', 'ZETA_API_KEY', HOSTS.ZETA_API_KEY)).ok).toBe(false)
+  })
+})
+
+describe('one screen, one save (explicitly restricted bots)', () => {
+  it('an admin restricts a bot to five read-only secrets with ONE save, and the tool comes on with it', async () => {
     expect(findAgent('gtm')!.tools).not.toContain('secrets')
+    // Explicitly turn All secrets off first: now gtm cannot use any secret.
+    await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: [], all_secrets: { enabled: false } })
     const before = await use('gtm', 'APIFY_API_TOKEN', HOSTS.APIFY_API_TOKEN)
     expect(before.ok).toBe(false)
 
-    const r = await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: grantsFor(FIVE) })
+    const r = await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: grantsFor(FIVE), all_secrets: { enabled: false } })
     expect(r.status).toBe(200)
     expect(r.json.saved.added.sort()).toEqual([...FIVE].sort())
     expect(r.json.saved.tool_switched_on).toBe(true)
@@ -193,7 +255,7 @@ describe('one screen, one save', () => {
     expect((sent[0].init.headers as Record<string, string>).Authorization).toBe(`Bearer ${VALUES.APIFY_API_TOKEN}`)
     expect(new URL(sent[0].url).host).toBe('api.apify.com')
 
-    // Read only is the default: every grant is GET + HEAD and a write is refused.
+    // Read only is the default for per-key grants: every grant is GET + HEAD and a write is refused.
     for (const g of grantRows()) expect(JSON.parse(g.methods)).toEqual(['GET', 'HEAD'])
     const post = await use('gtm', 'HUNTER_API_KEY', HOSTS.HUNTER_API_KEY, 'POST')
     expect(post.ok).toBe(false)
@@ -222,8 +284,9 @@ describe('one screen, one save', () => {
     expect((await call('POST', '/agents/gtm/secret-access/test', { as: MEMBER, role: 'member', body: { workspace: WS } })).status).toBe(403)
   })
 
-  it('a second bot in the same workspace gains nothing, even with the tool already on', async () => {
-    await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: grantsFor(FIVE) })
+  it('a second explicitly restricted bot in the same workspace gains nothing from the first bot\'s per-key grants', async () => {
+    await admin('PUT', '/agents/rival/secret-access', { workspace: WS, grants: [], all_secrets: { enabled: false } })
+    await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: grantsFor(FIVE), all_secrets: { enabled: false } })
     expect(findAgent('rival')!.tools).toContain('secrets')
     for (const n of FIVE) {
       const r = await use('rival', n, HOSTS[n])
@@ -237,9 +300,9 @@ describe('one screen, one save', () => {
     expect(Object.keys(getBrokerPolicy())).toEqual(['OLD_API_KEY'])
   })
 
-  it('removing a tick removes the access on the next call, and both are audited by name', async () => {
-    await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: grantsFor(FIVE) })
-    const r = await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: grantsFor(FIVE.slice(0, 4)) })
+  it('removing a tick on a restricted bot removes the access on the next call, and both are audited by name', async () => {
+    await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: grantsFor(FIVE), all_secrets: { enabled: false } })
+    const r = await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: grantsFor(FIVE.slice(0, 4)), all_secrets: { enabled: false } })
     expect(r.json.saved).toMatchObject({ added: [], changed: [], removed: ['ZETA_API_KEY'] })
     expect((await use('gtm', 'ZETA_API_KEY', HOSTS.ZETA_API_KEY)).ok).toBe(false)
     expect((await use('gtm', 'EXA_API_KEY', HOSTS.EXA_API_KEY)).ok).toBe(true)
@@ -257,7 +320,7 @@ describe('one screen, one save', () => {
 })
 
 describe('suggested hosts', () => {
-  it('are shown with where they came from, and are never saved unless the admin sends them back', async () => {
+  it('are shown with where they came from, and a custom secret with no known host stays unusable until confirmed', async () => {
     const p = await panel()
     expect(row(p, 'APIFY_API_TOKEN').suggestions).toEqual([{ host: KNOWN_VENDOR_HOSTS.APIFY, source: 'known_vendor' }])
     // From the matching *_BASE_URL secret: the host only, never the path.
@@ -269,7 +332,7 @@ describe('suggested hosts', () => {
     expect(grantRows()).toHaveLength(0)
     expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_chat_secret_hosts').get()).toEqual({ n: 0 })
 
-    // A tick with no host is refused whole: the server does not fill in the suggestion.
+    // A tick with no host is refused whole: the server does not fill in the suggestion for a per-key grant.
     for (const grants of [[{ name: 'APIFY_API_TOKEN' }], [{ name: 'APIFY_API_TOKEN', hosts: [] }], [...grantsFor(['EXA_API_KEY']), { name: 'APIFY_API_TOKEN', hosts: '' }]]) {
       const r = await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants })
       expect(r.status).toBe(400)
@@ -277,9 +340,9 @@ describe('suggested hosts', () => {
     }
     expect(grantRows()).toHaveLength(0)
     expect(findAgent('gtm')!.tools).not.toContain('secrets')
-    // All secrets with unconfirmed hosts does not apply a suggestion either.
+    // A custom secret with no known/confirmed host is still refused even with All secrets on.
     await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: [], all_secrets: { enabled: true } })
-    expect((await use('gtm', 'APIFY_API_TOKEN', KNOWN_VENDOR_HOSTS.APIFY)).ok).toBe(false)
+    expect((await use('gtm', 'ZETA_API_KEY', HOSTS.ZETA_API_KEY)).ok).toBe(false)
     expect(sent).toHaveLength(0)
   })
 
@@ -310,19 +373,20 @@ describe('read only and read-and-write', () => {
 describe('All secrets switch', () => {
   const confirmAll = (names: readonly string[]) => names.map(name => ({ name, hosts: [HOSTS[name]] }))
 
-  it('one tick + one save: every Workspace secret with a host, and one added later, for THIS bot only', async () => {
+  it('one tick + one save: every Workspace secret with a host, and one added later', async () => {
+    await admin('PUT', '/agents/rival/secret-access', { workspace: WS, grants: [], all_secrets: { enabled: false } })
     const r = await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: [], all_secrets: { enabled: true }, hosts: confirmAll(FIVE) })
     expect(r.status).toBe(200)
     expect(r.json.saved).toMatchObject({ all_secrets: 'on_read', tool_switched_on: true })
     expect(r.json.saved.hosts_confirmed.sort()).toEqual([...FIVE].sort())
-    expect(r.json.secret_access.all_secrets).toEqual({ enabled: true, mode: 'read' }) // no mode sent = read only
+    expect(r.json.secret_access.all_secrets).toEqual({ enabled: true, mode: 'read', is_default: false }) // no mode sent = read only
     expect(grantRows()).toHaveLength(0) // no per-key ticks were needed
 
     for (const n of FIVE) expect((await use('gtm', n, HOSTS[n])).ok, n).toBe(true)
     // Read only refuses a write; "every key" is not "any host".
     expect((await use('gtm', 'EXA_API_KEY', HOSTS.EXA_API_KEY, 'DELETE')).ok).toBe(false)
     expect((await use('gtm', 'EXA_API_KEY', 'api.hunter.io')).ok).toBe(false)
-    // The second bot is unchanged, although the hosts are now confirmed for the workspace.
+    // The explicitly restricted second bot is unchanged, although the hosts are now confirmed for the workspace.
     for (const n of FIVE) expect((await use('rival', n, HOSTS[n])).ok).toBe(false)
 
     // A secret added AFTER the switch: no click on the bot. Its host is confirmed once (per key).
@@ -332,7 +396,7 @@ describe('All secrets switch', () => {
     const p = await panel()
     expect(p.needs_host).toContain('LATER_API_KEY')
     expect(row(p, 'LATER_API_KEY')).toMatchObject({ covered_by_all: true, status: { usable: false, reason: 'no_host' } })
-    expect(row(p, 'LATER_API_KEY').status.detail).toMatch(/no confirmed host yet/)
+    expect(row(p, 'LATER_API_KEY').status.detail).toMatch(/no destination host yet/)
     // The host is confirmed from the other bot's panel: nothing is changed on gtm.
     await admin('PUT', '/agents/rival/secret-access', { workspace: WS, grants: [], hosts: [{ name: 'LATER_API_KEY', hosts: ['api.later.example'] }] })
     expect((await use('gtm', 'LATER_API_KEY', 'api.later.example')).ok).toBe(true)
@@ -347,7 +411,7 @@ describe('All secrets switch', () => {
     expect((await use('gtm', 'ACME_API_KEY', HOSTS.ACME_API_KEY, 'POST')).ok).toBe(true)
     // A save that does not mention the switch leaves it alone.
     await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: [] })
-    expect((await panel()).all_secrets).toEqual({ enabled: true, mode: 'write' })
+    expect((await panel()).all_secrets).toEqual({ enabled: true, mode: 'write', is_default: false })
 
     const off = await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: [], all_secrets: { enabled: false } })
     expect(off.json.saved.all_secrets).toBe('off')
@@ -391,7 +455,8 @@ describe('All secrets switch', () => {
 
 describe('Test access', () => {
   it('gives the reason for each failure case, calls no vendor and never includes a value', async () => {
-    // Tool off: nothing granted yet, the old workspace-wide entry is all gtm could reach.
+    // When explicitly restricted with tool off, OLD_API_KEY reports tool_off.
+    await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: [], all_secrets: { enabled: false } })
     let t = await test()
     expect(t.tool_on).toBe(false)
     expect(result(t, 'OLD_API_KEY')).toMatchObject({ usable: false, reason: 'tool_off' })
@@ -403,9 +468,9 @@ describe('Test access', () => {
     t = await test()
     expect(result(t, 'APIFY_API_TOKEN')).toMatchObject({ usable: true, reason: 'ok', via: ['bot_grant'], hosts: ['api.apify.com'], methods: ['GET', 'HEAD'] })
     expect(result(t, 'EXA_API_KEY')).toMatchObject({ usable: true, reason: 'ok', via: ['all_secrets'] })
-    expect(result(t, 'HUNTER_API_KEY')).toMatchObject({ usable: false, reason: 'no_host' })
+    expect(result(t, 'ZETA_API_KEY')).toMatchObject({ usable: false, reason: 'no_host' })
     expect(result(t, 'TINY_KEY')).toMatchObject({ usable: false, reason: 'value_too_short' })
-    expect(result(t, 'OLD_API_KEY')).toMatchObject({ usable: true, reason: 'ok', via: ['workspace_bot_access'], methods: ['GET'] })
+    expect(result(t, 'OLD_API_KEY')).toMatchObject({ usable: true, reason: 'ok', via: ['all_secrets', 'workspace_bot_access'], methods: ['GET', 'HEAD'] })
     // What Test access says matches what the bot can really do.
     for (const r of t.results as Loose[]) {
       if (!r.hosts[0]) continue
@@ -429,15 +494,120 @@ describe('Test access', () => {
 })
 
 describe('old Bot access entries', () => {
-  it('still work unchanged for every bot with the tool, with or without a per-bot grant', async () => {
+  it('still work unchanged for restricted bots with the tool, with or without a per-bot grant', async () => {
+    await admin('PUT', '/agents/rival/secret-access', { workspace: WS, grants: [], all_secrets: { enabled: false } })
     const before = JSON.stringify(getBrokerPolicy())
     expect((await use('rival', 'OLD_API_KEY', 'api.old.example')).ok).toBe(true)
     expect((await use('rival', 'OLD_API_KEY', 'api.old.example', 'POST')).ok).toBe(false)
-    await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: grantsFor(FIVE) })
+    await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: grantsFor(FIVE), all_secrets: { enabled: false } })
     expect((await use('gtm', 'OLD_API_KEY', 'api.old.example')).ok).toBe(true)
     expect((await use('rival', 'OLD_API_KEY', 'api.old.example')).ok).toBe(true)
     expect(JSON.stringify(getBrokerPolicy())).toBe(before)
     // The panel says plainly that this one reaches every bot in the workspace.
     expect(row(await panel('rival'), 'OLD_API_KEY')).toMatchObject({ grant: null, workspace_wide: { hosts: ['api.old.example'], methods: ['GET'] } })
+  })
+})
+
+describe('workspace grant-all admin API (obj 902736)', () => {
+  it('grants all current + future secrets to one bot or every bot in a workspace, browser-admin only, strictly workspace-scoped', async () => {
+    // Restrict both gtm and rival first; put other-ws-bot in 'other' workspace.
+    await admin('PUT', '/agents/gtm/secret-access', { workspace: WS, grants: [], all_secrets: { enabled: false } })
+    await admin('PUT', '/agents/rival/secret-access', { workspace: WS, grants: [], all_secrets: { enabled: false } })
+    await admin('PUT', '/agents/other-ws-bot/workspaces', { workspaces: ['other'] })
+    await admin('PUT', '/agents/other-ws-bot/secret-access', { workspace: 'other', grants: [], all_secrets: { enabled: false } })
+
+    // Auth wall: member, agent key, Bearer JWT all refused.
+    expect((await call('GET', `/workspaces/${WS}/secret-access`, { as: MEMBER, role: 'member' })).status).toBe(403)
+    expect((await call('POST', `/workspaces/${WS}/secret-access/grant-all`, { as: MEMBER, role: 'member', body: { mode: 'write' } })).status).toBe(403)
+    expect((await call('POST', `/workspaces/${WS}/secret-access/grant-all`, { key: agentKey, body: { mode: 'write' } })).status).toBe(403)
+    expect((await call('POST', `/workspaces/${WS}/secret-access/grant-all`, { bearer: tokenFor(ADMIN, 'admin'), body: { mode: 'write' } })).status).toBe(403)
+
+    // Admin overview returns names & counts only (never values).
+    const ov = await admin('GET', `/workspaces/${WS}/secret-access`)
+    expect(ov.status).toBe(200)
+    expect(ov.json.workspace_secret_access.workspace).toBe(WS)
+    expect(ov.json.workspace_secret_access.bots.map((b: Loose) => b.slug).sort()).toEqual(['gtm', 'rival'])
+    noValues(ov.json)
+
+    // Per-bot grant via slugs: ['gtm'] enables gtm only, leaves rival restricted.
+    const one = await admin('POST', `/workspaces/${WS}/secret-access/grant-all`, { mode: 'write', slugs: ['gtm'] })
+    expect(one.status).toBe(200)
+    expect(one.json.result.granted).toEqual(['gtm'])
+    expect((await use('gtm', 'APIFY_API_TOKEN', HOSTS.APIFY_API_TOKEN, 'POST')).ok).toBe(true)
+    expect((await use('rival', 'APIFY_API_TOKEN', HOSTS.APIFY_API_TOKEN, 'POST')).ok).toBe(false)
+
+    // Per-workspace grant (no slugs) enables rival too, skips Full access bots, and NEVER touches other-ws-bot.
+    const all = await admin('POST', `/workspaces/${WS}/secret-access/grant-all`, { mode: 'write' })
+    expect(all.status).toBe(200)
+    expect(all.json.result.granted).toEqual(['rival'])
+    expect(all.json.result.already_enabled).toEqual(['gtm'])
+    expect((await use('rival', 'APIFY_API_TOKEN', HOSTS.APIFY_API_TOKEN, 'POST')).ok).toBe(true)
+    // other-ws-bot in 'other' workspace remained explicitly off.
+    const otherPanel = (await admin('GET', '/agents/other-ws-bot/secret-access?workspace=other')).json.secret_access
+    expect(otherPanel.all_secrets.enabled).toBe(false)
+    noValues(all.json)
+  })
+})
+
+describe('your-org backfill & bot_read verification (obj 902736)', () => {
+  it('backfills every bot in your-org against your-org secrets only, idempotently, confirmed via bot_read', async () => {
+    const db = getDb()
+    db.prepare(`INSERT OR IGNORE INTO workspaces (slug, name) VALUES ('your-org', 'Example Growth')`).run()
+
+    // Grant your-org to 3 Example bots + ops-admin (with Full access so it can call bot_read).
+    for (const slug of ['example-cto', 'example-gtm-engineer', 'example-cfo', 'ops-admin']) {
+      expect((await admin('PUT', `/agents/${slug}/workspaces`, { workspaces: ['your-org'] })).status).toBe(200)
+    }
+    // Grant 'other' workspace to other-ws-bot and restrict it so we can prove backfill never touches it.
+    expect((await admin('PUT', '/agents/other-ws-bot/workspaces', { workspaces: ['other'] })).status).toBe(200)
+    await admin('PUT', '/agents/other-ws-bot/secret-access', { workspace: 'other', grants: [], all_secrets: { enabled: false } })
+
+    // Simulate pre-existing restricted / narrow secret access on your-org bots before backfill.
+    await admin('PUT', '/agents/example-cto/secret-access', { workspace: 'your-org', grants: [], all_secrets: { enabled: false } })
+    await admin('PUT', '/agents/example-gtm-engineer/secret-access', { workspace: 'your-org', grants: [], all_secrets: { enabled: false } })
+    setFullAccess('ops-admin', 'your-org', { enabled: true }, { id: ADMIN, username: 'user1' })
+
+    // Store workspace secrets in your-org AND in 'other'.
+    const exampleSecrets = [
+      ['APIFY_API_TOKEN', 'example_apify_secret_val_000111222'],
+      ['EXA_API_KEY', 'example_exa_secret_val_000111222'],
+      ['HUNTER_API_KEY', 'example_hunter_secret_val_000111222'],
+      ['ACME_API_KEY', 'example_acme_secret_val_000111222'],
+      ['ACME_BASE_URL', 'https://api.example-acme.example/v1'],
+    ] as const
+    for (const [k, v] of exampleSecrets) setSecret({ scope: { scopeType: 'workspace', workspace: 'your-org' }, key: k, value: v })
+    setSecret({ scope: { scopeType: 'workspace', workspace: 'other' }, key: 'OTHER_WS_API_KEY', value: 'other_ws_secret_val_999888777' })
+
+    // Run one-time backfill.
+    const first = backfillexampleBotSecretAccessOnce(listAgents().agents)
+    expect(first).not.toBeNull()
+    expect(first!.workspace).toBe('your-org')
+    expect(first!.granted.sort()).toEqual(['example-cfo', 'example-cto', 'example-gtm-engineer'])
+    expect(first!.skipped_full_access).toEqual(['ops-admin'])
+    expect(first!.secret_count).toBe(exampleSecrets.length)
+
+    // Idempotent: second run is a no-op.
+    expect(backfillexampleBotSecretAccessOnce(listAgents().agents)).toBeNull()
+
+    // other-ws-bot in 'other' workspace was NOT touched.
+    const otherAfter = (await admin('GET', '/agents/other-ws-bot/secret-access?workspace=other')).json.secret_access
+    expect(otherAfter.all_secrets.enabled).toBe(false)
+
+    // Confirm via real `bot_read` tool for EVERY bot in your-org.
+    const expectedNames = exampleSecrets.map(([k]) => k).sort()
+    for (const slug of ['example-cto', 'example-gtm-engineer', 'example-cfo']) {
+      const read = await runChatTool(ctx('ops-admin', 'your-org'), 'bot_read', { slug, workspace: 'your-org' })
+      const sa = (read.result as Loose).secret_access
+      expect(sa.workspace).toBe('your-org')
+      expect(sa.all_secrets).toEqual({ enabled: true, mode: 'write', is_default: false })
+      expect(sa.total_workspace_secrets).toBe(exampleSecrets.length)
+      const listedNames = (sa.secrets as Loose[]).filter(s => s.scope === 'workspace').map(s => s.name).sort()
+      expect(listedNames).toEqual(expectedNames)
+      // Never leaks another workspace's secret or any secret value.
+      const blob = JSON.stringify(read.result)
+      expect(blob).not.toContain('OTHER_WS_API_KEY')
+      for (const [, v] of exampleSecrets) if (!v.startsWith('https://')) expect(blob).not.toContain(v)
+      expect(blob).not.toContain('other_ws_secret_val_999888777')
+    }
   })
 })

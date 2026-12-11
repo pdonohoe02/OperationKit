@@ -37,6 +37,7 @@
 
 import { execFile, execFileSync } from 'node:child_process'
 import fs from 'node:fs'
+import os from 'node:os'
 import path from 'node:path'
 import type { JailGitMount } from './worktree-gitdir.js'
 
@@ -155,6 +156,85 @@ export function resolveJailTmpSize(env: NodeJS.ProcessEnv = process.env): string
 }
 
 /**
+ * obj 902605 — memory and process caps for the jail.
+ *
+ * A jail used to run with no `--memory` at all: one card used 21 GB on a single
+ * step, enough to starve every other card and the control plane on the host.
+ * `SESSION_JAIL_MEMORY` takes a docker size (a positive number with an optional
+ * b/k/m/g suffix, at least {@link MIN_JAIL_MEMORY_BYTES}). Unset = about half of
+ * the host's RAM, never under 4g, so today's heavy cards (builds, vitest, a
+ * browser) keep fitting. `unlimited` turns the cap off (the old behaviour) and is
+ * the documented escape hatch. `--memory-swap` is set equal to `--memory`, so the
+ * jail gets no extra swap on top: a runaway step is OOM-killed inside its own
+ * cgroup instead of paging the host to death. The jail's `/tmp` tmpfs counts
+ * against the same cap.
+ *
+ * `SESSION_JAIL_PIDS_LIMIT` (default {@link DEFAULT_JAIL_PIDS_LIMIT}) bounds the
+ * process count, so a fork loop cannot exhaust the host's pid space. `unlimited`
+ * turns it off. Any malformed value throws: a typo must fail loudly.
+ */
+export const MIN_JAIL_MEMORY_BYTES = 512 * 1024 * 1024
+export const JAIL_MEMORY_FLOOR = '4g'
+export const DEFAULT_JAIL_PIDS_LIMIT = 4096
+const DOCKER_SIZE = /^([1-9][0-9]*)([bkmg]?)$/
+
+/** Bytes for a docker size string (`512m`, `12g`, `1073741824`). Throws on anything else. */
+export function parseDockerSize(size: string, name = 'SESSION_JAIL_MEMORY'): number {
+  const m = DOCKER_SIZE.exec(String(size).trim().toLowerCase())
+  if (!m) throw new Error(`${name} must be a positive size like 4g or 8192m (or "unlimited"), got ${JSON.stringify(size)}`)
+  const mult = { '': 1, b: 1, k: 1024, m: 1024 ** 2, g: 1024 ** 3 }[m[2] as '' | 'b' | 'k' | 'm' | 'g']
+  return Number(m[1]) * mult
+}
+
+/** Human form of a byte count: whole g when exact, else m (what the card shows, "cap 12g"). */
+export function formatDockerSize(bytes: number): string {
+  const g = 1024 ** 3
+  if (bytes >= g && bytes % g === 0) return `${bytes / g}g`
+  return `${Math.floor(bytes / (1024 ** 2))}m`
+}
+
+/** The default cap: about 50% of host RAM, rounded down to a whole g, at least 4g. */
+export function defaultJailMemory(totalBytes: number = os.totalmem()): string {
+  const half = Math.floor(totalBytes / 2 / 1024 ** 3)
+  return `${Math.max(4, half)}g`
+}
+
+function assertJailMemory(size: string): void {
+  const bytes = parseDockerSize(size)
+  if (bytes < MIN_JAIL_MEMORY_BYTES) {
+    throw new Error(`SESSION_JAIL_MEMORY must be at least 512m, got ${JSON.stringify(size)}`)
+  }
+}
+
+/** Resolved `--memory` value, or null when the operator set `unlimited`. */
+export function resolveJailMemory(env: NodeJS.ProcessEnv = process.env, totalBytes: number = os.totalmem()): string | null {
+  const raw = (env.SESSION_JAIL_MEMORY || '').trim().toLowerCase()
+  if (!raw) return defaultJailMemory(totalBytes)
+  if (raw === 'unlimited' || raw === 'off' || raw === 'none') return null
+  assertJailMemory(raw)
+  return raw
+}
+
+function assertPidsLimit(n: number): void {
+  if (!Number.isInteger(n) || n < 64 || n > 4_194_304) {
+    throw new Error(`SESSION_JAIL_PIDS_LIMIT must be a whole number from 64 to 4194304 (or "unlimited"), got ${JSON.stringify(n)}`)
+  }
+}
+
+/** Resolved `--pids-limit`, or null when the operator set `unlimited`. */
+export function resolveJailPidsLimit(env: NodeJS.ProcessEnv = process.env): number | null {
+  const raw = (env.SESSION_JAIL_PIDS_LIMIT || '').trim().toLowerCase()
+  if (!raw) return DEFAULT_JAIL_PIDS_LIMIT
+  if (raw === 'unlimited' || raw === 'off' || raw === 'none') return null
+  if (!/^[0-9]+$/.test(raw)) {
+    throw new Error(`SESSION_JAIL_PIDS_LIMIT must be a whole number from 64 to 4194304 (or "unlimited"), got ${JSON.stringify(raw)}`)
+  }
+  const n = Number(raw)
+  assertPidsLimit(n)
+  return n
+}
+
+/**
  * obj 900402 — optional `CLAUDE_CODE_TMPDIR` inside the jail.
  *
  * Points Claude Code's scratch at the disk-backed per-session HOME instead of
@@ -265,6 +345,13 @@ export interface CreateJailOpts {
   network?: string
   /** obj 900402: tmpfs size for the jail's /tmp. Default DEFAULT_JAIL_TMP_SIZE (2g). */
   tmpSize?: string
+  /**
+   * obj 902605: `--memory` (and `--memory-swap`, same value). A docker size;
+   * null = no cap. createSessionJailSync fills it from resolveJailMemory().
+   */
+  memory?: string | null
+  /** obj 902605: `--pids-limit`. null = no limit. createSessionJailSync fills it from resolveJailPidsLimit(). */
+  pidsLimit?: number | null
   /**
    * obj 900402: in-jail CLAUDE_CODE_TMPDIR (a path under the jail HOME). Absent /
    * '' = not set. The caller must create the dir (buildJailClaudeTmpdirPrefix).
@@ -438,6 +525,8 @@ export function buildJailRunArgv(opts: CreateJailOpts): string[] {
     seatMount,
     network,
     tmpSize = DEFAULT_JAIL_TMP_SIZE,
+    memory = null,
+    pidsLimit = null,
     claudeTmpdir,
     gitMount,
     seccompProfile,
@@ -452,6 +541,8 @@ export function buildJailRunArgv(opts: CreateJailOpts): string[] {
     throw new Error('jail user must be non-root')
   }
   assertTmpSize(tmpSize)
+  if (memory != null) assertJailMemory(memory)
+  if (pidsLimit != null) assertPidsLimit(pidsLimit)
   if (claudeTmpdir) assertClaudeTmpdir(claudeTmpdir)
 
   const argv = [
@@ -466,6 +557,9 @@ export function buildJailRunArgv(opts: CreateJailOpts): string[] {
     '--security-opt', 'no-new-privileges',
     '--read-only',
     '--tmpfs', `/tmp:rw,nosuid,nodev,size=${tmpSize}`,
+    // obj 902605: memory cap with NO extra swap (swap = memory), plus a pid cap.
+    ...(memory != null ? ['--memory', memory, '--memory-swap', memory] : []),
+    ...(pidsLimit != null ? ['--pids-limit', String(pidsLimit)] : []),
     '--mount', `type=bind,source=${toHostPath(worktreePath, hostPathMap)},target=${JAIL_WORKSPACE_PATH},bind-propagation=rprivate`,
     '--mount', `type=bind,source=${toHostPath(homePath, hostPathMap)},target=${JAIL_HOME_PATH},bind-propagation=rprivate`,
   ]
@@ -646,6 +740,8 @@ export function createSessionJailSync(
     image,
     hostPathMap: opts.hostPathMap ?? resolveHostPathMap(),
     tmpSize: opts.tmpSize ?? resolveJailTmpSize(),
+    memory: opts.memory !== undefined ? opts.memory : resolveJailMemory(),
+    pidsLimit: opts.pidsLimit !== undefined ? opts.pidsLimit : resolveJailPidsLimit(),
   })
 
   if (opts.env && opts.envFilePath) {
@@ -702,6 +798,70 @@ function run(argv: string[]): Promise<ExecResult> {
 
 export async function execInJail(id: string | number, command: string): Promise<ExecResult> {
   return run(buildJailExecArgv(id, command))
+}
+
+/**
+ * obj 902605 — what docker recorded about how a jail ended.
+ *
+ * The jail is `--restart no` and NOT `--rm`, so an exited container stays until
+ * the next spawn's `docker rm -f` or a stop. The poller reads this in its `dead`
+ * branch, BEFORE anything removes the container, to tell an out-of-memory kill
+ * apart from a crash.
+ */
+export interface JailEndState {
+  /** docker State.Status ("exited", "running", "dead", ...). */
+  status: string | null
+  oomKilled: boolean
+  exitCode: number | null
+  /** docker State.Error, '' when none. */
+  error: string
+  /** HostConfig.Memory in bytes; 0 / null = no cap. */
+  memoryBytes: number | null
+  /** The `ok.session` label: which session this container ran. */
+  sessionId: string | null
+  finishedAt: string | null
+}
+
+export function buildJailInspectArgv(id: string | number): string[] {
+  return ['inspect', '--type', 'container', jailName(id)]
+}
+
+/** Parse `docker inspect <container>` JSON. Null on anything unreadable. Pure. */
+export function parseJailInspect(stdout: string): JailEndState | null {
+  let parsed: unknown
+  try { parsed = JSON.parse(stdout) } catch { return null }
+  const c = (Array.isArray(parsed) ? parsed[0] : parsed) as Record<string, unknown> | undefined
+  if (!c || typeof c !== 'object') return null
+  const st = (c.State ?? {}) as Record<string, unknown>
+  const hc = (c.HostConfig ?? {}) as Record<string, unknown>
+  const labels = ((c.Config as Record<string, unknown> | undefined)?.Labels ?? {}) as Record<string, unknown>
+  const mem = typeof hc.Memory === 'number' && hc.Memory > 0 ? hc.Memory : null
+  return {
+    status: typeof st.Status === 'string' ? st.Status : null,
+    oomKilled: st.OOMKilled === true,
+    exitCode: typeof st.ExitCode === 'number' ? st.ExitCode : null,
+    error: typeof st.Error === 'string' ? st.Error : '',
+    memoryBytes: mem,
+    sessionId: typeof labels['ok.session'] === 'string' ? labels['ok.session'] : null,
+    finishedAt: typeof st.FinishedAt === 'string' ? st.FinishedAt : null,
+  }
+}
+
+/**
+ * `docker inspect ok-jail-<id>` → {@link JailEndState}. Null when jails are off,
+ * the container is gone, or docker fails: never throws (a death must still route).
+ */
+export function inspectJailSync(
+  id: string | number,
+  env: NodeJS.ProcessEnv = process.env,
+  runner: SyncDockerRunner = (argv) => execFileSync('docker', argv, { encoding: 'utf8', timeout: 10_000, stdio: ['ignore', 'pipe', 'pipe'] }),
+): JailEndState | null {
+  if (!jailEnabled(env)) return null
+  try {
+    return parseJailInspect(runner(buildJailInspectArgv(id)))
+  } catch {
+    return null
+  }
 }
 
 /**

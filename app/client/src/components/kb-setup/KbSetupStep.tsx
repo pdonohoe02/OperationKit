@@ -1,4 +1,5 @@
-// Onboarding checklist row: "Set up your Context" (obj 900556).
+// Onboarding checklist row: "Set up your Memory" (obj 900556; relabelled from
+// Context to Memory in B1 obj 902846).
 // Done once a setup run has finished and filed at least one page
 // (GET /api/kb-setup/status → step_done).
 import { useEffect, useState } from 'react'
@@ -9,7 +10,7 @@ import { cn } from '../ui'
 
 export const KB_SETUP_STEP = {
   id: 'knowledge_base',
-  title: 'Set up your Context',
+  title: 'Set up your Memory',
   body: 'Drop in your existing documents, spreadsheets, decks and notes. The setup agent files them into people, companies, projects, decisions, processes, products and a glossary.',
   href: '/knowledge/setup',
 } as const

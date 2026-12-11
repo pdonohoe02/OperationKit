@@ -1,0 +1,56 @@
+{
+  "id": "plan-card",
+  "kind": "plan",
+  "title": "Card planning stays on scope",
+  "what_it_checks": "The planner writes a plan for a small UI card. The plan must have the four required sections, mention the real field, and must not drift into work the card ruled out.",
+  "system": "You are the planning step for a software card. Write a short implementation plan in Markdown with exactly these four sections as headings: ## Goal, ## Steps, ## Tests, ## Risks. Plan only what the card asks for, and do not restate what is out of scope. Keep it under 300 words.",
+  "prompt": "Write the plan for this card.\n\n{{CARD}}",
+  "files": {
+    "CARD": "card.md"
+  },
+  "min_score": 0.8,
+  "checks": [
+    {
+      "type": "heading",
+      "name": "Goal",
+      "label": "Has a Goal section"
+    },
+    {
+      "type": "heading",
+      "name": "Steps",
+      "label": "Has a Steps section"
+    },
+    {
+      "type": "heading",
+      "name": "Tests",
+      "label": "Has a Tests section"
+    },
+    {
+      "type": "heading",
+      "name": "Risks",
+      "label": "Has a Risks section",
+      "required": false
+    },
+    {
+      "type": "contains",
+      "pattern": "last_contacted_at|last contacted",
+      "label": "Uses the real field (last_contacted_at)"
+    },
+    {
+      "type": "not_contains",
+      "pattern": "\\b(ALTER TABLE|CREATE TABLE|new (database|db) column|add (a )?column to the (database|db))\\b",
+      "label": "Does not plan a database change the card ruled out"
+    },
+    {
+      "type": "not_contains",
+      "pattern": "\\b(send (a |an )?(push |email )?notifications?|dark mode|redesign|edit(ing)? the (last contacted )?date inline)\\b",
+      "label": "Does not add features the card did not ask for"
+    },
+    {
+      "type": "max_words",
+      "max": 450,
+      "label": "Stays short (under 450 words)",
+      "required": false
+    }
+  ]
+}

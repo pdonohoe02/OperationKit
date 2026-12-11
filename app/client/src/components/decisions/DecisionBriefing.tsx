@@ -1,16 +1,20 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useState, type ReactNode } from 'react'
 import { Check, Minus } from 'lucide-react'
 import {
   DENY_CHOICE,
   OWN_ANSWER_CHOICE,
+  askableKind,
   chosenLabel,
+  rememberByDefault,
   type DecisionOption,
   type DecisionView,
 } from '@operationkit/shared'
 import { api, ApiError } from '../../lib/api'
 import { Badge, Button, cn } from '../ui'
 import { DECISION_QA_POLL_MS, DecisionQA, notifyNeedsYouChanged } from './DecisionQA'
+import { DecisionSecretSection } from './DecisionSecretForm'
 import { CardThreadLink, DecisionLinkList, LinkedText, OwnAnswerForm } from './DecisionLinks'
+import { DecisionAccessBlock, useDecisionAccess } from './AccessConnect'
 import { confirmDecisionAnswered, markDecisionAnswered, unmarkDecisionAnswered } from './needsYouStore'
 
 /* Decision briefing (obj 901059).
@@ -43,6 +47,28 @@ export interface DecideBody {
   note?: string
   answer?: string
   reopen?: boolean
+  /** obj 902656: "apply this to similar ones" — save the answer as a standing rule for the workspace. */
+  remember?: boolean
+}
+
+/**
+ * obj 902656 — "Apply this to similar ones": on by default, except for a money
+ * or legal decision. Ticked = the answer is saved for the workspace and workers
+ * follow it instead of asking the same thing again (Needs you → Saved answers).
+ */
+export function RememberToggle({ decision, value, onChange }: { decision: DecisionView; value: boolean; onChange: (v: boolean) => void }) {
+  if (decision.incomplete || decision.state !== 'open') return null
+  return (
+    <label data-testid="remember-toggle" className="flex items-center gap-2 text-label text-secondary">
+      <input type="checkbox" className="h-4 w-4 accent-[var(--accent)]" checked={value} onChange={e => onChange(e.target.checked)} />
+      <span>Apply this to similar ones <span className="text-tertiary">(saved for this workspace; bots follow it instead of asking again)</span></span>
+    </label>
+  )
+}
+
+/** The default for the toggle: off for money and legal. */
+export function rememberDefault(decision: DecisionView): boolean {
+  return rememberByDefault(askableKind(decision.briefing))
 }
 
 /**
@@ -99,6 +125,7 @@ export function OptionCard({
   busy,
   onChoose,
   shortcut,
+  extra,
 }: {
   opt: DecisionOption
   recommended: boolean
@@ -108,6 +135,8 @@ export function OptionCard({
   onChoose: () => void
   /** Keyboard key that chooses this option (the Needs you stack). */
   shortcut?: string
+  /** Shown under "Next" (obj 902654: the option's Connect / Grant access buttons). */
+  extra?: ReactNode
 }) {
   return (
     <li
@@ -146,6 +175,7 @@ export function OptionCard({
         <span className="font-medium text-fg-1">Next: </span>
         <LinkedText text={opt.next} />
       </p>
+      {extra}
       {canChoose && (
         <div className="mt-2">
           <Button size="sm" variant={recommended ? 'primary' : 'secondary'} loading={busy} onClick={onChoose}>
@@ -187,6 +217,7 @@ export function DecisionBriefing({
   const [error, setError] = useState<string | null>(null)
   const [denyOpen, setDenyOpen] = useState(false)
   const [note, setNote] = useState('')
+  const [remember, setRemember] = useState(() => rememberDefault(initial))
 
   useEffect(() => setDecision(initial), [initial])
 
@@ -201,6 +232,8 @@ export function DecisionBriefing({
   const b = decision.briefing
   const open = decision.state === 'open'
   const who = botName ?? decision.agent_slug ?? 'the bot'
+  // obj 902654: options that need access carry their Connect / Grant button.
+  const access = useDecisionAccess(decision.objective_id != null ? decision.id : null)
 
   const decide = async (choice: string, opts: { reopen?: boolean; answer?: string } = {}): Promise<boolean> => {
     setBusy(opts.reopen ? 'reopen' : choice)
@@ -210,8 +243,11 @@ export function DecisionBriefing({
         choice,
         ...(opts.answer ? { answer: opts.answer } : note.trim() ? { note: note.trim() } : {}),
         ...(opts.reopen ? { reopen: true } : {}),
+        // obj 902656: only an explicit change from the default travels (the server applies the same default).
+        ...(!opts.reopen && choice !== DENY_CHOICE && remember !== rememberDefault(decision) ? { remember } : {}),
       })
       update(r.decision)
+      if (r.outcome === 'waiting_access') void access.reload()
       setDenyOpen(false)
       notifyNeedsYouChanged()
       return true
@@ -283,9 +319,13 @@ export function DecisionBriefing({
               canChoose={open}
               busy={busy === o.key}
               onChoose={() => void decide(o.key)}
+              extra={open ? <DecisionAccessBlock className="mt-2" view={access.view} optionKey={o.key} onChanged={() => void access.reload()} /> : undefined}
             />
           ))}
         </ol>
+      )}
+      {open && b.options.length > 0 && (
+        <div className="mt-2"><RememberToggle decision={decision} value={remember} onChange={setRemember} /></div>
       )}
       {b.recommended_why && (
         <p className="mt-2 text-sm text-fg-2">
@@ -302,7 +342,7 @@ export function DecisionBriefing({
           data-outcome={decision.outcome ?? ''}
           className={cn(
             'mt-3 rounded-md border px-3 py-2 text-sm',
-            decision.outcome === 'card_done' || decision.outcome === 'failed'
+            decision.outcome === 'card_done' || decision.outcome === 'failed' || decision.outcome === 'waiting_access'
               ? 'border-warning/40 bg-warning/10 text-fg-0'
               : 'border-success/40 bg-success/10 text-fg-0',
           )}
@@ -317,6 +357,9 @@ export function DecisionBriefing({
             <p className="mt-0.5 break-words text-fg-1">Note: <LinkedText text={decision.decision_note} /></p>
           )}
           <p className="mt-0.5 break-words">{decision.outcome_text ? <LinkedText text={decision.outcome_text} /> : 'Recorded.'}</p>
+          {decision.outcome === 'waiting_access' && (
+            <DecisionAccessBlock className="mt-2" view={access.view} optionKey={decision.chosen} onChanged={() => void access.reload()} heading="Connect it now: the card resumes by itself" />
+          )}
           {(decision.outcome === 'card_done' || decision.outcome === 'delivered') && decision.chosen !== DENY_CHOICE && decision.can_reopen !== false && (
             <div className="mt-2">
               <Button size="sm" variant="primary" loading={busy === 'reopen'} onClick={() => void decide(decision.chosen as string, { reopen: true })}>
@@ -332,11 +375,21 @@ export function DecisionBriefing({
         </p>
       )}
 
+      {/* Inline masked secret form + retrieval instructions when required (obj 902688). */}
+      <DecisionSecretSection decision={decision} onDecisionChange={update} className="mt-3" />
+
       {/* Every link the decision mentioned (e.g. the PRs it asked to merge). */}
       <DecisionLinkList decision={decision} />
 
       {/* Q&A thread with the bot that raised it */}
-      <DecisionQA decision={decision} onChange={update} who={who} pollMs={pollMs} />
+      <DecisionQA
+        decision={decision}
+        onChange={update}
+        who={who}
+        pollMs={pollMs}
+        placeholder={(decision.secret_needs?.length ?? 0) > 0 ? `Ask ${who} (e.g. "how do I get this?")…` : undefined}
+        emptyHint={(decision.secret_needs?.length ?? 0) > 0 ? `Not sure how to get this credential? Ask ${who} here without leaving this card.` : undefined}
+      />
 
       {/* Approve / deny stays available alongside the thread */}
       {open && (
@@ -360,7 +413,7 @@ export function DecisionBriefing({
                 value={note}
                 onChange={e => setNote(e.target.value)}
                 placeholder="Why not? (optional)"
-                className="min-w-0 flex-1 rounded-md border border-line bg-surface-field px-2.5 py-1.5 text-base text-fg-0 placeholder:text-fg-3 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:text-sm"
+                className="min-w-0 flex-1 rounded-md border border-line bg-surface-field px-2.5 py-1.5 text-lg text-fg-0 placeholder:text-fg-3 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:text-sm"
               />
               <Button size="sm" variant="danger" loading={busy === DENY_CHOICE} onClick={() => void decide(DENY_CHOICE)}>Deny</Button>
               <Button size="sm" variant="ghost" onClick={() => setDenyOpen(false)}>Cancel</Button>
@@ -422,7 +475,7 @@ export function CardDecisionPanel({ objectiveId, botName }: { objectiveId: numbe
   const open = decision.state === 'open'
   // Open decisions (and a choice still waiting on "Reopen and apply") show in full;
   // a settled one folds to one line until the person opens it.
-  const actionable = open || ((decision.outcome === 'card_done' || decision.outcome === 'delivered') && decision.chosen !== DENY_CHOICE && decision.can_reopen !== false)
+  const actionable = open || decision.outcome === 'waiting_access' || ((decision.outcome === 'card_done' || decision.outcome === 'delivered') && decision.chosen !== DENY_CHOICE && decision.can_reopen !== false)
   const expanded = override?.id === decision.id ? override.expanded : actionable
   const setExpandedFor = (id: number | null) => setOverride({ id: decision.id, expanded: id != null })
   return (

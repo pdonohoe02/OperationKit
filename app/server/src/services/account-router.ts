@@ -562,6 +562,21 @@ export function pickSeatOfKind(kind: AccountKind, filter?: (account: AccountSlot
 }
 
 /**
+ * Pick a healthy seat for a short-lived chat turn (obj 902680). Unlike a jailed
+ * board card, an Antigravity chat turn stages a fresh read-only copy of the
+ * seat's `~/.gemini` into a throwaway per-turn HOME and never writes back, so
+ * it can share a Google AI seat with a running card instead of failing while a
+ * card is active. Health, enabled state and credential checks still apply.
+ */
+export function pickChatSeatOfKind(kind: AccountKind, filter?: (account: AccountSlot) => boolean): AccountSlot | null {
+  loadState()
+  const seats = state.accounts.filter(a => kind !== 'claude' || isClaudeRotationSlot(a))
+  const opts = pickOptions(kind, filter)
+  if (kind === 'antigravity') opts.exclusive = () => false
+  return pickSeat(seats, opts)
+}
+
+/**
  * Is at least one seat of this engine CONNECTED (enabled, credential present)?
  * Health is not part of it: a cooling-down seat is still connected. Drives
  * whether the model pickers list Gemini 4 Neon (obj 901948).
@@ -723,6 +738,32 @@ export function claudePoolSummary(filter?: (account: AccountSlot) => boolean, no
     // The legacy server-token seat is only a fallback while no pasted seat
     // exists; dormant, it is not an account anyone would count.
     if (a.id === SANDBOX_ACCOUNT_ID && !seatCredentialUsable(a)) continue
+    out.total++
+    if (health === 'cooling_down' || health === 'credits_exhausted') {
+      out.limited++
+      if (health === 'cooling_down') {
+        const t = Date.parse(a.rateLimitResetsAt!)
+        if (earliest === null || t < earliest) earliest = t
+      }
+    } else if (health !== 'healthy' || !seatCredentialUsable(a)) out.signedOut++
+    else out.available++
+  }
+  out.earliestReset = earliest === null ? null : new Date(earliest).toISOString()
+  return out
+}
+
+/**
+ * Where the Google AI (Antigravity) seat pool stands, in counts only (obj 902680)
+ * — drives plain-language chat error messages when no Google AI seat can answer.
+ */
+export function antigravityPoolSummary(filter?: (account: AccountSlot) => boolean, now = Date.now()): ClaudePoolSummary {
+  loadState()
+  const out: ClaudePoolSummary = { total: 0, available: 0, limited: 0, signedOut: 0, earliestReset: null }
+  let earliest: number | null = null
+  for (const a of state.accounts) {
+    if (seatKind(a) !== 'antigravity' || (filter && !filter(a))) continue
+    const health = seatHealth(a, now)
+    if (health === 'disabled') continue
     out.total++
     if (health === 'cooling_down' || health === 'credits_exhausted') {
       out.limited++
@@ -1043,6 +1084,11 @@ export function dequeueSession(): QueuedSession | null {
   const next = state.queue.shift()!
   saveState()
   return next
+}
+
+/** obj 902840: is this card queued for a seat (all seats of its engine were busy or limited)? */
+export function isQueuedForSeat(objectiveId: number): boolean {
+  return state.queue.some(q => q.objectiveId === objectiveId)
 }
 
 export function getQueueDepth(): number {

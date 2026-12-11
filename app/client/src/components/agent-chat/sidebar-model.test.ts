@@ -134,4 +134,11 @@ describe('pending badge rules (obj 900866)', () => {
     expect(shouldAutoRead(b({ unread: true, marked_unread: true, unread_count: 2 }), true)).toBe(false)
     expect(shouldAutoRead(undefined, true)).toBe(false)
   })
+
+  it('does not re-read the open bot for replies that wait in reply threads (obj 902646)', () => {
+    // Only thread replies are unread: opening the bot cannot clear them, so it is not asked again.
+    expect(shouldAutoRead(b({ unread: true, unread_count: 2, thread_unread_count: 2 }), true)).toBe(false)
+    // A main-chat reply beside them is still read.
+    expect(shouldAutoRead(b({ unread: true, unread_count: 3, thread_unread_count: 2 }), true)).toBe(true)
+  })
 })

@@ -696,6 +696,8 @@ export function raiseLoopImport(db: Db, opts: RaiseImportOptions): RaiseImportRe
       agent_slug: ownerBot,
       actor: SYSTEM,
       briefing: briefing(proposal, importLoop.id),
+      // obj 902656: the import approval is the person's call by construction.
+      skipPolicy: true,
     })
     if (!raised.ok) throw new LoopError('invalid_input', `decision refused: ${raised.errors.join('; ')}`)
     const run = db.prepare(

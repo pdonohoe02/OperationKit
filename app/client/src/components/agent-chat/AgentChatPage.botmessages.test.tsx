@@ -1,19 +1,18 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { createRoot, type Root } from 'react-dom/client'
 import { MemoryRouter, Routes, Route } from 'react-router-dom'
-import { openHeaderMenu, pickHeaderMenuItem } from './botHeaderTestUtils'
+import { openHeaderMenu } from './botHeaderTestUtils'
 
-/* obj 900859 — bot-to-bot threads, on the screen.
+/* obj 902560 — no way into bot-to-bot threads from the agent chat.
 
-   The server proves send / wake / reply / authz (app/server/src/services/
-   agent-chat/bot-messaging.test.ts and routes/agent-chat-bot-messages.test.ts).
-   What only the page can get wrong, asserted here:
-     - the "Bot messages" button opens a panel listing THIS bot's threads (the
-       request carries ?bot=<slug>), and a thread opens with every entry;
-     - a chat row that started or relays a thread links to it;
-     - a relayed reply says it came from a bot thread, not "Answered by unknown";
-     - /chat/<slug>?bot_thread=<id> opens that thread directly;
-     - the panel is read-only: it never POSTs. */
+   Operator (2026-12-07): the ⋯ menu's "Bot messages" item (later "Agent
+   messages") only showed threads between this agent and other agents and was
+   not useful. Its UI entry points are gone: the menu item, the "Open agent
+   thread #N" links on chat rows, and the ?bot_thread=<id> deep link. The data
+   and the API stay (the server suites cover them: services/agent-chat/
+   bot-messaging.test.ts, routes/agent-chat-bot-messages.test.ts); only the
+   screen stops offering them. What stays on screen: a relayed reply still says
+   it came from an agent thread, not "Answered by unknown". */
 
 vi.mock('../../context/AuthContext', () => ({
   useAuth: () => ({ user: { id: 1, username: 'operator', role: 'admin' }, loading: false }),
@@ -77,7 +76,6 @@ function mount(path = '/chat/alpha') {
   })
 }
 
-const buttons = () => [...host.querySelectorAll('button')]
 const panel = () => host.querySelector('#bot-messages-panel')
 
 beforeEach(() => {
@@ -112,62 +110,37 @@ afterEach(() => {
   vi.unstubAllGlobals()
 })
 
-describe('Bot messages panel', () => {
-  it('is closed until the ⋯ menu item opens it, then lists this bot’s threads', async () => {
+const BOT_MESSAGE_LABELS = /bot messages|agent messages|hide agent messages|open agent thread/i
+const fetchedThreads = () => calls.some(c => c.url.includes('/api/agent-chat/bot-conversations'))
+
+describe('Bot messages has no entry point in the agent chat (obj 902560)', () => {
+  it('the ⋯ menu has no Bot messages / Agent messages item, and the rest of the menu is intact', async () => {
     await mount()
     await settle()
+    const items = await openHeaderMenu(host)
+    for (const gone of ['Bot messages', 'Agent messages', 'Hide agent messages']) expect(items).not.toContain(gone)
+    expect(items.some(i => BOT_MESSAGE_LABELS.test(i))).toBe(false)
+    expect(items).toEqual(expect.arrayContaining(['How to use Alpha', 'Clear conversation']))
+  })
+
+  it('no other control on the page opens it: no header button, no "Open agent thread" links on chat rows', async () => {
+    await mount()
+    await settle()
+    const controls = [...host.querySelectorAll('button, a, [role="button"], [role="menuitem"]')]
+    expect(controls.filter(c => BOT_MESSAGE_LABELS.test(`${c.textContent ?? ''} ${c.getAttribute('aria-label') ?? ''}`))).toEqual([])
     expect(panel()).toBeNull()
-    await pickHeaderMenuItem(host, 'Agent messages')
-    await until(() => (panel()?.textContent ?? '').includes('To Beta'))
-    // obj 902441: the same item now reads "Hide agent messages".
-    expect(await openHeaderMenu(host)).toContain('Hide agent messages')
-    expect(calls.some(c => c.url === '/api/agent-chat/bot-conversations?bot=alpha')).toBe(true)
-    expect(panel()?.textContent).toContain('To Beta')
-    expect(panel()?.textContent).toContain('Deploys go out on Tuesdays.')
-    expect(panel()?.textContent).toContain('#41 · ops')
-  })
-
-  it('opens one thread with the message, the tools the other bot used, its reply and the delivery status', async () => {
-    await mount()
-    await settle()
-    await pickHeaderMenuItem(host, 'Agent messages')
-    await until(() => (panel()?.textContent ?? '').includes('To Beta'))
-    ;[...panel()!.querySelectorAll('button')].find(b => (b.textContent ?? '').includes('To Beta'))!.click()
-    await until(() => /Alpha\s*and\s*Beta/.test(panel()?.textContent ?? '') && (panel()?.textContent ?? '').includes('Deploys go out on Tuesdays.'))
-    const text = panel()!.textContent ?? ''
-    expect(text).toMatch(/Alpha\s*and\s*Beta/)
-    expect(text).toContain('Agent conversation #41 · ops · Deploy days')
-    expect(text).toContain('What day do deploys go out?')
-    expect(text).toContain('Answered')
-    expect(text).toContain('for operator')
-    expect(panel()!.querySelector('[data-testid="bot-thread-tool"]')?.textContent).toContain('Beta used search')
-    expect(text).toContain('Deploys go out on Tuesdays.')
-    // Back to the list.
-    buttons().find(b => b.getAttribute('aria-label') === 'Back to all agent messages')!.click()
-    await settle()
-    expect(panel()?.textContent).toContain('To Beta')
-    // Read-only: the panel never writes.
-    expect(calls.filter(c => c.url.includes('bot-conversations') && c.method !== 'GET')).toHaveLength(0)
-  })
-
-  it('chat rows link to their thread, and a relayed reply says where it came from', async () => {
-    await mount()
-    await settle()
-    const links = buttons().filter(b => (b.textContent ?? '').trim() === 'Open agent thread #41')
-    // The message_bot tool line AND the relayed reply each link to the thread.
-    expect(links).toHaveLength(2)
+    // The rows that used to link (the message_bot tool line and the relayed reply) still render.
     const answeredBy = [...host.querySelectorAll('[data-testid="answered-by"]')].map(n => n.textContent ?? '')
     expect(answeredBy.some(t => t.includes('From an agent thread'))).toBe(true)
     expect(answeredBy.some(t => t.includes('Answered by unknown'))).toBe(false)
-    links[0].click()
-    await until(() => /Alpha\s*and\s*Beta/.test(panel()?.textContent ?? ''))
-    expect(panel()?.textContent).toMatch(/Alpha\s*and\s*Beta/)
-    expect(calls.some(c => c.url === '/api/agent-chat/bot-conversations/41')).toBe(true)
+    expect(fetchedThreads()).toBe(false)
   })
 
-  it('?bot_thread=<id> opens that thread directly', async () => {
+  it('an old ?bot_thread=<id> link opens the chat, not the thread panel', async () => {
     await mount('/chat/alpha?bot_thread=41')
+    await until(() => !!host.querySelector('#agent-chat-input'))
     await settle()
-    expect(panel()?.textContent).toMatch(/Alpha\s*and\s*Beta/)
+    expect(panel()).toBeNull()
+    expect(fetchedThreads()).toBe(false)
   })
 })

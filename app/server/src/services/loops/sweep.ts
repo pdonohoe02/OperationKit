@@ -20,9 +20,13 @@
  *           `loops_stuck_after_hours` (owner-approved default 48), measured from
  *           the loop's start (created / reopened / sent back) at the earliest;
  *        c. no unfinished linked card and no owner activity for 24 hours.
- *      A change writes `stuck` / `unstuck` with the reason; becoming stuck also
- *      queues a loop wake for the owner (`enqueueLoopWake` kind `stuck`). A loop
- *      that left `open` while stuck goes back to `ok` (`unstuck`, no wake).
+ *      A change writes `stuck` / `unstuck` with the reason. A loop that left
+ *      `open` while stuck goes back to `ok` (`unstuck`). Then the UNSTICK step
+ *      (obj 902669, unstick.ts): a stuck loop nobody picked up wakes its owner
+ *      bot once per stuck period (`enqueueLoopWake` kind `stuck`, with a
+ *      `unstick_wake` timeline line); a wake that could not be queued, failed,
+ *      or ended with the loop still stuck passes the loop to the workspace's
+ *      fallback bot, and after that marks it as needing a person, with the reason.
  *   3. IDLE NUDGES. An open, healthy loop whose owner bot has High Agency on
  *      (awake: switched on, routine enabled, not auto-paused) and that saw no
  *      activity at all for `loops_idle_nudge_hours` (12) gets ONE `idle` wake
@@ -32,10 +36,12 @@
  *   5. NOTIFICATIONS (§11). New loop events, read forward from
  *      `settings.loops_notify_event_cursor` (first run starts at the newest
  *      event, so history is never re-announced): `marked_complete` →
- *      `loops:review` (ON), `stuck` → `loops:stuck` (OFF by default),
- *      `handoff` → `loops:handoff` (OFF). One review alert per loop per review
- *      round: closing, sending back or dropping the loop marks it read, and
- *      `unstuck` clears the stuck alert. The bell links to the loop page.
+ *      `loops:review`, `stuck` → `loops:stuck`, `handoff` → `loops:handoff`
+ *      (all ON by default since obj 902818 — a stall or handoff an install
+ *      never visits the Feed to see is no longer silent). One review alert per
+ *      loop per review round: closing, sending back or dropping the loop marks
+ *      it read, and `unstuck` clears the stuck alert. The bell links to the
+ *      loop page.
  *
  * Nothing here is sent to chat, email or Telegram. Writes: `loop_events`
  * (through `appendLoopEvent`, the only writer), `loops.health / stuck_reason /
@@ -45,7 +51,8 @@ import type Database from 'better-sqlite3'
 import { formatLoopId, type LoopRow } from '../../../../shared/loops.js'
 import { classifyAccountability } from '../../lib/accountability.js'
 import { stalledWindowMinutes } from '../accountability.js'
-import { loopsEnabled, loopsIdleNudgeHours, loopsStuckAfterHours, nowIso, type LoopActor } from './core.js'
+import { loopsEnabled, loopsIdleNudgeHours, loopsStuckAfterHours, nowIso, parseDbTime, type LoopActor } from './core.js'
+import { advanceUnstick, type UnstickDeps } from './unstick.js'
 import { appendLoopEvent } from './events.js'
 import { readSetting } from '../../lib/settings.js'
 
@@ -74,8 +81,10 @@ const START_KINDS = ['created', 'reopened', 'sent_back']
 
 /** What the sweep calls outward, injectable so a test needs no bot files, WebSocket or mailer. */
 export interface LoopSweepDeps {
-  /** Queue one loop-only wake; returns whether a row was written. */
-  wake: (db: Db, w: { loopId: number; kind: 'stuck' | 'idle'; why: string; sourceId: number }) => boolean
+  /** Queue one loop-only idle wake; returns whether a row was written. (The stuck wake goes through `unstick`.) */
+  wake: (db: Db, w: { loopId: number; kind: 'idle'; why: string; sourceId: number }) => boolean
+  /** obj 902669: the unstick path (owner bot → fallback bot → a person). */
+  unstick: UnstickDeps
   /** Raise one bell notification (`notify` in services/notifier.ts). */
   notify: (args: { severity: 'normal'; title: string; message: string; source: string; kind: string; dedup_key: string; url: string }) => void
   /** Mark every unread alert with this dedup key read. */
@@ -93,6 +102,10 @@ export interface LoopSweepResult {
   mirrored: number
   stuck: number[]
   unstuck: number[]
+  /** obj 902669: loops whose owner (or fallback) bot was woken to unstick them in this pass. */
+  woken: number[]
+  /** Loops that no bot could take in this pass: they now need a person. */
+  needs_person: number[]
   nudged: number[]
   decisions_withdrawn: number
   notified: number
@@ -111,13 +124,7 @@ function cursorOf(db: Db, key: string): number | null {
   return Number.isSafeInteger(n) && n >= 0 ? n : null
 }
 
-/** `datetime('now')`-shaped ('YYYY-MM-DD HH:MM:SS', UTC) or ISO → epoch ms; null when unreadable. */
-export function parseDbTime(s: string | null | undefined): number | null {
-  if (!s) return null
-  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s) ? `${s.replace(' ', 'T')}Z` : s
-  const ms = Date.parse(iso)
-  return Number.isFinite(ms) ? ms : null
-}
+export { parseDbTime }
 
 function shortTitle(t: string | null | undefined, max = 80): string {
   const s = (t ?? '').replace(/\s+/g, ' ').trim() || '(untitled)'
@@ -329,7 +336,7 @@ export function stuckReasonFor(
 // ── the pass ─────────────────────────────────────────────────────────────────
 
 export function runLoopSweep(db: Db, deps: LoopSweepDeps, now: Date = new Date()): LoopSweepResult {
-  const out: LoopSweepResult = { ran: false, mirrored: 0, stuck: [], unstuck: [], nudged: [], decisions_withdrawn: 0, notified: 0 }
+  const out: LoopSweepResult = { ran: false, mirrored: 0, stuck: [], unstuck: [], woken: [], needs_person: [], nudged: [], decisions_withdrawn: 0, notified: 0 }
   if (!loopsEnabled(db)) return out
   out.ran = true
 
@@ -344,7 +351,7 @@ export function runLoopSweep(db: Db, deps: LoopSweepDeps, now: Date = new Date()
   const stuckAfterHours = loopsStuckAfterHours(db)
   const stalledAfterMinutes = stalledWindowMinutes(db)
   const cols = tableCols(db, 'objectives')
-  const active = db.prepare("SELECT * FROM loops WHERE state = 'open' OR health = 'stuck' ORDER BY id").all() as LoopRow[]
+  const active = db.prepare("SELECT * FROM loops WHERE state = 'open' OR health = 'stuck' OR unstick_stage IS NOT NULL ORDER BY id").all() as LoopRow[]
   const stuckNow = new Set<number>()
   for (const loop of active) {
     try {
@@ -352,16 +359,11 @@ export function runLoopSweep(db: Db, deps: LoopSweepDeps, now: Date = new Date()
       if (reason) stuckNow.add(loop.id)
       if (reason && loop.health !== 'stuck') {
         const at = nowIso()
-        const eventId = db.transaction(() => {
+        db.transaction(() => {
           db.prepare("UPDATE loops SET health = 'stuck', stuck_reason = ?, stuck_since = ? WHERE id = ?").run(reason, at, loop.id)
-          return appendLoopEvent(db, { loopId: loop.id, actor: SWEEP_ACTOR, kind: 'stuck', body: `Stuck: ${reason}.`, meta: { reason } })
+          appendLoopEvent(db, { loopId: loop.id, actor: SWEEP_ACTOR, kind: 'stuck', body: `Stuck: ${reason}.`, meta: { reason } })
         })()
         out.stuck.push(loop.id)
-        try {
-          deps.wake(db, { loopId: loop.id, kind: 'stuck', why: `${formatLoopId(loop.id)} is stuck: ${reason}. Unblock it, raise a decision if only a person can, or post an update.`, sourceId: eventId })
-        } catch (err) {
-          console.warn(`[loop-sweep] could not queue the stuck wake for ${formatLoopId(loop.id)}:`, err instanceof Error ? err.message : err)
-        }
       } else if (reason && loop.stuck_reason !== reason) {
         db.prepare('UPDATE loops SET stuck_reason = ? WHERE id = ?').run(reason, loop.id)
       } else if (!reason && loop.health === 'stuck') {
@@ -374,6 +376,15 @@ export function runLoopSweep(db: Db, deps: LoopSweepDeps, now: Date = new Date()
       }
     } catch (err) {
       console.warn(`[loop-sweep] health check of ${formatLoopId(loop.id)} failed:`, err instanceof Error ? err.message : err)
+    }
+    // obj 902669: the unstick path. A loop that is stuck and not picked up yet wakes its
+    // owner bot ONCE per stuck period; an ended wake is settled (outcome, fallback bot, person).
+    try {
+      const r = advanceUnstick(db, loop.id, deps.unstick)
+      if (r?.woken) out.woken.push(loop.id)
+      if (r?.stage === 'person') out.needs_person.push(loop.id)
+    } catch (err) {
+      console.warn(`[loop-sweep] unstick step of ${formatLoopId(loop.id)} failed:`, err instanceof Error ? err.message : err)
     }
   }
 
@@ -457,7 +468,7 @@ function notifyLoopEvents(db: Db, deps: LoopSweepDeps): number {
         deps.notify({
           severity: 'normal', source: LOOP_NOTIFY_SOURCE, kind: 'stuck', dedup_key: stuckAlertKey(e.loop_id), url,
           title: `${ref} ${title} is stuck`,
-          message: `${e.body ?? 'The loop is stuck.'} Its owner bot (${e.owner_bot}) has been woken.`,
+          message: `${e.body ?? 'The loop is stuck.'} Its owner bot (${e.owner_bot}) is woken to unstick it; the loop page shows what happened.`,
         })
         sent++
         break

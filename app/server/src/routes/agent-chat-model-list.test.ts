@@ -4,8 +4,10 @@
 // GET /api/models hands the card modal — same rows, same order — so no bot sees
 // a provider-specific or stale subset, and a model switched off in
 // Settings → Models disappears from every bot at once.
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import fs from 'fs'
+
+vi.mock('node-pty', () => ({ spawn: () => { throw new Error('node-pty is not available in this test') } }))
 import os from 'os'
 import path from 'path'
 import http from 'http'
@@ -24,7 +26,7 @@ process.env.AGENT_CHAT_PROVIDER = 'demo'
 const { initDb, getDb } = await import('../db/index.js')
 const { default: agentChat } = await import('./agent-chat.js')
 const { default: models } = await import('./models.js')
-const { setModelEnabled } = await import('../services/model-registry.js')
+const { setModelEnabled, registerEngineConnectedCheck } = await import('../services/model-registry.js')
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 type Loose = any
@@ -94,6 +96,27 @@ describe('bot model list = the model registry (obj 900863)', () => {
       expect(after).toEqual((await get('/api/models')).json.models)
     } finally {
       setModelEnabled(victim.id, true)
+    }
+  })
+
+  it('Gemini appears in both GET /api/models and GET /api/agent-chat/agents providers+models from the same connected-seat check (obj 902680)', async () => {
+    registerEngineConnectedCheck(() => false)
+    try {
+      const offModels = await get('/api/models')
+      const offBots = await get('/api/agent-chat/agents')
+      expect((offModels.json.models as Loose[]).some(m => m.engine === 'antigravity')).toBe(false)
+      expect((offBots.json.models as Loose[]).some(m => m.engine === 'antigravity')).toBe(false)
+      expect(offBots.json.providers.gemini).toBe(false)
+
+      registerEngineConnectedCheck(engine => engine === 'antigravity')
+      const onModels = await get('/api/models')
+      const onBots = await get('/api/agent-chat/agents')
+      expect((onModels.json.models as Loose[]).some(m => m.engine === 'antigravity')).toBe(true)
+      expect(onBots.json.models).toEqual(onModels.json.models)
+      expect(onBots.json.providers.gemini).toBe(true)
+      expect(onBots.json.default_models.gemini).toMatch(/^gemini-/)
+    } finally {
+      registerEngineConnectedCheck(() => false)
     }
   })
 })

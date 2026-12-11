@@ -26,6 +26,7 @@ export type LoopErrorCode =
   | 'card_in_other_loop' // 409: details.loop_id names the other loop
   | 'cards_running' // 409: complete refused, details.card_ids
   | 'open_decisions' // 409: complete refused, details.decision_ids
+  | 'fyi_not_allowed' // 409: complete as FYI refused, details.card_ids (obj 902832)
 
 const STATUS: Record<LoopErrorCode, number> = {
   invalid_input: 400,
@@ -37,6 +38,7 @@ const STATUS: Record<LoopErrorCode, number> = {
   card_in_other_loop: 409,
   cards_running: 409,
   open_decisions: 409,
+  fyi_not_allowed: 409,
 }
 
 export class LoopError extends Error {
@@ -124,6 +126,14 @@ export const SUMMARY_MAX = 4000
 /** ISO timestamp with milliseconds, the same shape the column defaults write. */
 export function nowIso(): string {
   return new Date().toISOString()
+}
+
+/** `datetime('now')`-shaped ('YYYY-MM-DD HH:MM:SS', UTC) or ISO → epoch ms; null when unreadable. */
+export function parseDbTime(s: string | null | undefined): number | null {
+  if (!s) return null
+  const iso = /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}(\.\d+)?$/.test(s) ? `${s.replace(' ', 'T')}Z` : s
+  const ms = Date.parse(iso)
+  return Number.isFinite(ms) ? ms : null
 }
 
 export function getLoop(db: Db, id: number): LoopRow | null {

@@ -89,7 +89,7 @@ function harness(transcripts: Map<string, string[]>, queued = new Set<number>())
       return true
     },
     hasUnanswered: (o: Objective) => uf.readUnansweredFollowUps(o, pathFor).length > 0,
-    resendUnanswered: (o: Objective) => uf.resendUnanswered(o, uf.readUnansweredFollowUps(o, pathFor), {
+    resendUnanswered: (o: Objective) => !!uf.resendUnanswered(o, uf.readUnansweredFollowUps(o, pathFor), {
       jsonlPathFor: pathFor,
       stamp: (m: string) => m,
       noteStart: (id: number) => reasons.noteStartReason(id, br.BOOT_RESUME_START_REASON, 'state-poller', 'unanswered'),

@@ -8,7 +8,8 @@ import path from 'path'
 import type { Objective } from '@operationkit/shared'
 import { getDb } from '../db/index.js'
 import { confirmPendingAnswers, releasePendingAnswers } from './decision-delivery.js'
-import { pickAccount, recordSessionStart, enqueueSession, seatCount, hasConnectedSeat } from './account-router.js'
+import { pickAccount, recordSessionStart, enqueueSession, seatCount, hasConnectedSeat, claudePoolSummary } from './account-router.js'
+import { recheckSoonestBenchedSeat, allClaudeSeatsDownMessage } from './seat-bench-recheck.js'
 import { SEAT_KIND_NAME } from './seat-pool.js'
 import { assignSeatForStart, recordSessionSeat } from './seat-assign.js'
 import { TRANSCRIPT_DIR } from '../config.js'
@@ -23,7 +24,9 @@ import { getModelEngine } from './model-registry.js'
 import { buildSpawnEnv } from './session-spawn-env.js'
 import { writeReviewerPlaywrightMcpConfig } from './session-reviewer-prompt.js'
 import { type ActiveSession, registerActiveSession } from './session-registry.js'
-import { computeIsolation, ensureWorktree, ensureWorktreeFailureReason, ensureWorktreeHookAssets } from './session-worktree.js'
+import { computeIsolation, ensureWorktree, ensureWorktreeFailureReason, ensureWorktreeHookAssets, worktreeBaseInfo, type WorktreeBaseInfo } from './session-worktree.js'
+import { claimStartNotes, queuedNotesPromptBlock, recordWorktreeBase, releaseStartNotes, worktreeBaseLogLine, worktreeBasePromptBlock } from './start-handoff.js'
+import type { QueuedFollowUp } from './followup-queue.js'
 import { resolveCommonDir } from './worktree-gitdir.js'
 import { claimObjectiveSession } from './objective-session-claim.js'
 import { logSessionStart } from './session-start-reasons.js'
@@ -123,17 +126,20 @@ export function emitSessionLeaseConflictWarning(objective: Objective, sessionId:
 }
 
 export async function startSession(objective: Objective): Promise<string> {
+  // obj 902606: notes left on the card while it waited, claimed by this start.
+  const claimed: { notes: QueuedFollowUp[] } = { notes: [] }
   try {
-    return await startSessionInner(objective)
+    return await startSessionInner(objective, claimed)
   } catch (err) {
     // obj 901151: answers this prompt claimed go back at once, so a failed
     // spawn never loses the owner's answer to the bot.
     releasePendingAnswers(getDb(), objective.id)
+    releaseStartNotes(getDb(), claimed.notes)
     throw err
   }
 }
 
-async function startSessionInner(objective: Objective): Promise<string> {
+async function startSessionInner(objective: Objective, claimed: { notes: QueuedFollowUp[] }): Promise<string> {
   // obj 900909 — refuse a spawn over the card's cost ceiling (explicit, or the
   // per-effort default) BEFORE any side effect. Throws SpendCeilingRefusedError
   // with the reason; callers leave the card's status untouched.
@@ -243,6 +249,7 @@ async function startSessionInner(objective: Objective): Promise<string> {
   let workdir = resolveWorkdir(objective)
   let hookSettingsPath: string | undefined
   let worktreeRoot: string | undefined
+  let baseInfo: WorktreeBaseInfo | null = null
   if (isolation) {
     const wtBranch = deriveWorktreeBranchName(objective)
     const wtPath = wtBranch ? ensureWorktree(objective, wtBranch) : null
@@ -250,6 +257,8 @@ async function startSessionInner(objective: Objective): Promise<string> {
       workdir = wtPath
       worktreeRoot = wtPath
       hookSettingsPath = ensureWorktreeHookAssets()
+      // obj 902606: null when an existing worktree was reused (nothing was branched now).
+      baseInfo = worktreeBaseInfo(objective.id)
     } else {
       // obj 902556 — append the real ensureWorktree failure reason (e.g. the
       // branch is already checked out in ANOTHER worktree) so this never reaches
@@ -261,7 +270,12 @@ async function startSessionInner(objective: Objective): Promise<string> {
       )
     }
   }
-  const prompt = buildPrompt(objective)
+  claimed.notes = claimStartNotes(getDb(), objective.id)
+  const prompt = [
+    buildPrompt(objective),
+    baseInfo ? worktreeBasePromptBlock(baseInfo) : '',
+    queuedNotesPromptBlock(claimed.notes),
+  ].filter(Boolean).join('\n\n')
   const logPath = path.join(TRANSCRIPT_DIR, `${sessionId}.log`)
   const jsonlPath = path.join(TRANSCRIPT_DIR, `${sessionId}.jsonl`)
 
@@ -271,7 +285,14 @@ async function startSessionInner(objective: Objective): Promise<string> {
   // when every seat of that engine is down — the next engine in the failover
   // order), then build the session's sign-in from that seat. No seat → queue.
   const cardEngine = getModelEngine(objective.model)
-  const assignment = assignSeatForStart(objective, cardEngine)
+  let assignment = assignSeatForStart(objective, cardEngine)
+  if (!assignment && cardEngine === 'claude') {
+    // obj 902607: every Claude seat is down. Before refusing, re-test the seat
+    // whose usage-limit reset is soonest (at most once per seat per 15 min):
+    // usage reset on Claude's side, or a wrong bench, puts it straight back.
+    const recheck = await recheckSoonestBenchedSeat()
+    if (recheck.cleared) assignment = assignSeatForStart(objective, cardEngine)
+  }
   if (!assignment) {
     const engineName = SEAT_KIND_NAME[cardEngine]
     // An engine with no seat at all is a setup problem, not a wait: fail
@@ -286,7 +307,9 @@ async function startSessionInner(objective: Objective): Promise<string> {
       throw new Error(`No ${engineName} seat is signed in. Sign in again in Settings → Seats; this card runs only on Gemini 4 Neon and will not run on Claude.`)
     }
     enqueueSession(objective.id)
-    const msg = `All ${engineName} seats are unavailable. Objective ${objective.id} queued for auto-retry.`
+    const msg = cardEngine === 'claude'
+      ? allClaudeSeatsDownMessage(objective.id, claudePoolSummary().earliestReset)
+      : `All ${engineName} seats are unavailable. Objective ${objective.id} queued for auto-retry.`
     console.log(`[session-manager] ${msg}`)
     throw new Error(msg)
   }
@@ -303,7 +326,7 @@ async function startSessionInner(objective: Objective): Promise<string> {
   console.log(`[session-manager] Session ${sessionId} -> account ${accountId} (${accountLabel}), HOME=${homeDir}, mode=tmux`)
 
   // Create log file with header — chmod 666 so ccuser can append from tmux
-  fs.writeFileSync(logPath, `=== Session ${sessionId} ===\nObjective: ${objective.title}\nStarted: ${new Date().toISOString()}\nAgent: ${objective.agent_context}\nAccount: ${accountId} (${accountLabel})\nMode: tmux stream-json\n${'='.repeat(50)}\n\n`)
+  fs.writeFileSync(logPath, `=== Session ${sessionId} ===\nObjective: ${objective.title}\nStarted: ${new Date().toISOString()}\nAgent: ${objective.agent_context}\nAccount: ${accountId} (${accountLabel})\nMode: tmux stream-json\n${baseInfo ? `${worktreeBaseLogLine(baseInfo)}\n` : ''}${'='.repeat(50)}\n\n`)
   fs.chmodSync(logPath, 0o666)
   // Write initial prompt as the first message so it shows in the chat UI
   const promptEvent = JSON.stringify({ type: 'prompt', text: prompt, title: objective.title, timestamp: new Date().toISOString() })
@@ -359,6 +382,7 @@ async function startSessionInner(objective: Objective): Promise<string> {
   confirmPendingAnswers(getDb(), objective.id)
   logSessionStart(getDb(), { objectiveId: objective.id, sessionId, kind: 'spawn' })
   recordSessionSeat(sessionId, accountId)
+  if (baseInfo) recordWorktreeBase(getDb(), objective, sessionId, baseInfo)
 
   // Record the tmux handle on the lease for observability (the guard itself only
   // needs objective_id + heartbeat).

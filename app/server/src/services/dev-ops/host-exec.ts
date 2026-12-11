@@ -146,6 +146,18 @@ export function runOnHost(image: string, runnerArgs: string[], opts: HostRunOpti
   return runner(image, runnerArgs, opts)
 }
 
+/**
+ * obj 902635: the Docker policy sidecar (install/docker-proxy) refuses the
+ * privileged helper with this wording when the install has HOST_RUNNER off.
+ * A caller maps it to `host_runner_off` + HOST_RUNNER_OFF_WHY (a plain reason,
+ * never the raw output).
+ */
+export const HOST_RUNNER_OFF_CODE = 'host_runner_off'
+export const HOST_RUNNER_OFF_WHY = 'the host runner is off on this install, so the loop cannot start a deploy on the server'
+export function isHostRunnerOffRefusal(text: string | null | undefined): boolean {
+  return /host runner, which is off on this install|set HOST_RUNNER="?on/i.test(String(text ?? ''))
+}
+
 /** The runner's last JSON line, redacted. Null when there is none. */
 export function parseRunnerJson(stdout: string): Record<string, unknown> | null {
   const lines = stdout.split('\n').map(l => l.trim()).filter(Boolean)

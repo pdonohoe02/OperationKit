@@ -16,9 +16,14 @@
  *
  *   Google — `brokerGoogle` + `callGoogleTool`: the session's MCP client talks to
  *     the broker's MCP endpoint. The refresh token and client secret stay on the
- *     host; the broker refreshes the access token and calls Gmail / Calendar
- *     itself, after enforcing the card's connector mode (`drafts_only` or
- *     `read_and_drafts`). There is no send, no event insert and no raw API path.
+ *     host; the broker refreshes the access token and calls Google itself, after
+ *     enforcing the card's connector mode (`drafts_only` or `read_and_drafts`)
+ *     and the grant's scopes. obj 902591: Drive, Docs, Sheets, Slides, Forms and
+ *     Calendar create/edit run as the owner's own account (catalogue:
+ *     lib/google-tool-catalog.ts). Gmail stays draft-only: there is no send
+ *     tool and no raw API path. obj 902821: mode `search_and_read_only` (one
+ *     granted bot, one workspace, one mailbox) is Gmail search + thread read
+ *     only; every other call is refused by name at dispatch.
  *
  *   Workspace MCP servers — `resolveRelayServer`: their access tokens were
  *     `CC_MCP_TOKEN_<id>` env vars; the broker now relays the session's JSON-RPC
@@ -53,10 +58,36 @@ import {
   sessionSecretKeyFilter,
   spawnActor,
 } from './session-spawn-env.js'
-import type { GoogleUse as GoogleMode } from './bot-session-scope.js'
-import { googleConnectorsFor, type GoogleConnectors } from './agent-chat/google-connectors.js'
+import {
+  GmailArgError,
+  GmailReadOnlyRefusal,
+  gmailReadThread,
+  gmailSearch,
+  googleApiClient,
+  googleConnectorsFor,
+  type GoogleConnectors,
+} from './agent-chat/google-connectors.js'
+import { getOAuthClientById as getGoogleOAuthClientById } from './user-google-connections.js'
+import {
+  findGoogleTool,
+  googleModeAllows as catalogModeAllows,
+  googleToolsForMode as catalogToolsForMode,
+  GOOGLE_SCOPE_MISSING_CODE,
+  GOOGLE_TOOLS as CATALOG_TOOLS,
+  SEARCH_READ_ONLY_TOOLS,
+  missingScopesFor,
+  scopeLabel,
+  SCOPE,
+  type GoogleAbsentReason,
+  type GoogleMode,
+  type GoogleToolDef as CatalogToolDef,
+} from '../lib/google-tool-catalog.js'
+import { GoogleArgError, WORKSPACE_TOOL_IMPLS } from './google-workspace-api.js'
+import { kindForAbsentReason, recordGoogleAccessRequest } from './google-access-requests.js'
 import { listServerRows, type McpServerRow } from './workspace-mcp-servers.js'
 import { frameAndScan } from './injection-telemetry.js'
+import { botGoogleReadAreas } from './bot-google-read.js'
+import { searchReadModeApplies } from './google-search-read-grants.js'
 
 // ── The card behind a request ───────────────────────────────────────────────
 
@@ -174,16 +205,29 @@ export function brokerGithubCredential(
   repoInput: string | null | undefined,
   db: Database.Database = getDb(),
 ): GithubCredential {
+  return githubCredentialForCard(card.objective, card.ownerUserId, repoInput, db)
+}
+
+/**
+ * The same resolution for a card the SERVER is working on with no session
+ * (the delivery loop, obj 902620): exactly the credential the card's own
+ * worker gets for `repo`, under the same checks. SERVER-ONLY result.
+ */
+export function githubCredentialForCard(
+  objective: Objective,
+  ownerUserId: number | null,
+  repoInput: string | null | undefined,
+  db: Database.Database = getDb(),
+): GithubCredential {
   const repo = normalizeGithubRepo(repoInput)
   if (!repo) return refuse(400, 'repo_required', 'Name the GitHub repository as owner/repo.')
-  if (!allowedGithubRepos(card.objective, db).has(repo)) {
+  if (!allowedGithubRepos(objective, db).has(repo)) {
     return refuse(
       403,
       'repo_out_of_scope',
-      `${repo} is not linked to this card's workspace (${card.workspace}). Link it in Settings → Workspaces → repos.`,
+      `${repo} is not linked to this card's workspace (${resolveWriteWorkspace(objective.workspace)}). Link it in Settings → Workspaces → repos.`,
     )
   }
-  const { objective, ownerUserId } = card
 
   // Settings → Secrets override, filtered exactly as the spawn env would be.
   try {
@@ -210,7 +254,7 @@ export function brokerGithubCredential(
     delegated: isDelegatedCard(objective),
     botScope: safeBotScope(objective),
   })
-  if (!decision.allowed) return refuse(403, `github_${decision.reason}`, githubRefusalText(decision.reason))
+  if (!decision.allowed) return refuse(403, `github_${decision.reason}`, githubRefusalText(decision.reason, decision.detail))
   let token: string | null = null
   try {
     token = ownerUserId != null ? getDecryptedForUser(ownerUserId, actor) : null
@@ -221,8 +265,17 @@ export function brokerGithubCredential(
   return { ok: true, token, repo, source: 'connection' }
 }
 
-function githubRefusalText(reason: ConnectorDenyReason): string {
-  return `GitHub is not available to this card (${reason}). The card owner controls this in Settings → Connectors → GitHub.`
+/**
+ * Names the rule that refused (obj 902823): the bot's own list, the owner's
+ * Who can use it rule, a key, or delegated work. An unlinked repo is refused
+ * earlier as `repo_out_of_scope`.
+ */
+function githubRefusalText(reason: ConnectorDenyReason, detail = ''): string {
+  const where =
+    reason === 'bot_scope'
+      ? "An admin changes a bot's connector list on the bot's settings page; the owner's Who can use it rule cannot widen it."
+      : 'The card owner controls this in Settings → Connectors → GitHub → Who can use it.'
+  return `GitHub is not available to this card (${reason}${detail ? `: ${detail}` : ''}). ${where}`
 }
 
 /** Parse a git credential-helper request (`key=value` lines). */
@@ -239,12 +292,48 @@ export function parseGitCredentialRequest(text: string): Record<string, string> 
 // ── Google Workspace ────────────────────────────────────────────────────────
 
 export type GoogleAccess =
-  | { ok: true; mode: GoogleMode; email: string; connectors: GoogleConnectors }
+  | {
+      ok: true
+      mode: GoogleMode
+      /** obj 902662: services the owner opened READ-ONLY to this drafts-only bot (empty otherwise). */
+      readAreas: string[]
+      email: string
+      /** Space-separated scopes the owner granted (from the masked summary; no token). */
+      scopes: string
+      connectors: GoogleConnectors
+      /** The card + owner, for tools that call Google directly and for access-request records. */
+      card?: BrokerCard
+    }
   | BrokerRefusal
 
 /** The card's Google connector mode. A scoped bot keeps its pack's mode; every other card is read_and_drafts. */
 export function googleModeFor(objective: Objective): GoogleMode {
   return safeBotScope(objective)?.google ?? 'read_and_drafts'
+}
+
+/**
+ * The mode the broker ENFORCES for a card, given the owner's connected address
+ * (obj 902821): `search_and_read_only` when a search-read grant names this
+ * bot, this workspace and exactly this mailbox; otherwise the pack's mode.
+ */
+export function effectiveGoogleMode(objective: Objective, email: string | null | undefined): GoogleMode {
+  const base = googleModeFor(objective)
+  if (base !== 'drafts_only') return base
+  try {
+    return searchReadModeApplies(getDb(), safeBotScope(objective), resolveWriteWorkspace(objective.workspace), email) ? 'search_and_read_only' : base
+  } catch {
+    return base
+  }
+}
+
+/** obj 902662: services the card owner allowed this drafts-only bot to READ, in this workspace. */
+export function googleReadAreasFor(objective: Objective, ownerUserId: number | null = resolveActingUserId(objective)): string[] {
+  if (googleModeFor(objective) !== 'drafts_only') return []
+  try {
+    return botGoogleReadAreas(getDb(), safeBotScope(objective), objective.workspace, ownerUserId)
+  } catch {
+    return []
+  }
 }
 
 /**
@@ -269,86 +358,75 @@ export function brokerGoogle(card: BrokerCard): GoogleAccess {
   if (!decision.allowed) {
     return refuse(403, `google_${decision.reason}`, `Google Workspace is not available to this card (${decision.reason}).`)
   }
-  let email = ''
+  let summary: ReturnType<typeof getGoogleSummary> = null
   try {
-    email = getGoogleSummary(ownerUserId)?.google_email ?? ''
+    summary = getGoogleSummary(ownerUserId)
   } catch {
-    email = ''
+    summary = null
   }
+  const email = summary?.google_email ?? ''
   if (!email) return refuse(404, 'google_not_connected', 'The card owner has not connected Google (Settings → Account → Google Workspace).')
+  let clientOk = false
+  try {
+    clientOk = getGoogleOAuthClientById(summary?.client_id ?? '') !== null
+  } catch {
+    clientOk = false
+  }
+  if (!clientOk) {
+    return refuse(409, 'google_client_unknown', "The card owner's Google connection was made with a sign-in app this server no longer has; they need to connect Google again.")
+  }
   const connectors = googleConnectorsFor({
     userId: ownerUserId,
     agent: objective.agent_context || 'general',
     workspace: objective.workspace,
     actor,
   })
-  return { ok: true, mode: googleModeFor(objective), email, connectors }
+  const mode = effectiveGoogleMode(objective, email)
+  // search_and_read_only is exactly its own tool list: the read toggle (obj 902662) adds nothing to it.
+  const readAreas = mode === 'search_and_read_only' ? [] : googleReadAreasFor(objective, ownerUserId)
+  return { ok: true, mode, readAreas, email, scopes: summary?.scopes ?? '', connectors, card }
 }
 
-export interface GoogleToolDef {
-  name: string
-  description: string
-  /** `read` needs read_and_drafts; `draft` is allowed in both modes. */
-  needs: 'read' | 'draft'
-  inputSchema: Record<string, unknown>
-}
-
-export const GOOGLE_TOOLS: readonly GoogleToolDef[] = [
-  {
-    name: 'gmail_list_inbox',
-    needs: 'read',
-    description: "List recent messages in the card owner's Gmail inbox (sender, subject, date, preview).",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        limit: { type: 'number', description: 'How many messages (1-50, default 20).' },
-        unread_only: { type: 'boolean', description: 'Only unread messages.' },
-      },
-    },
-  },
-  {
-    name: 'gmail_read_message',
-    needs: 'read',
-    description: 'Read one Gmail message by id (from gmail_list_inbox).',
-    inputSchema: { type: 'object', properties: { id: { type: 'string' } }, required: ['id'] },
-  },
-  {
-    name: 'gmail_create_draft',
-    needs: 'draft',
-    description: "Save an email DRAFT in the card owner's Gmail Drafts folder. Nothing is sent; the owner sends it.",
-    inputSchema: {
-      type: 'object',
-      properties: {
-        to: { type: 'string' },
-        subject: { type: 'string' },
-        body: { type: 'string' },
-        in_reply_to: { type: 'string', description: 'Gmail message id this replies to (optional).' },
-      },
-      required: ['to', 'subject', 'body'],
-    },
-  },
-  {
-    name: 'calendar_list_events',
-    needs: 'read',
-    description: "List events on the card owner's primary Google Calendar between two ISO times.",
-    inputSchema: {
-      type: 'object',
-      properties: { from: { type: 'string' }, to: { type: 'string' } },
-      required: ['from', 'to'],
-    },
-  },
-]
+/** The broker's tool list: ONE catalogue shared with the prompt and Settings (lib/google-tool-catalog.ts). */
+export type GoogleToolDef = CatalogToolDef
+export const GOOGLE_TOOLS: readonly GoogleToolDef[] = CATALOG_TOOLS
 
 /** True when the mode permits the tool. Enforced before ANY upstream request. */
-export function googleModeAllows(mode: GoogleMode, tool: GoogleToolDef): boolean {
-  return tool.needs === 'draft' || mode === 'read_and_drafts'
+export function googleModeAllows(mode: GoogleMode, tool: GoogleToolDef, readAreas: readonly string[] = []): boolean {
+  return catalogModeAllows(mode, tool, readAreas)
 }
 
-export function googleToolsForMode(mode: GoogleMode): GoogleToolDef[] {
-  return GOOGLE_TOOLS.filter(t => googleModeAllows(mode, t))
+export function googleToolsForMode(mode: GoogleMode, readAreas: readonly string[] = []): GoogleToolDef[] {
+  return catalogToolsForMode(mode, readAreas)
 }
 
 export class GoogleToolRefusal extends Error {}
+
+/** Starts every refusal made because the card is in `search_and_read_only` mode. */
+export const GMAIL_READ_ONLY_CODE = 'GMAIL_READ_ONLY'
+
+/**
+ * The owner's grant lacks a scope a tool needs (obj 902591). The message starts
+ * with `GOOGLE_PERMISSION_MISSING` and tells the worker the card already shows
+ * the owner an "Add Google permission" button, so it reports once and stops.
+ */
+export class GoogleScopeMissing extends GoogleToolRefusal {
+  constructor(readonly tool: string, readonly missing: string[]) {
+    const labels = [...new Set(missing.map(scopeLabel))].join(', ')
+    super(
+      `${GOOGLE_SCOPE_MISSING_CODE}: ${tool} needs Google permission the card owner has not granted yet (${labels}: ${missing.join(' ')}). ` +
+        'The card now shows the owner an "Add Google permission" button; tell the user that once and stop this line of work. Do not retry and do not use any other Google login.',
+    )
+  }
+}
+
+/** Scopes a call needs on top of the tool's own: a `folder_id` move needs Drive. */
+function extraScopeGroups(tool: GoogleToolDef, args: Record<string, unknown>): string[][] {
+  if (tool.needs === 'write' && typeof args.folder_id === 'string' && args.folder_id.trim()) {
+    return [[SCOPE.drive, SCOPE.driveFile]]
+  }
+  return []
+}
 
 /**
  * Run one Google tool for a card. Mode and connector availability are checked
@@ -359,10 +437,71 @@ export async function callGoogleTool(
   name: string,
   args: Record<string, unknown>,
 ): Promise<unknown> {
-  const tool = GOOGLE_TOOLS.find(t => t.name === name)
+  // obj 902821: a search_and_read_only card may call three read tools and
+  // nothing else. Checked by NAME first, before the catalogue lookup, so a
+  // send / delete / trash / label / archive / settings / draft call (a real
+  // tool or a made-up name) is refused here, with no Google request.
+  if (access.mode === 'search_and_read_only' && !SEARCH_READ_ONLY_TOOLS.includes(name)) {
+    throw new GoogleToolRefusal(
+      `${GMAIL_READ_ONLY_CODE}: ${name || '(no tool)'} is refused. This card's Google mode is search_and_read_only: it may only search and read Gmail (${SEARCH_READ_ONLY_TOOLS.join(', ')}). ` +
+        'It cannot send, draft, delete, trash, label or archive mail, change settings, or use any other Google service. Nothing was sent or changed.',
+    )
+  }
+  const tool = findGoogleTool(name)
   if (!tool) throw new GoogleToolRefusal(`Unknown tool: ${name}`)
-  if (!googleModeAllows(access.mode, tool)) {
-    throw new GoogleToolRefusal(`${name} is not allowed: this card's Google mode is ${access.mode} (drafts only, no reading).`)
+  if (!googleModeAllows(access.mode, tool, access.readAreas ?? [])) {
+    throw new GoogleToolRefusal(
+      tool.onlyIn && !tool.onlyIn.includes(access.mode)
+        ? `${name} is not allowed: this card's Google mode is ${access.mode}. ${name} exists only for a bot the owner granted read-only Gmail search (mode ${tool.onlyIn.join(', ')}).`
+        : `${name} is not allowed: this card's Google mode is ${access.mode} (drafts only: no reading, no file or event changes).`,
+    )
+  }
+  const missing = missingScopesFor({ scopes: [...tool.scopes, ...extraScopeGroups(tool, args)] }, access.scopes)
+  if (missing.length) {
+    if (access.card) {
+      recordGoogleAccessRequest({
+        objectiveId: access.card.objective.id,
+        ownerUserId: access.card.ownerUserId,
+        kind: 'add_permission',
+        reason: 'scope_missing',
+        missingScopes: missing,
+        tool: name,
+      })
+    }
+    throw new GoogleScopeMissing(name, missing)
+  }
+  if (name === 'gmail_search' || name === 'gmail_read_thread') {
+    if (!access.card || access.card.ownerUserId == null) throw new GoogleToolRefusal('This card has no owner, so no Google account applies.')
+    const { objective, ownerUserId } = access.card
+    const api = googleApiClient({
+      userId: ownerUserId,
+      agent: objective.agent_context || 'general',
+      workspace: objective.workspace,
+      actor: spawnActor(objective, ownerUserId),
+    })
+    try {
+      return name === 'gmail_search' ? await gmailSearch(api, args) : await gmailReadThread(api, args)
+    } catch (err) {
+      if (err instanceof GmailArgError || err instanceof GmailReadOnlyRefusal) throw new GoogleToolRefusal(err.message)
+      throw err
+    }
+  }
+  const impl = WORKSPACE_TOOL_IMPLS[name]
+  if (impl) {
+    if (!access.card || access.card.ownerUserId == null) throw new GoogleToolRefusal('This card has no owner, so no Google account applies.')
+    const { objective, ownerUserId } = access.card
+    const api = googleApiClient({
+      userId: ownerUserId,
+      agent: objective.agent_context || 'general',
+      workspace: objective.workspace,
+      actor: spawnActor(objective, ownerUserId),
+    })
+    try {
+      return await impl(api, args)
+    } catch (err) {
+      if (err instanceof GoogleArgError) throw new GoogleToolRefusal(err.message)
+      throw err
+    }
   }
   const str = (k: string) => (typeof args[k] === 'string' ? (args[k] as string).trim() : '')
   const { mail, calendar } = access.connectors
@@ -411,17 +550,43 @@ export async function callGoogleTool(
  */
 export function googleToolResultForSession(card: BrokerCard, toolName: string, out: unknown): string {
   const text = JSON.stringify(out, null, 2)
-  const tool = GOOGLE_TOOLS.find(t => t.name === toolName)
+  const tool = findGoogleTool(toolName)
   if (!tool || tool.needs !== 'read') return text
   return frameAndScan(
     {
-      source: toolName.startsWith('calendar') ? 'calendar' : 'email',
+      source: tool.area === 'gmail' ? 'email' : tool.area === 'calendar' ? 'calendar' : 'google-drive',
       scope: card.workspace,
       label: toolName,
       text,
     },
     { objectiveId: card.objective.id, workspace: card.workspace, reader: `card:${card.objective.id}` },
   )
+}
+
+/**
+ * Turn a Google refusal into the card's ONE owner prompt (obj 902591). A
+ * reviewer (read-only) session and an ownerless card record nothing: nobody
+ * could act on the button. Returns what was recorded.
+ */
+export function googleRefusalAccessRequest(
+  card: BrokerCard,
+  refusal: BrokerRefusal,
+  tool: string | null,
+): { kind: 'connect' | 'access'; reason: GoogleAbsentReason } | null {
+  if (card.claims.readOnly || card.ownerUserId == null) return null
+  const code = refusal.code.replace(/^google_/, '')
+  let reason: GoogleAbsentReason | null = null
+  if (code === 'not_connected') reason = 'not_connected'
+  else if (code === 'client_unknown') reason = 'client_unknown'
+  else if (code === 'token_unreadable') reason = 'token_unreadable'
+  else if (code === 'delegated_card') reason = 'delegated_card'
+  else if (code === 'bot_scope') reason = 'bot_scope'
+  else if (code === 'access_rule' || code === 'key_connector') reason = 'access_rule'
+  else if (code === 'cross_user' || code === 'no_grant') reason = 'not_connected'
+  if (!reason) return null
+  const kind = kindForAbsentReason(reason) === 'access' ? 'access' : 'connect'
+  recordGoogleAccessRequest({ objectiveId: card.objective.id, ownerUserId: card.ownerUserId, kind, reason, tool })
+  return { kind, reason }
 }
 
 // ── Workspace MCP relay ─────────────────────────────────────────────────────

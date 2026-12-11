@@ -74,6 +74,8 @@ export const MEMORY_EVENT_KIND_GROUPS = {
     'loop.decision_raised', 'loop.decision_answered', 'loop.helper_added', 'loop.helper_removed',
     'loop.helper_reply', 'loop.handoff', 'loop.goal_changed', 'loop.marked_complete', 'loop.sent_back',
     'loop.closed', 'loop.dropped', 'loop.reopened', 'loop.stuck', 'loop.unstuck',
+    'loop.unstick_wake', 'loop.unstick_failed', 'loop.needs_person',
+    'loop.card_result', 'loop.close_undone',
   ],
 } as const
 

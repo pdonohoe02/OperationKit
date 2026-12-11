@@ -33,7 +33,13 @@ const sendFollowUpMock = vi.fn()
 
 vi.mock('../services/session-manager.js', async importOriginal => {
   const actual = await importOriginal<Record<string, unknown>>()
-  return { ...actual, sendFollowUp: (...args: unknown[]) => sendFollowUpMock(...args) }
+  // obj 902752: the /message route calls sendFollowUpHeld (sendFollowUp
+  // wrapped with the respawn hold), not bare sendFollowUp — stub both.
+  return {
+    ...actual,
+    sendFollowUp: (...args: unknown[]) => sendFollowUpMock(...args),
+    sendFollowUpHeld: (...args: unknown[]) => sendFollowUpMock(...args),
+  }
 })
 
 const { initDb, getDb } = await import('../db/index.js')

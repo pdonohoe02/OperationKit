@@ -19,9 +19,12 @@ export interface RoutineSummary {
   agent_context: string
   project: string | null
   category: string
+  /** Cards really running now (obj 902559: never cancelled / review; a paused task counts only live sessions). */
   pending: number
-  // obj 2384 — the owning Strategy (a delegate_mode objective), null when the
-  // routine is standalone.
+  /** When the schedule matches next, also while paused (obj 902559; older servers omit it). */
+  schedule_next_at?: string | null
+  // obj 2384 — the owning Strategy of an OLD routine (strategies are no longer
+  // created, obj 902559), null when the routine is standalone.
   strategy_objective_id: number | null
   strategy_title: string | null
   // obj 64 Part B — script routines + auto-pause. Optional so an older server
@@ -49,20 +52,13 @@ export function isAutoPaused(r: Pick<RoutineSummary, 'enabled' | 'auto_paused_at
   return !r.enabled && !!r.auto_paused_at
 }
 
-/** A delegator objective that can own/steer Jobs (GET /api/admin/strategies). */
-export interface StrategyOption {
-  id: number
-  title: string
-  workspace: string
-  status: string
-  depth: number | null
-}
-
-/** Payload for authoring a strategy-owned recurring Job (POST /strategy-jobs). */
+/**
+ * Payload for "New scheduled task" (POST /api/admin/strategy-jobs). Hour, minute
+ * and days are on the ROUTINE CLOCK (`routineClockTz`); the dialog converts the
+ * viewer's local time first. No strategy fields: strategies are obsolete for
+ * scheduling (obj 902559); the API still accepts them from old callers.
+ */
 export interface StrategyJobInput {
-  strategy_objective_id?: number
-  strategy_title?: string
-  strategy_description?: string
   workspace: string
   job_title: string
   job_prompt: string
@@ -72,13 +68,16 @@ export interface StrategyJobInput {
   minute?: number
   day_of_week?: number
   day_of_month?: number
+  /** weekdays only, when the local evening hour lands on other days on the routine clock. */
+  days_of_week?: number[]
   enabled?: boolean
 }
 
 interface UseRoutinesResult {
   routines: RoutineSummary[]
   routinesEnabled: boolean
-  strategies: StrategyOption[]
+  /** The zone routine crons are read in (the server process zone; 'UTC' when an older server does not say). */
+  routineClockTz: string
   loading: boolean
   error: string | null
   refresh: () => Promise<void>
@@ -86,6 +85,12 @@ interface UseRoutinesResult {
   createStrategyJob: (input: StrategyJobInput) => Promise<{ ok: boolean; error?: string }>
   /** One-click resume of an auto-paused routine (POST /api/admin/routines/:id/resume). */
   resume: (id: number) => Promise<{ ok: boolean; error?: string }>
+  /**
+   * Pause (turn off) or turn on a routine (obj 902604): POST
+   * /api/admin/routines/:id/pause | /enable. A paused routine never fires and
+   * never raises a "stopped firing" alert.
+   */
+  setEnabled: (id: number, enabled: boolean) => Promise<{ ok: boolean; error?: string }>
 }
 
 function errorBody<T extends object>(e: unknown): Partial<T> {
@@ -101,20 +106,16 @@ function errorBody<T extends object>(e: unknown): Partial<T> {
 export function useRoutines(): UseRoutinesResult {
   const [routines, setRoutines] = useState<RoutineSummary[]>([])
   const [routinesEnabled, setRoutinesEnabled] = useState(true)
-  const [strategies, setStrategies] = useState<StrategyOption[]>([])
+  const [routineClockTz, setRoutineClockTz] = useState('UTC')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState<string | null>(null)
 
   const refresh = useCallback(async () => {
     try {
-      const [data, sdata] = await Promise.all([
-        api.get<{ routines_enabled: boolean; routines: RoutineSummary[] }>('/admin/routines'),
-        // Strategy list is best-effort — the routines table renders without it.
-        api.get<{ strategies: StrategyOption[] }>('/admin/strategies').catch(() => null),
-      ])
+      const data = await api.get<{ routines_enabled: boolean; routine_clock_tz?: string; routines: RoutineSummary[] }>('/admin/routines')
       setRoutines(Array.isArray(data.routines) ? data.routines : [])
       setRoutinesEnabled(!!data.routines_enabled)
-      if (sdata) setStrategies(Array.isArray(sdata.strategies) ? sdata.strategies : [])
+      setRoutineClockTz(typeof data.routine_clock_tz === 'string' && data.routine_clock_tz ? data.routine_clock_tz : 'UTC')
       setError(null)
     } catch (e) {
       setError(e instanceof Error ? e.message : 'Could not load scheduled tasks')
@@ -176,5 +177,20 @@ export function useRoutines(): UseRoutinesResult {
     }
   }, [refresh])
 
-  return { routines, routinesEnabled, strategies, loading, error, refresh, runNow, createStrategyJob, resume }
+  const setEnabled = useCallback(async (id: number, enabled: boolean) => {
+    try {
+      await api.post(`/admin/routines/${id}/${enabled ? 'enable' : 'pause'}`)
+      void refresh()
+      return { ok: true }
+    } catch (e) {
+      if (e instanceof ApiError) {
+        const body = errorBody<{ error?: string }>(e)
+        void refresh()
+        return { ok: false, error: body.error || e.message }
+      }
+      return { ok: false, error: e instanceof Error ? e.message : 'Could not change the scheduled task' }
+    }
+  }, [refresh])
+
+  return { routines, routinesEnabled, routineClockTz, loading, error, refresh, runNow, createStrategyJob, resume, setEnabled }
 }

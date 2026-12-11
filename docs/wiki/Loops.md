@@ -40,6 +40,18 @@ way, prompts are byte-identical, and `/api/loops/*` answers `403 loops_disabled`
 - Only a person closes, sends back, drops or reopens. Who may: an admin of the loop's workspace, or the person
   who asked (`mayPersonCloseLoop`, `services/loops/access.ts`). These routes are browser-only, never an
   agent key. Nothing auto-closes.
+- **Close also closes the cards (obj 902832).** The Close box is ticked "Also mark N review cards done". A card
+  with an unmerged pull request, a failed AI review, an open decision or a blocker is never closed this way: it
+  stays open and is listed with the reason. "Ready to close" rows on the Feed and on Needs you have a one-click
+  Close with an Undo, and several ticked loops close in one click. Undo puts the loop back in review and the
+  cards it closed back in review.
+- **FYI loops (obj 902832).** When no card in the loop shipped a change (no pull request, nothing written or sent
+  outside), the owner bot may complete it as an FYI: it shows as "Completed (FYI)" in the Feed and never waits in
+  Ready to close. The server checks this itself; if it cannot prove it, the loop goes to review as usual.
+- **Read-only cards close themselves (obj 902832).** A top-level card in a loop that finished cleanly with no pull
+  request and no outside write, send or spend goes to done by itself, and its summary and ARTIFACT.md link are
+  posted on the loop timeline. Anything the server cannot prove read-only still stops for a person. Switch:
+  `settings.loops_auto_close_readonly_cards` (on by default; `0` turns it off).
 - The feed shows ONE status per loop from `loopDisplayStatus()` (`app/shared/loops.ts`): needs you, stuck,
   working, complete and waiting for review, closed, dropped. The client never re-derives it.
 
@@ -67,6 +79,7 @@ way, prompts are byte-identical, and `/api/loops/*` answers `403 loops_disabled`
 | Bot chat tools, the loops prompt block, loop wakes | `services/agent-chat/loop-tools.ts`, `services/loops/prompt.ts`, `services/agent-chat/loop-wakes.ts` | — |
 | Card worker's "Part of a loop" line | `services/loops/worker-prompt.ts`, `GET /api/internal/objectives/:id/loop` | — |
 | Sweep (card mirror, stuck, idle nudges, bell alerts) | `services/loops/sweep.ts`, `sweep-host.ts` (host only, every 5 min, no model) | — |
+| Unstick: the owner bot is woken when a loop goes stuck (or from the Unstick button), then the fallback bot, then the person | `services/loops/unstick.ts`, `unstick-host.ts`, `lib/unstick-wake.ts`, `client/src/components/loop-page/UnstickButton.tsx` | `tests/smoke/loop-unstick/` |
 | High Agency "Close your loops" step and wake routes | `services/agent-chat/high-agency.ts`, `routes/internal-loop-wake.ts` | — |
 | Feed `/feed` (top-level nav item with the badge; `/loops` redirects there; obj 902316): decisions pinned, then every other loop open → ready to close → closed by last worked on, paged by `GET /api/loops/feed` | `client/src/components/feed/`, `server/src/services/loops/feed-page.ts` | `tests/smoke/calm-902316-feed/` |
 | Bot Loops tab | `client/src/components/loops/`, `agent-chat/BotLoopsTab.tsx` | `tests/smoke/loops-feed/` |
@@ -107,3 +120,28 @@ stay where they are as history, and `vault_path` does not change. The event log 
 `note.open_loop` row stays and the kind stays in `MEMORY_EVENT_KINDS`. The bot-memory redactor still scrubs an
 `open-loops.md` write (an old agent file may still write one). `openLoops` in `GET /api/briefing/briefing` and
 MCP `board_briefing` is a different thing (it reads `tasks/*.md`) and is unchanged.
+
+## Unstick: a stuck loop gets picked up (obj 902669)
+
+A loop marked Stuck used to sit until a person noticed. Now:
+
+1. **By itself.** When the sweep marks a loop stuck it wakes the owner bot once for that stuck period. The wake carries
+   the goal, the card list, open decisions and the stuck reason. The timeline gets "woken to unstick". A later sweep
+   does not wake it again while the loop stays stuck.
+2. **From a button.** The loop page and every Stuck row on the Feed have **Unstick**. It starts the same wake right
+   away and the timeline records who pressed it. `POST /api/loops/:id/unstick`, a person signed in to the web app only.
+3. **What the bot must do.** End the wake with exactly one of: mark the loop complete with evidence, file or restart
+   the next card, raise a decision on the loop (only a real owner decision), or hand the loop off. It posts one loop
+   update saying which and why.
+4. **If that does not work.** The owner bot could not be woken, or the wake ended and none of the four happened: the
+   workspace fallback bot is woken (`settings.loops_fallback_bot:<workspace>`, else `loops_fallback_bot`, else an awake
+   High Agency bot of that workspace). If no bot can take it, the loop shows **Needs you** with the reason in plain
+   words and a "Try Unstick again" button.
+5. **What a wake can never do.** It is the bot, never the person: it cannot approve or run a merge, a deploy or a
+   migration, answer a decision, or close or drop a loop. The merge, deploy and Cloudflare chat tools are refused and
+   not offered during an unstick wake (`UNSTICK_WAKE_REFUSED_TOOLS`).
+
+No new time limits: the only clock is the existing `loops_stuck_after_hours`. State lives in four additive nullable
+columns on `loops` (`unstick_stage`, `unstick_reason`, `unstick_event_id`, `unstick_wake_id`) and three timeline kinds
+(`unstick_wake`, `unstick_failed`, `needs_person`). Tests: `services/agent-chat/loop-unstick.test.ts`,
+`routes/loops.test.ts`, `LoopPage.test.tsx`, `FeedPage.test.tsx`.

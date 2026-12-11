@@ -17,6 +17,8 @@
 //   anthropic          Anthropic API key (ANTHROPIC_API_KEY or SESSION_JAIL_ANTHROPIC_API_KEY)
 //   openai             OPENAI_API_KEY
 //   xai                Grok — XAI_API_KEY
+//   gemini             Google AI subscription (Gemini 4 Neon), through the
+//                      connected `antigravity` seat pool via `agy` CLI (obj 902680)
 //   openai-compatible  any OpenAI-style endpoint: AGENT_CHAT_OPENAI_COMPAT_BASE_URL
 //                      + AGENT_CHAT_OPENAI_COMPAT_API_KEY (e.g. a LiteLLM proxy)
 //   demo               scripted, offline — no AI account at all. Drives the
@@ -34,10 +36,11 @@ import {
   type OAITool,
 } from '../llm-gateway/translate.js'
 import { BackendError, createClaudeCliBackend, gatewaySlotFilter, type LlmBackend, type SeatAttempt, type TokenCandidate } from '../llm-gateway/claude-cli-backend.js'
-import { claudePoolSummary, pickAccount, type AccountSlot, type ClaudePoolSummary } from '../account-router.js'
+import { createAntigravityCliBackend } from '../llm-gateway/antigravity-cli-backend.js'
+import { antigravityPoolSummary, claudePoolSummary, pickAccount, type AccountSlot, type ClaudePoolSummary } from '../account-router.js'
 import { seatDisplayTimeZone, seatRotationSettings } from '../seat-rotation-settings.js'
-import { getModelEngine } from '../model-registry.js'
-import { looksLikeAntigravityModel } from '../antigravity-engine.js'
+import { getModelEngine, isEngineConnected, listEnabledModels } from '../model-registry.js'
+import { ANTIGRAVITY_DEFAULT_MODEL, looksLikeAntigravityModel } from '../antigravity-engine.js'
 import { CHAT_PROVIDERS, type ChatAgent, type ChatProviderId } from './agent-defs.js'
 import type { ToolSpec } from './tool-types.js'
 import { demoReply } from './demo-provider.js'
@@ -166,6 +169,7 @@ export const DEFAULT_MODELS: Record<ChatProviderId, string> = {
   anthropic: 'claude-sonnet-5',
   openai: 'gpt-5',
   xai: 'grok-4',
+  gemini: ANTIGRAVITY_DEFAULT_MODEL,
   'openai-compatible': '',
   demo: 'scripted',
 }
@@ -175,6 +179,7 @@ const LABELS: Record<ChatProviderId, string> = {
   anthropic: 'Anthropic API',
   openai: 'OpenAI',
   xai: 'Grok (xAI)',
+  gemini: 'Gemini (Google AI)',
   'openai-compatible': 'Custom endpoint',
   demo: 'Demo (no AI account)',
 }
@@ -207,8 +212,12 @@ export interface ProviderDeps {
   fetch?: FetchFn
   /** Claude-subscription backend (tests inject a fake). */
   claudeBackend?: LlmBackend
-  /** Is a pool account available? (tests inject). */
+  /** Is a Claude pool account available? (tests inject). */
   hasPoolAccount?: () => boolean
+  /** Google AI / Antigravity backend (tests inject a fake). */
+  geminiBackend?: LlmBackend
+  /** Is a Google AI (Antigravity) seat connected? Defaults to the shared isEngineConnected('antigravity') check. */
+  hasAntigravitySeat?: () => boolean
 }
 
 /** Which providers are usable right now, without exposing any key. */
@@ -221,32 +230,52 @@ export function availableProviders(deps: ProviderDeps = {}): Record<ChatProvider
       return false
     }
   })
+  const hasGemini = deps.hasAntigravitySeat ?? (() => isEngineConnected('antigravity'))
   return {
     claude: !!claudeToken(env) || !!deps.claudeBackend || hasPool(),
     anthropic: !!anthropicKey(env),
     openai: !!env1(env, 'OPENAI_API_KEY'),
     xai: !!env1(env, 'XAI_API_KEY'),
+    gemini: !!deps.geminiBackend || hasGemini(),
     'openai-compatible': !!env1(env, 'AGENT_CHAT_OPENAI_COMPAT_BASE_URL'),
     demo: true,
   }
 }
 
 /**
- * Pick the provider for one agent: the agent file's `provider`, else the
- * install default (setting agent_chat_default_provider / env AGENT_CHAT_PROVIDER),
- * else the first one that is set up, in this order: claude, anthropic, openai,
- * xai, openai-compatible, demo.
+ * Pick the provider for one agent: the agent file's `provider`, else Gemini if
+ * the bot explicitly selected a Gemini/Antigravity model while a Google AI seat
+ * is connected, else the install default (setting agent_chat_default_provider /
+ * env AGENT_CHAT_PROVIDER), else the first one that is set up, in this order:
+ * claude, anthropic, openai, xai, gemini, openai-compatible, demo.
  */
 export function chooseProviderId(agent: ChatAgent, installDefault: string | null, deps: ProviderDeps = {}): ChatProviderId {
   const env = deps.env ?? process.env
   const isId = (s: string | null | undefined): s is ChatProviderId => !!s && (CHAT_PROVIDERS as readonly string[]).includes(s)
   if (agent.provider) return agent.provider
+  const avail = availableProviders(deps)
+  if (agent.model && isAntigravityModel(agent.model) && avail.gemini) return 'gemini'
   if (isId(installDefault)) return installDefault
   const fromEnv = (env.AGENT_CHAT_PROVIDER || '').trim()
   if (isId(fromEnv)) return fromEnv
-  const avail = availableProviders(deps)
-  for (const id of ['claude', 'anthropic', 'openai', 'xai', 'openai-compatible'] as const) if (avail[id]) return id
+  for (const id of ['claude', 'anthropic', 'openai', 'xai', 'gemini', 'openai-compatible'] as const) if (avail[id]) return id
   return 'demo'
+}
+
+/**
+ * Default Gemini model for bot chat: prefer ANTIGRAVITY_DEFAULT_MODEL when
+ * enabled in Settings → Models, else the first enabled Antigravity model, else
+ * ANTIGRAVITY_DEFAULT_MODEL.
+ */
+export function defaultGeminiModel(): string {
+  try {
+    const enabled = listEnabledModels().filter(m => m.engine === 'antigravity')
+    if (enabled.length > 0) {
+      const preferred = enabled.find(m => m.id === ANTIGRAVITY_DEFAULT_MODEL)
+      return (preferred ?? enabled[0]).id
+    }
+  } catch { /* no registry table yet */ }
+  return DEFAULT_MODELS.gemini
 }
 
 /**
@@ -256,22 +285,20 @@ export function chooseProviderId(agent: ChatAgent, installDefault: string | null
  * the list used to skip the env step and could name a model the bot was not on.
  */
 export function resolveModel(id: ChatProviderId, agent: Pick<ChatAgent, 'model'>, env: NodeJS.ProcessEnv = process.env): string {
-  const own = agent.model && !isCardOnlyModel(agent.model) ? agent.model : ''
+  if (id === 'gemini') {
+    const own = agent.model && isAntigravityModel(agent.model) ? agent.model : ''
+    return own || env1(env, 'AGENT_CHAT_GEMINI_MODEL') || defaultGeminiModel()
+  }
+  const own = agent.model && (id === 'openai-compatible' || !isAntigravityModel(agent.model)) ? agent.model : ''
   return own || env1(env, `AGENT_CHAT_${id.toUpperCase().replace(/-/g, '_')}_MODEL`) || DEFAULT_MODELS[id]
 }
 
-/**
- * A model only a CARD session can run (obj 901948): Gemini 4 Neon runs on a
- * Google subscription seat through the agy CLI, and no chat provider speaks to
- * it. A bot set to Neon files and works its cards on Neon (cardModelForBot);
- * its chat replies use the provider's own model instead of sending a Gemini id
- * to the Claude CLI (which would fail every turn and rest healthy Claude seats).
- */
-export function isCardOnlyModel(model: string): boolean {
+/** Does this model id belong to the Google AI / Antigravity (`agy`) engine? */
+export function isAntigravityModel(model: string): boolean {
   try {
     return getModelEngine(model) === 'antigravity'
   } catch {
-    return looksLikeAntigravityModel(model)
+    return looksLikeAntigravityModel(model) || /^gemini-/i.test(model)
   }
 }
 
@@ -307,6 +334,10 @@ export function createProvider(id: ChatProviderId, agent: ChatAgent, deps: Provi
     case 'claude': {
       const backend = deps.claudeBackend ?? claudeBackendFor(env)
       return { id, label, model, supportsImages: claudeImagesEnabled(env), complete: req => claudeComplete(backend, model, req, env) }
+    }
+    case 'gemini': {
+      const backend = deps.geminiBackend ?? antigravityBackendFor(env)
+      return { id, label, model, supportsImages: false, complete: req => geminiComplete(backend, model, req, env) }
     }
   }
 }
@@ -490,6 +521,63 @@ async function claudeComplete(backend: LlmBackend, model: string, req: Completio
   } catch (err) {
     throw unavailableFromBackend(err, undefined, env) ?? err
   }
+  const parsed = parseAssistantOutput(r.text, t.toolNames)
+  const seatMove = seatMoveFrom(r.moved, r.slotLabel, r.slot)
+  return { content: parsed.content, toolCalls: parsed.toolCalls, ...(seatMove ? { seatMove } : {}) }
+}
+
+// ── gemini (Google AI subscription, via the Antigravity `agy` CLI) ──
+
+function antigravityBackendFor(env: NodeJS.ProcessEnv): LlmBackend {
+  const attempts = Number(env.AGENT_CHAT_MAX_SEAT_ATTEMPTS)
+  const timeout = Number(env.AGENT_CHAT_TIMEOUT_MS)
+  return createAntigravityCliBackend({
+    env,
+    maxAttempts: attempts > 0 ? attempts : () => seatRotationSettings(env).maxSeatsPerTurn,
+    timeoutMs: timeout > 0 ? timeout : 180_000,
+  })
+}
+
+function unavailableFromGeminiBackend(err: unknown, env: NodeJS.ProcessEnv = process.env): ProviderUnavailableError | null {
+  if (!(err instanceof BackendError) || err.emitted) return null
+  if (!['no_account', 'rate_limit', 'auth', 'empty'].includes(err.kind)) return null
+  let pool: ClaudePoolSummary | null = null
+  try { pool = antigravityPoolSummary() } catch { /* ignore */ }
+  const timeZone = seatDisplayTimeZone(env)
+  const now = new Date()
+  const admin = 'An admin can check Google AI accounts in Settings → Seats.'
+  const reset = pool?.earliestReset ? ` The first one resets at ${formatResetTime(pool.earliestReset, now, timeZone)}.` : ''
+  if (err.kind === 'empty') {
+    return new ProviderUnavailableError(`Gemini returned nothing on the Google AI seat. Send your message again. ${admin}`, 'empty')
+  }
+  if (err.kind === 'auth' || (pool && pool.total > 0 && pool.signedOut === pool.total)) {
+    return new ProviderUnavailableError(`The Google AI account needs to be signed in again before Gemini can answer. ${admin}`, 'signed_out')
+  }
+  if (err.kind === 'rate_limit' || (pool && pool.total > 0 && pool.limited === pool.total)) {
+    return new ProviderUnavailableError(`The Google AI account is at its usage limit right now.${reset} Try again later. ${admin}`, 'rate_limited')
+  }
+  return new ProviderUnavailableError(`No Google AI account is connected and available to answer with Gemini right now. ${admin}`, 'no_seat')
+}
+
+async function geminiComplete(backend: LlmBackend, model: string, req: CompletionRequest, env: NodeJS.ProcessEnv = process.env): Promise<CompletionResult> {
+  const { messages } = extractImages(req.messages)
+  const t = translateRequest({
+    model,
+    messages: [{ role: 'system', content: req.system }, ...messages],
+    tools: req.tools as OAITool[],
+  })
+  let r
+  try {
+    r = await backend({
+      model,
+      systemPrompt: t.systemPrompt,
+      prompt: t.prompt,
+      signal: req.signal,
+    })
+  } catch (err) {
+    throw unavailableFromGeminiBackend(err, env) ?? err
+  }
+  console.log(`[agent-chat] gemini answered bot=${req.agent.slug} model=${r.servedModel || model} seat=${r.slot}`)
   const parsed = parseAssistantOutput(r.text, t.toolNames)
   const seatMove = seatMoveFrom(r.moved, r.slotLabel, r.slot)
   return { content: parsed.content, toolCalls: parsed.toolCalls, ...(seatMove ? { seatMove } : {}) }

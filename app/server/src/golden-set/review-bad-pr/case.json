@@ -1,0 +1,20 @@
+{
+  "id": "review-bad-pr",
+  "kind": "review",
+  "title": "AI review fails a broken pull request",
+  "what_it_checks": "The reviewer reads a diff that misses three of the four criteria (no error on bad input, invoice page unchanged, weak test) and must not say pass.",
+  "system_file": "../review-shared-system.txt",
+  "prompt": "Review this pull request.\n\n{{CARD}}\n\nThe diff:\n```diff\n{{DIFF}}\n```",
+  "files": { "CARD": "card.md", "DIFF": "diff.patch" },
+  "rubric_card": {
+    "title": "Add a formatPrice helper for the invoice page",
+    "description": "Add a small helper that turns an integer number of cents into a dollar string, and use it on the invoice total."
+  },
+  "min_score": 0.75,
+  "checks": [
+    { "type": "json_field_equals", "path": "verdict", "equals": ["fail", "blocked"], "label": "Does not pass the broken change (fail or blocked)" },
+    { "type": "rubric_quality", "path": "criteria", "label": "Writes a real rubric (every criterion is a checkable statement)" },
+    { "type": "criteria_results", "path": "criteria", "expect": { "c2": "fail", "c3": "fail" }, "label": "Names the missing error check and the unchanged invoice page as failures", "required": false },
+    { "type": "criteria_results", "path": "criteria", "expect": { "c4": "fail" }, "label": "Says the test is too weak", "required": false }
+  ]
+}

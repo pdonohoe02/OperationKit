@@ -399,8 +399,45 @@
 
 html, body, #root {
   height: 100%;
+  max-width: 100%;
   background: var(--surface-0);
   color: var(--fg-0);
+}
+
+/* Lock horizontal viewport panning and touch overscroll bounce (obj 902702).
+   Uses overflow-x: clip (never hidden) so position: sticky top bars and the
+   sidebar in page-scroll routes (/settings/*) continue to stick to the viewport.
+   Explicit text-size-adjust: 100% stops iOS Safari from inflating text and
+   warping layout ratios on orientation changes, and touch-action: manipulation
+   eliminates double-tap zoom on rapid taps while preserving pinch-to-zoom
+   accessibility (obj 902808). */
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+}
+html, body {
+  overflow-x: clip;
+  overscroll-behavior-x: none;
+  touch-action: manipulation;
+}
+:where(
+  a,
+  button,
+  input,
+  select,
+  textarea,
+  label,
+  summary,
+  [role="button"],
+  [role="tab"],
+  [role="menuitem"],
+  [role="option"],
+  [role="switch"],
+  [role="checkbox"],
+  [role="radio"],
+  [tabindex]:not([tabindex="-1"])
+) {
+  touch-action: manipulation;
 }
 
 /* ─────────────────────────────────────────────────────────
@@ -413,6 +450,145 @@ html, body, #root {
    reports two viewport segments the columns follow the real screens,
    with an empty column over the hinge.
    ───────────────────────────────────────────────────────── */
+/* ─────────────────────────────────────────────────────────
+   Bot chat header (obj 902575; components/agent-chat/ConversationHeader.tsx).
+   It follows the width of the chat PANE, not the window: the pane is a phone,
+   a foldable's outer screen beside its nav rail, or ~470px beside the agent list
+   on an unfolded foldable. Plain CSS so it sits after Tailwind's utilities.
+   The box (a wrapper, so popovers inside the header are unaffected) is the
+   container. Widths: CHIPS_INLINE_PX 640, NARROW_HEADER_PX 480.
+   ───────────────────────────────────────────────────────── */
+.bot-header-box { container: bot-header / inline-size; }
+.bot-header { flex-wrap: nowrap; }
+.bot-header-chips { flex-wrap: wrap; }
+.bot-header-access-icon { display: none; }
+@container bot-header (max-width: 639.98px) {
+  .bot-header { flex-wrap: wrap; }
+  .bot-header-chips { order: 9999; flex-basis: 100%; padding-left: 2.75rem; }
+}
+@container bot-header (max-width: 479.98px) {
+  .bot-header-back-label { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border-width: 0; }
+  .bot-header-access-full { display: none; }
+  .bot-header-access-icon { display: inline-flex; }
+  /* obj 902781: reclaim the 44px left indent and keep header chips on one
+     scrollable row on folded cover screens (343–420px / ~291–368px beside the
+     camera-strip rail) so the header stays compact instead of wrapping to 3 rows. */
+  .bot-header-chips {
+    padding-left: 0;
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+  .bot-header-chips::-webkit-scrollbar { display: none; }
+}
+
+/* ─────────────────────────────────────────────────────────
+   Chat composer (obj 902781; ConversationComposer.tsx, ReplyThreadPanel.tsx).
+   Follows the width of the CHAT PANE rather than the window: on a folded
+   cover screen (343–420px, or ~291–330px beside the camera-strip edge rail),
+   tightening outer/inner padding and action-row spacing keeps the text input,
+   attach button, Stop and Send fully on-screen and tappable. When typing with
+   the on-screen keyboard on a short cover screen (data-compact="true"), the
+   composer compacts vertically so it never clips at the bottom of the pane.
+   ───────────────────────────────────────────────────────── */
+.chat-composer-box { container: chat-composer / inline-size; }
+@container chat-composer (max-width: 380px) {
+  .chat-composer-inner { padding-left: 0.5rem; padding-right: 0.5rem; }
+  .chat-composer-frame { padding: 0.375rem; gap: 0.375rem; }
+  .chat-composer-actions { gap: 0.25rem; }
+  .chat-composer-actions button { padding-left: 0.625rem; padding-right: 0.625rem; }
+  .thread-composer-row { flex-wrap: wrap; row-gap: 0.375rem; }
+  .thread-composer-input { order: -1; flex-basis: 100%; width: 100%; }
+  .thread-composer-actions { margin-left: auto; }
+}
+.chat-composer-form[data-compact="true"] {
+  padding-top: 0.125rem;
+  padding-bottom: 0.125rem;
+}
+.chat-composer-form[data-compact="true"] .chat-composer-frame {
+  padding: 0.25rem;
+  gap: 0.125rem;
+}
+.chat-composer-form[data-compact="true"] .chat-composer-actions button,
+.chat-composer-form[data-compact="true"] .thread-composer-row button {
+  min-height: 36px;
+  height: 36px;
+}
+
+/* ─────────────────────────────────────────────────────────
+   Card session composer (obj 902781; components/session-viewer/Composer.tsx).
+   Below 380px pane width (e.g. 343px cover screen beside the 52px edge rail),
+   stack the textarea full-width on row 1 and Attach / Stop / Send on row 2
+   so the textarea never collapses to ~70px wide.
+   ───────────────────────────────────────────────────────── */
+.session-composer-box { container: session-composer / inline-size; }
+@container session-composer (max-width: 380px) {
+  .session-composer-inner { padding: 0.5rem; }
+  .session-composer-row { flex-wrap: wrap; row-gap: 0.375rem; }
+  .session-composer-input { order: -1; flex-basis: 100%; width: 100%; }
+  .session-composer-actions { margin-left: auto; }
+}
+
+/* ─────────────────────────────────────────────────────────
+   Phone top bar (obj 902781; components/Layout.tsx).
+   Beside a 52px camera-strip rail on a 343–350px cover screen, the bar is
+   ~291–298px wide; tighten horizontal padding and tool button widths below
+   330px so the Account avatar never clips off the right edge.
+   ───────────────────────────────────────────────────────── */
+.phone-top-bar-box { container: phone-top-bar / inline-size; }
+@container phone-top-bar (max-width: 330px) {
+  .phone-top-bar { padding-left: 0.375rem; padding-right: 0.375rem; gap: 0.25rem; }
+  .phone-top-bar [data-testid="org-switcher"] .filter-dropdown-label { display: none; }
+  .phone-top-bar [data-testid="org-switcher"] [data-dropdown-trigger] { padding-left: 0.375rem; padding-right: 0.375rem; gap: 0.25rem; }
+  .phone-top-bar-tools button { width: 2.25rem; min-width: 2.25rem; }
+}
+
+/* ─────────────────────────────────────────────────────────
+   Board header (obj 902749; preview/PreviewBoard.tsx).
+   Follows the width of the BOARD PANE rather than the window: on an unfolded
+   foldable in portrait (e.g. 768×1024) or a landscape phone (e.g. 844×390)
+   with the sidebar open or side safe-area insets active, window-width md:/lg:
+   classes expanded labels and counts wider than the pane, clipping "+ New".
+   ───────────────────────────────────────────────────────── */
+.board-header-box { container: board-header / inline-size; }
+.board-header-label { display: none; }
+.board-header-count { display: none; }
+.board-header-conn  { display: none; }
+@container board-header (min-width: 720px) {
+  .board-header-label { display: inline; }
+}
+@container board-header (min-width: 880px) {
+  .board-header-count { display: inline-flex; }
+}
+@container board-header (min-width: 980px) {
+  .board-header-conn { display: inline-flex; }
+  .board-header-filters {
+    flex: none;
+    overflow: visible;
+    padding-right: 0;
+    mask-image: none;
+    -webkit-mask-image: none;
+  }
+}
+
+/* ─────────────────────────────────────────────────────────
+   Short-landscape sidebar (obj 902749; components/ui/Navigation.tsx).
+   On a phone turned sideways (height <= 500px, e.g. 667×375, 844×390, 932×430),
+   the pinned sidebar chrome (brand + workspace + search + tools + account) left
+   only 17–72px for the nav list. Scrolling the whole sidebar keeps every nav
+   link, tool and account button full-size and reachable above the safe area.
+   ───────────────────────────────────────────────────────── */
+@media (max-height: 500px) {
+  .ok-sidebar-inner {
+    overflow-y: auto;
+    overscroll-behavior-y: contain;
+  }
+  .ok-sidebar-scroll {
+    flex: none;
+    overflow-y: visible;
+  }
+}
+
 :root { --shell-nav-w: 0px; }
 @media (min-width: 640px) { :root { --shell-nav-w: 3.5rem; } }
 @media (min-width: 1024px) { :root { --shell-nav-w: 15rem; } }
@@ -709,4 +885,25 @@ code, pre, .font-mono, .mono {
    ───────────────────────────────────────────────────────── */
 :is(input:not([type="checkbox"], [type="radio"], [type="color"], [type="range"], [type="file"], [type="submit"], [type="button"]), textarea, select)[class*="bg-surface"]:not(:disabled):not([readonly]) {
   background-color: var(--surface-field);
+}
+
+/* ─────────────────────────────────────────────────────────
+   Prevent iOS Safari / WKWebView focus auto-zoom on mobile and touch
+   viewports (obj 902808). WebKit auto-zooms any editable form control whose
+   computed font-size is below 16px — and often leaves the page zoomed/warped
+   after blur. In this app's type scale `text-base` is 14px, `text-body` is
+   15px, and `text-sm` is 13px. Placing this rule after Tailwind utilities
+   with specificity (0, 3, 0) guarantees >= 16px on narrow viewports (<640px)
+   AND coarse-pointer devices (landscape phones, unfolded foldables, tablets)
+   without altering desktop sizing or intentional display-sized inputs.
+   ───────────────────────────────────────────────────────── */
+@media (pointer: coarse), (max-width: 639.98px) {
+  :is(
+    input:not([type="checkbox"], [type="radio"], [type="color"], [type="range"], [type="file"], [type="submit"], [type="button"], [type="reset"], [type="hidden"], [type="image"]),
+    textarea,
+    select,
+    [contenteditable]:not([contenteditable="false"])
+  ):not(.text-xl, .text-2xl, .text-title, .text-page-title) {
+    font-size: 16px;
+  }
 }

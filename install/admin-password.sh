@@ -7,6 +7,10 @@
 # choose a new password at the next sign-in. The new value is written to
 # secrets/first-admin-setup-password (mode 600) and never printed; read it in
 # your own terminal:  ssh -t <server> sudo cat <INSTALL_DIR>/secrets/first-admin-setup-password
+#
+# It ONLY issues the password (install-bootstrap.ts `password_only`, obj 902608):
+# no workspace or agent is created, archived or re-seeded, and the admin must
+# already exist (install.sh creates it).
 set -euo pipefail
 # shellcheck source=install/lib.sh
 source "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
@@ -28,7 +32,7 @@ USERNAME=${USERNAME:-$(conf ADMIN_USERNAME admin)}
 jq -nc --arg slug "$(conf CLIENT_SLUG)" --arg name "$(conf CLIENT_NAME)" --arg user "$USERNAME" \
     --rawfile pw "$OK_ADMIN_SETUP_FILE" \
     --arg email "$(admin_email)" --argjson one_login "$(one_login_on && echo true || echo false)" \
-    '{client_slug:$slug, client_name:$name, admin_username:$user, setup_password:($pw|rtrimstr("\n")), setup_hours:72, reset:true, access_one_login:$one_login}
+    '{client_slug:$slug, client_name:$name, admin_username:$user, setup_password:($pw|rtrimstr("\n")), setup_hours:72, password_only:true, access_one_login:$one_login}
      + (if $email == "" then {} else {admin_email:$email} end)' \
   | docker exec -i command-center tsx server/src/scripts/install-bootstrap.ts
 log "New one-time setup password for '$USERNAME' is in $OK_ADMIN_SETUP_FILE (valid 72 hours)."

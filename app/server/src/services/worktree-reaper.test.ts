@@ -11,12 +11,19 @@ import {
   isPathInside,
   isReaperEnabled,
   isReaperDryRun,
+  reaperMinAgeMs,
   sweepFinishedWorktrees,
   reapObjectiveWorktrees,
   type WorktreeEntry,
 } from './worktree-reaper.js'
 
 const P = '/home/operator/projects'
+
+/**
+ * The gates added in obj 902829 (safe age, live session) switched off, for the
+ * tests that are about everything else: a throwaway worktree is seconds old.
+ */
+const AGED = { minAgeMs: 0, hasLiveSession: () => false }
 
 describe('objectiveIdFromWorktreePath', () => {
   it('recognizes /tmp/cc-worktree-<id>', () => {
@@ -266,7 +273,7 @@ describe('sweepFinishedWorktrees (real git)', () => {
       const statuses: Record<number, string> = { 1: 'done', 2: 'cancelled', 3: 'working', 4: 'done', 5: 'done', 6: 'done', 7: 'done', 10: 'done' }
       const logs: string[] = []
       const report = await sweepFinishedWorktrees({
-        projectsDir: projects,
+        ...AGED, projectsDir: projects,
         readStatus: id => statuses[id],
         processCwds: () => [path.join(busy, 'sub')],
         dryRun: false,
@@ -298,7 +305,7 @@ describe('sweepFinishedWorktrees (real git)', () => {
       const done = add('demo-wt-11', 'b11')
       const logs: string[] = []
       const report = await sweepFinishedWorktrees({
-        projectsDir: projects, readStatus: () => 'done', processCwds: () => [], dryRun: true, log: m => logs.push(m),
+        ...AGED, projectsDir: projects, readStatus: () => 'done', processCwds: () => [], dryRun: true, log: m => logs.push(m),
       })
       expect(fs.existsSync(done)).toBe(true)
       expect(report.results.map(r => r.outcome)).toEqual(['would-remove'])
@@ -315,7 +322,7 @@ describe('sweepFinishedWorktrees (real git)', () => {
       let calls = 0
       // First read (selection) says done; the re-read says the card was reopened.
       const report = await sweepFinishedWorktrees({
-        projectsDir: projects, readStatus: () => (++calls === 1 ? 'done' : 'working'), processCwds: () => [], dryRun: false, log: () => {},
+        ...AGED, projectsDir: projects, readStatus: () => (++calls === 1 ? 'done' : 'working'), processCwds: () => [], dryRun: false, log: () => {},
       })
       expect(fs.existsSync(p)).toBe(true)
       expect(report.results[0]).toMatchObject({ outcome: 'kept', reason: 'status=working' })
@@ -348,7 +355,7 @@ describe('reapObjectiveWorktrees (real git)', () => {
       const res = await reapObjectiveWorktrees(
         21,
         { projectDir: repo, branch: 'obj-21' },
-        { projectsDir: projects, readStatus: () => 'done', processCwds: () => [], dryRun: false, log: () => {} },
+        { ...AGED, projectsDir: projects, readStatus: () => 'done', processCwds: () => [], dryRun: false, log: () => {} },
       )
       expect(res.map(r => r.outcome)).toEqual(['removed'])
       expect(fs.existsSync(p)).toBe(false)
@@ -367,7 +374,7 @@ describe('reapObjectiveWorktrees (real git)', () => {
       const res = await reapObjectiveWorktrees(
         22,
         { projectDir: repo, branch: 'obj-22' },
-        { projectsDir: projects, readStatus: () => 'done', processCwds: () => [], dryRun: false, log: () => {} },
+        { ...AGED, projectsDir: projects, readStatus: () => 'done', processCwds: () => [], dryRun: false, log: () => {} },
       )
       expect(res[0]).toMatchObject({ outcome: 'kept', reason: 'dirty' })
       expect(fs.existsSync(p)).toBe(true)
@@ -381,10 +388,149 @@ describe('reapObjectiveWorktrees (real git)', () => {
     const { root, projects, add } = setup()
     try {
       const p = add('demo-wt-23', 'obj-23')
-      const res = await reapObjectiveWorktrees(23, {}, { projectsDir: projects, readStatus: () => 'review', processCwds: () => [], log: () => {} })
+      const res = await reapObjectiveWorktrees(23, {}, { ...AGED, projectsDir: projects, readStatus: () => 'review', processCwds: () => [], log: () => {} })
       expect(res).toEqual([])
       expect(fs.existsSync(p)).toBe(true)
     } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+})
+
+// ── obj 902829: safe age, live session, linked repos ────────────────────────
+
+describe('safe age and live session (real git)', () => {
+  const HOUR = 60 * 60 * 1000
+  const base = (projects: string, logs: string[] = []) => ({
+    projectsDir: projects, readStatus: () => 'done', processCwds: () => [], dryRun: false, log: (m: string) => { logs.push(m) }, hasLiveSession: () => false,
+  })
+
+  it('the default safe age is 30 minutes; the env var changes it; 0 switches it off', () => {
+    expect(reaperMinAgeMs({})).toBe(30 * 60 * 1000)
+    expect(reaperMinAgeMs({ CC_WORKTREE_REAPER_MIN_AGE_MINUTES: '120' })).toBe(2 * HOUR)
+    expect(reaperMinAgeMs({ CC_WORKTREE_REAPER_MIN_AGE_MINUTES: '0' })).toBe(0)
+    expect(reaperMinAgeMs({ CC_WORKTREE_REAPER_MIN_AGE_MINUTES: 'soon' })).toBe(30 * 60 * 1000)
+    expect(reaperMinAgeMs({ CC_WORKTREE_REAPER_MIN_AGE_MINUTES: '-5' })).toBe(30 * 60 * 1000)
+  })
+
+  it('a card that finished a moment ago keeps its worktree; once it is old enough the sweep removes it and its pushed branch', async () => {
+    const { root, projects, repo, add } = setup()
+    try {
+      const p = add('demo-wt-31', 'obj-31')
+      const logs: string[] = []
+      const now = Date.now()
+      const fresh = await sweepFinishedWorktrees({ ...base(projects, logs), finishedAtMs: () => now - 5 * 60 * 1000, now: () => now })
+      expect(fresh.results).toEqual([{ path: p, objectiveId: 31, outcome: 'kept', reason: 'too-recent' }])
+      expect(fs.existsSync(p)).toBe(true)
+      expect(logs.some(l => l.includes('kept: too recent #31') && l.includes('safe age 30 min'))).toBe(true)
+
+      const later = await sweepFinishedWorktrees({ ...base(projects), finishedAtMs: () => now - 2 * HOUR, now: () => now })
+      expect(later.results.map(r => r.outcome)).toEqual(['removed'])
+      expect(fs.existsSync(p)).toBe(false)
+      expect(git(repo, 'branch', '--list', 'obj-31').trim()).toBe('') // fully pushed (it is origin/main)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('with no finish time the folder\'s own age is used: a fresh folder is kept', async () => {
+    const { root, projects, add } = setup()
+    try {
+      const p = add('demo-wt-32', 'obj-32')
+      const res = await sweepFinishedWorktrees(base(projects))
+      expect(res.results[0]).toMatchObject({ outcome: 'kept', reason: 'too-recent' })
+      expect(fs.existsSync(p)).toBe(true)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('the done-transition hook keeps a just-finished card\'s worktree and branch', async () => {
+    const { root, projects, repo, add } = setup()
+    try {
+      const p = add('demo-wt-33', 'obj-33')
+      const res = await reapObjectiveWorktrees(33, { projectDir: repo, branch: 'obj-33' }, base(projects))
+      expect(res[0]).toMatchObject({ outcome: 'kept', reason: 'too-recent' })
+      expect(fs.existsSync(p)).toBe(true)
+      expect(git(repo, 'branch', '--list', 'obj-33')).toContain('obj-33')
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a live session keeps the worktree, and so does a session check that fails', async () => {
+    const { root, projects, add } = setup()
+    try {
+      const p = add('demo-wt-34', 'obj-34')
+      const logs: string[] = []
+      const live = await sweepFinishedWorktrees({ ...base(projects, logs), minAgeMs: 0, hasLiveSession: id => id === 34 })
+      expect(live.results[0]).toMatchObject({ outcome: 'kept', reason: 'live-session' })
+      expect(logs.some(l => l.includes('kept: live session #34'))).toBe(true)
+      const broken = await sweepFinishedWorktrees({ ...base(projects), minAgeMs: 0, hasLiveSession: async () => { throw new Error('docker is down') } })
+      expect(broken.results[0]).toMatchObject({ outcome: 'kept', reason: 'live-session' })
+      expect(fs.existsSync(p)).toBe(true)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('never touches a queued, working or in-review card, clean or with unpushed commits, however old', async () => {
+    const { root, projects, add } = setup()
+    try {
+      const paths: string[] = []
+      const statuses: Record<number, string> = { 41: 'queue', 42: 'working', 43: 'review', 44: 'ai_review', 45: 'planning', 46: 'working' }
+      for (const id of Object.keys(statuses)) paths.push(add(`demo-wt-${id}`, `obj-${id}`))
+      const unpushed = paths[5]
+      fs.writeFileSync(path.join(unpushed, 'work.txt'), 'not pushed\n')
+      git(unpushed, 'add', '.')
+      git(unpushed, 'commit', '-qm', 'local only')
+      const report = await sweepFinishedWorktrees({
+        ...base(projects), readStatus: id => statuses[id], minAgeMs: 0, finishedAtMs: () => 0,
+      })
+      expect(report.results).toEqual([]) // not even a candidate
+      for (const p of paths) expect(fs.existsSync(p)).toBe(true)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('a finished card with unpushed commits or uncommitted files keeps its worktree however old it is', async () => {
+    const { root, projects, add } = setup()
+    try {
+      const unpushed = add('demo-wt-51', 'obj-51')
+      fs.writeFileSync(path.join(unpushed, 'work.txt'), 'not pushed\n')
+      git(unpushed, 'add', '.')
+      git(unpushed, 'commit', '-qm', 'local only')
+      const dirty = add('demo-wt-52', 'obj-52')
+      fs.writeFileSync(path.join(dirty, 'draft.md'), 'never committed\n')
+      const report = await sweepFinishedWorktrees({ ...base(projects), minAgeMs: 0, finishedAtMs: () => 0 })
+      expect(report.results.map(r => [r.objectiveId, r.outcome, r.reason])).toEqual([[51, 'kept', 'unpushed'], [52, 'kept', 'dirty']])
+      expect(fs.existsSync(unpushed)).toBe(true)
+      expect(fs.existsSync(dirty)).toBe(true)
+    } finally {
+      fs.rmSync(root, { recursive: true, force: true })
+    }
+  })
+
+  it('sweeps a linked repo that is not under the projects folder, only when it is listed', async () => {
+    const { root, projects, repo } = setup()
+    const id = 987654321
+    const wt = `/tmp/cc-worktree-${id}`
+    if (fs.existsSync(wt)) return // a real card worktree with that number: leave it alone
+    const elsewhere = path.join(root, 'elsewhere', 'client-repo')
+    try {
+      fs.mkdirSync(path.dirname(elsewhere), { recursive: true })
+      fs.renameSync(repo, elsewhere)
+      git(elsewhere, 'worktree', 'add', '-q', '-b', 'obj-big', wt, 'origin/main')
+      const unlisted = await sweepFinishedWorktrees({ ...base(projects), minAgeMs: 0 })
+      expect(unlisted.repos).toBe(0)
+      expect(fs.existsSync(wt)).toBe(true)
+      const listed = await sweepFinishedWorktrees({ ...base(projects), minAgeMs: 0, extraRepos: () => [elsewhere, `${elsewhere}/`, path.join(root, 'missing')] })
+      expect(listed.repos).toBe(1)
+      expect(listed.results).toEqual([{ path: wt, objectiveId: id, outcome: 'removed' }])
+      expect(fs.existsSync(wt)).toBe(false)
+    } finally {
+      fs.rmSync(wt, { recursive: true, force: true })
       fs.rmSync(root, { recursive: true, force: true })
     }
   })

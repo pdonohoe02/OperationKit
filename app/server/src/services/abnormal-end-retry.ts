@@ -111,6 +111,12 @@ export interface AbnormalEndDeps {
   readLines: (sessionId: string) => string[]
   resume: (objective: Objective, message: string) => void
   noteStartReason: (objectiveId: number, detail: string) => void
+  /**
+   * obj 902840: the server disk is full — park the card to wait for space
+   * (returns true) instead of resuming into the full disk. The host-disk tick
+   * starts it again once space is back. Optional: absent = never waits.
+   */
+  waitForDisk?: (objective: Objective, message: string) => boolean
   notify: StallDeps['notify']
   broadcast: (objectiveId: number) => void
   log?: (msg: string) => void
@@ -154,6 +160,11 @@ export function handleAbnormalEnd(objective: Objective, deps: AbnormalEndDeps): 
   const reason = describeAbnormalEnd(objective.session_id, segment)
 
   if (action === 'retry') {
+    // A full disk would fail the retry too: wait for space without spending the budget.
+    if (deps.waitForDisk?.(objective, retryMessage(segment))) {
+      deps.log?.(`[abnormal-end] #${row.id} ${objective.session_id} ended mid-turn — disk full, waiting for space before the one retry`)
+      return true
+    }
     // Same durable compare-and-set the stall watchdog uses: claim BEFORE the side
     // effect, so a crash mid-retry still counts and the next abnormal end flags.
     const claim = db.prepare(
@@ -190,6 +201,7 @@ function flagAndBlock(deps: AbnormalEndDeps, objective: Objective, row: StallCar
     row,
     reason,
     null,
+    'crash',
   )
   try {
     deps.db.prepare(

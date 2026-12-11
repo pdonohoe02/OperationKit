@@ -32,7 +32,7 @@ import { cn } from './cn'
 /** The one text-control look. Exported for the rare control that cannot be an
  *  <Input> (a search box with a leading icon, a contenteditable…). */
 export const INPUT_CLS =
-  'block w-full min-w-0 rounded-md border border-line-strong bg-field px-3 text-sm text-primary ' +
+  'block w-full min-w-0 rounded-md border border-line-strong bg-field px-3 text-lg sm:text-sm text-primary ' +
   'placeholder:text-tertiary outline-none transition-colors duration-fast ease-out ' +
   'hover:border-[color:var(--text-tertiary)] focus-visible:border-accent-focus focus-visible:ring-2 focus-visible:ring-accent-focus/25 ' +
   'aria-[invalid=true]:border-sig-bad aria-[invalid=true]:focus-visible:ring-sig-bad/25 ' +
@@ -45,8 +45,8 @@ export const INPUT_CLS =
  *  sites use the same components. */
 type InputSize = 'xs' | 'sm' | 'md'
 const INPUT_SIZE: Record<InputSize, string> = {
-  xs: 'h-6 px-2 text-xs',
-  sm: 'h-8 px-2.5 text-sm',
+  xs: 'h-6 px-2 text-lg sm:text-xs',
+  sm: 'h-8 px-2.5 text-lg sm:text-sm',
   md: 'h-11 sm:h-9',
 }
 

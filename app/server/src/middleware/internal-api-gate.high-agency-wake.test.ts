@@ -41,6 +41,9 @@ vi.mock('../services/session-manager.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../services/session-manager.js')>()),
   startSession,
   sendFollowUp,
+  // obj 902752: the /message route calls sendFollowUpHeld, not bare
+  // sendFollowUp — stub both so this mock still intercepts the call.
+  sendFollowUpHeld: sendFollowUp,
   stopSession,
 }))
 vi.mock('../services/ci-green-gate.js', async (importOriginal) => ({

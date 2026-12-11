@@ -71,7 +71,8 @@ afterAll(async () => {
 
 beforeEach(() => {
   const db = getDb()
-  db.prepare("DELETE FROM settings WHERE key LIKE 'job_wallclock_ceiling_ms%'").run()
+  db.prepare("DELETE FROM settings WHERE key LIKE 'job_wallclock_ceiling_ms%' OR key LIKE 'job_bot_time_limit_cap_ms%'").run()
+  db.prepare('DELETE FROM setting_changes').run()
   db.prepare('DELETE FROM activity_log').run()
 })
 
@@ -125,5 +126,83 @@ describe('PUT /api/admin/queue-autostart/:workspace/time-limit', () => {
     expect(member.status).toBe(403)
     const unknown = await call('PUT', '/api/admin/queue-autostart/no-such-ws/time-limit', { body: { minutes: 30 } })
     expect(unknown.status).toBe(404)
+  })
+})
+
+// obj 902644 — the most a bot may ask for with time_limit_minutes when it files a card.
+describe('PUT /api/admin/queue-autostart/:workspace/bot-time-limit-cap', () => {
+  const KEY = `job_bot_time_limit_cap_ms:${WS}`
+
+  it('GET reports no cap, the job time limit standing in, then the admin cap', async () => {
+    const none = await call('GET', '/api/admin/queue-autostart')
+    expect(none.json.bot_time_limit_caps[WS]).toEqual({ minutes: null, source: 'none' })
+    await call('PUT', `/api/admin/queue-autostart/${WS}/time-limit`, { body: { minutes: 30 } })
+    const standIn = await call('GET', '/api/admin/queue-autostart')
+    expect(standIn.json.bot_time_limit_caps[WS]).toEqual({ minutes: 30, source: 'time_limit' })
+    const saved = await call('PUT', `/api/admin/queue-autostart/${WS}/bot-time-limit-cap`, { body: { minutes: 90 } })
+    expect(saved.status).toBe(200)
+    expect(saved.json.bot_time_limit_caps[WS]).toEqual({ minutes: 90, source: 'cap' })
+    // The job time limit itself is untouched.
+    expect(saved.json.time_limits[WS]).toEqual({ minutes: 30, source: 'workspace' })
+    expect((getDb().prepare('SELECT value FROM settings WHERE key = ?').get(KEY) as { value: string }).value).toBe('5400000')
+  })
+
+  it('records who changed it, and clearing removes the row', async () => {
+    await call('PUT', `/api/admin/queue-autostart/${WS}/bot-time-limit-cap`, { body: { minutes: 45 } })
+    const change = getDb().prepare('SELECT key, old_value, new_value, workspace, actor_user_id FROM setting_changes').all()
+    expect(change).toEqual([{ key: KEY, old_value: null, new_value: '2700000', workspace: WS, actor_user_id: ADMIN_ID }])
+    const log = getDb().prepare("SELECT title FROM activity_log WHERE event_type = 'decision'").all()
+    expect(log).toEqual([{ title: 'bot_time_limit_cap_updated' }])
+    const cleared = await call('PUT', `/api/admin/queue-autostart/${WS}/bot-time-limit-cap`, { body: { minutes: null } })
+    expect(cleared.json.bot_time_limit_caps[WS]).toEqual({ minutes: null, source: 'none' })
+    expect(getDb().prepare('SELECT value FROM settings WHERE key = ?').get(KEY)).toBeUndefined()
+  })
+
+  it('rejects bad input, a non-admin and an unknown workspace; nothing is written', async () => {
+    for (const bad of [0, -5, 1.5, 24 * 60 + 1, 'ninety', true]) {
+      const res = await call('PUT', `/api/admin/queue-autostart/${WS}/bot-time-limit-cap`, { body: { minutes: bad } })
+      expect(res.status).toBe(400)
+    }
+    expect((await call('PUT', `/api/admin/queue-autostart/${WS}/bot-time-limit-cap`, { role: 'member', body: { minutes: 30 } })).status).toBe(403)
+    expect((await call('PUT', '/api/admin/queue-autostart/no-such-ws/bot-time-limit-cap', { body: { minutes: 30 } })).status).toBe(404)
+    expect(getDb().prepare('SELECT value FROM settings WHERE key = ?').get(KEY)).toBeUndefined()
+  })
+})
+
+// Owner decision #405 (option C): one install-wide default cap, which a workspace's own cap overrides.
+describe('PUT /api/admin/queue-autostart-default/bot-time-limit-cap', () => {
+  const DEFAULT_KEY = 'job_bot_time_limit_cap_ms'
+
+  it('nothing is seeded: the install-wide cap starts unset', async () => {
+    const res = await call('GET', '/api/admin/queue-autostart')
+    expect(res.json.default_bot_time_limit_cap).toEqual({ minutes: null })
+    expect(getDb().prepare('SELECT value FROM settings WHERE key = ?').get(DEFAULT_KEY)).toBeUndefined()
+  })
+
+  it('every workspace without its own cap uses it; a workspace cap overrides it; clearing falls back', async () => {
+    await call('PUT', `/api/admin/queue-autostart/${WS}/time-limit`, { body: { minutes: 20 } })
+    const saved = await call('PUT', '/api/admin/queue-autostart-default/bot-time-limit-cap', { body: { minutes: 45 } })
+    expect(saved.status).toBe(200)
+    expect(saved.json.default_bot_time_limit_cap).toEqual({ minutes: 45 })
+    expect(saved.json.bot_time_limit_caps[WS]).toEqual({ minutes: 45, source: 'default_cap' })
+    expect((getDb().prepare('SELECT value FROM settings WHERE key = ?').get(DEFAULT_KEY) as { value: string }).value).toBe('2700000')
+    const change = getDb().prepare('SELECT key, new_value, workspace FROM setting_changes').all()
+    expect(change).toEqual([{ key: DEFAULT_KEY, new_value: '2700000', workspace: null }])
+
+    const override = await call('PUT', `/api/admin/queue-autostart/${WS}/bot-time-limit-cap`, { body: { minutes: 10 } })
+    expect(override.json.bot_time_limit_caps[WS]).toEqual({ minutes: 10, source: 'cap' })
+
+    await call('PUT', `/api/admin/queue-autostart/${WS}/bot-time-limit-cap`, { body: { minutes: null } })
+    const cleared = await call('PUT', '/api/admin/queue-autostart-default/bot-time-limit-cap', { body: { minutes: null } })
+    expect(cleared.json.default_bot_time_limit_cap).toEqual({ minutes: null })
+    expect(cleared.json.bot_time_limit_caps[WS]).toEqual({ minutes: 20, source: 'time_limit' })
+  })
+
+  it('rejects bad input and a non-admin; nothing is written', async () => {
+    for (const bad of [0, -5, 1.5, 24 * 60 + 1, 'ninety', true]) {
+      expect((await call('PUT', '/api/admin/queue-autostart-default/bot-time-limit-cap', { body: { minutes: bad } })).status).toBe(400)
+    }
+    expect((await call('PUT', '/api/admin/queue-autostart-default/bot-time-limit-cap', { role: 'member', body: { minutes: 30 } })).status).toBe(403)
+    expect(getDb().prepare('SELECT value FROM settings WHERE key = ?').get(DEFAULT_KEY)).toBeUndefined()
   })
 })

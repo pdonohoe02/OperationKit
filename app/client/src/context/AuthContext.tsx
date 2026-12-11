@@ -135,6 +135,11 @@ export function AuthProvider({ children }: { children: ReactNode }) {
   )
 }
 
+/** The signed-in user, or null outside an AuthProvider (shared lists rendered in tests). */
+export function useOptionalAuthUser(): AuthContextType['user'] | null {
+  return useContext(AuthContext)?.user ?? null
+}
+
 export function useAuth(): AuthContextType {
   const ctx = useContext(AuthContext)
   if (!ctx) throw new Error('useAuth must be used within AuthProvider')

@@ -2,7 +2,9 @@ import type { Edge, Node } from '@xyflow/react'
 import { declaredOrDefaultEffect, type RawNode } from '../../../shared/flow/analyze'
 import type { FlowEffect, FlowNodeRunStatus } from '../../../shared/flow/types'
 import { clip } from '../../../shared/text'
-import { describeCron } from './format'
+import { describeCron, describeCronLocal, formatLocalTime } from './format'
+import type { AutomationItem } from '../../../shared/automations'
+import { AUTOMATION_STATUS_LABEL } from '../../../shared/automations'
 
 /**
  * Read-only workflow MAP (obj 902548): trigger at the top, each step a card
@@ -370,6 +372,97 @@ export function routineToWorkflowMap(r: RoutineMapInput): WorkflowMap {
   }
   return { items, orphans: [] }
 }
+
+/**
+ * Any automation on the Workflows page as a read-only map (obj 902559), drawn
+ * from the unified list's data, never from a definition: the schedule (or the
+ * interval) is the trigger, what a fire does is the action, and for a
+ * scheduled / script task the result is where the outcome lands. Host cron jobs
+ * and timers draw trigger → command; background services trigger → service.
+ * A workflow item has its own definition map on the workflow's detail view.
+ */
+export function automationToWorkflowMap(a: AutomationItem, opts: { timeZone?: string } = {}): WorkflowMap {
+  const when = a.schedule.cron
+    ? describeCronLocal(a.schedule.cron, { clockTz: a.schedule.cron_tz, nextFireAt: a.schedule.next_fire_at, timeZone: opts.timeZone })
+    : a.schedule.text
+  const next = a.next_run_at ? formatLocalTime(a.next_run_at, { timeZone: opts.timeZone }) : null
+  const last = a.last_run ? formatLocalTime(a.last_run.at, { timeZone: opts.timeZone }) : null
+  const trigger: WorkflowMapStep = {
+    id: 'trigger',
+    kind: 'trigger',
+    typeLabel: a.kind === 'background-service' ? 'Timer in the server' : 'Schedule',
+    name: when,
+    summary: [AUTOMATION_STATUS_LABEL[a.status] + (a.status_reason ? ` · ${clip(a.status_reason, 60)}` : '')],
+    details: [
+      { label: 'Schedule', value: a.schedule.cron ? `${a.schedule.cron} (${a.schedule.cron_tz ?? 'UTC'})` : a.schedule.text },
+      { label: 'State', value: AUTOMATION_STATUS_LABEL[a.status] + (a.status_reason ? ` (${a.status_reason})` : '') },
+      ...(next ? [{ label: 'Next run', value: `${next.label} (${next.title})` }] : []),
+      ...(a.workspace ? [{ label: 'Workspace', value: a.workspace }] : [{ label: 'Scope', value: 'the whole server' }]),
+      { label: 'Source', value: a.source },
+    ],
+    effect: null,
+  }
+  const items: WorkflowMapItem[] = [{ type: 'step', step: trigger }]
+  const act = a.action
+  const action: WorkflowMapStep =
+    act.type === 'card'
+      ? {
+          id: 'run', kind: 'agent', typeLabel: 'Open a card', name: a.name,
+          summary: [[act.agent || 'general', act.project].filter(Boolean).join(' · ')],
+          details: [
+            { label: 'Agent', value: act.agent || 'general' },
+            ...(act.project ? [{ label: 'Project', value: act.project }] : []),
+            ...(act.detail ? [{ label: 'Each run', value: act.detail }] : []),
+            { label: 'In flight now', value: String(a.in_flight) },
+          ],
+          effect: null,
+        }
+      : act.type === 'script' || act.type === 'command'
+        ? {
+            id: 'run', kind: 'script', typeLabel: act.type === 'script' ? 'Run a script' : 'Run a command', name: a.name,
+            summary: [clip(act.detail || 'no command recorded', 60)],
+            details: [
+              { label: 'Command', value: act.detail || '—' },
+              ...(act.user ? [{ label: 'Runs as', value: act.user }] : []),
+              ...(act.log ? [{ label: 'Log', value: act.log }] : []),
+            ],
+            effect: null,
+          }
+        : act.type === 'workflow'
+          ? {
+              id: 'run', kind: 'flow', typeLabel: 'Workflow', name: a.name,
+              summary: [act.flow_id != null ? `workflow #${act.flow_id}` : 'runs a workflow'],
+              details: [{ label: 'Workflow', value: act.flow_id != null ? `#${act.flow_id}` : '—' }],
+              effect: null,
+            }
+          : {
+              id: 'run', kind: 'tool', typeLabel: 'Background service', name: a.name,
+              summary: [clip(a.description, 60)],
+              details: [
+                { label: 'What it does', value: a.description },
+                { label: 'Switch', value: act.detail || 'always on' },
+                ...(act.setting_key ? [{ label: 'Setting (read only here)', value: act.setting_key }] : []),
+              ],
+              effect: null,
+            }
+  items.push({ type: 'step', step: action })
+  if (act.type === 'card' || act.type === 'script') {
+    items.push({
+      type: 'step',
+      step: {
+        id: 'result', kind: 'end', typeLabel: 'Result', name: act.type === 'card' ? 'The card lands on Runs' : 'Output kept on Runs',
+        summary: [last ? `last run ${last.label}: ${a.last_run!.outcome.replace(/_/g, ' ')}` : 'no run yet'],
+        details: [
+          { label: 'Where', value: act.type === 'card' ? 'Workflows → Runs, and the card on the board' : 'Workflows → Runs (a card only when it fails or alerts)' },
+          ...(last ? [{ label: 'Last run', value: `${last.label}: ${a.last_run!.outcome} (${last.title})` }] : []),
+        ],
+        effect: null,
+      },
+    })
+  }
+  return { items, orphans: [] }
+}
+
 
 /** Every step on the map, depth-first in reading order (list view, panel lookup). */
 export function flattenWorkflowMap(map: WorkflowMap): { step: WorkflowMapStep; depth: number; via?: string }[] {

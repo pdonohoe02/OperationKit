@@ -129,7 +129,7 @@ describe('reviewer PASS with an open PR', () => {
     const t0 = 1_000_000
     let res = await releaseMergedPrHolds(getDb(), { gh: open.gh, now: t0 })
     expect(res.find(r => r.objectiveId === id)?.outcome).toBe('still_open')
-    expect(open.calls.find(a => a.includes(String(pr)))).toEqual(['pr', 'view', String(pr), '--repo', REPO, '--json', 'state,mergedAt'])
+    expect(open.calls.find(a => a.includes(String(pr)))).toEqual(['pr', 'view', String(pr), '--repo', REPO, '--json', 'state,mergedAt,closedAt'])
     expect(statusOf(id).status).toBe('review')
 
     // Within the recheck window GitHub is not asked again.

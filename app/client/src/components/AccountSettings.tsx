@@ -9,6 +9,7 @@
  *   1. a two-line "which key?" legend (agent key vs API key),
  *   2. "Agent keys" (MCP — a scoped tool connection for one bot),
  *   3. "Agent webhooks" (attached to agent keys, so it sits next to them),
+ *   3b. "Connected apps" (hosted agents connected over MCP OAuth, obj 900912),
  *   4. "API key" (the REST API — full access, acts as you),
  *   5. "Connect a coding agent" (one copy-paste setup prompt, obj 900681),
  *   6. the API-docs reference (REST curl example + live spec links; the MCP JSON
@@ -23,6 +24,7 @@
 import { ApiKeySection } from './account-settings/ApiKeySection'
 import { AgentKeysSection } from './account-settings/AgentKeysSection'
 import { AgentWebhooksSection } from './account-settings/AgentWebhooksSection'
+import { ConnectedAppsSection } from './account-settings/ConnectedAppsSection'
 import { ApiMcpDocs } from './account-settings/ApiMcpDocs'
 import { CodingAgentSetup } from './account-settings/CodingAgentSetup'
 
@@ -59,6 +61,9 @@ export function AccountSettings({ embedded = false }: { embedded?: boolean }) {
         <AgentKeysSection />
 
         <AgentWebhooksSection />
+
+        {/* obj 900912: hosted apps connected over OAuth (Claude.ai, ChatGPT) — no key to paste. */}
+        <ConnectedAppsSection />
 
         <div className="mt-6">
           <ApiKeySection />

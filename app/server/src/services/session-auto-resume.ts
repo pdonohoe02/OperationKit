@@ -4,7 +4,7 @@
  */
 import type { Objective } from '@operationkit/shared'
 import { getDb } from '../db/index.js'
-import { pickAccount, enqueueSession } from './account-router.js'
+import { pickSeatOfKind, seatCount, enqueueSession } from './account-router.js'
 import { MAX_TURNS_AUTO_CONTINUE } from '../config.js'
 import { getModelEngine } from './model-registry.js'
 import {
@@ -25,19 +25,20 @@ import { noteStartReason } from './session-start-reasons.js'
 // proven sendFollowUp() respawn path: handleSessionDeath() has already deleted the
 // session from activeSessions and cooled down the capped account via
 // recordRateLimit(), so sendFollowUp falls through to its history-flattening
-// respawn and pickAccount() lands on a fresh account.
+// respawn and re-picks a fresh seat of the card's engine.
 //
-// Stops (parks in review) only when EVERY Claude account is limited — and even
+// Stops (parks in review) only when EVERY seat of the engine is limited — and even
 // then it is enqueued, so the account-router drain timer auto-resumes it the
-// moment the earliest cooldown expires (≤5h). Codex (single ChatGPT account) has
-// no pool to rotate through, so it is skipped and falls back to normal behavior.
+// moment the earliest cooldown expires (≤5h). Since obj 902840 every engine does
+// this inside its own seats (sendFollowUp re-picks a seat of the card's engine);
+// an engine with no seats at all is skipped and falls back to normal behavior.
 const AUTO_RESUME_MESSAGE =
   'AUTO-RESUME: the account you were running on hit its usage/spend limit, so you have been ' +
   'automatically moved to a fresh account. Continue the work exactly where you left off — pick ' +
   'up from your last action and carry on to completion. No work was lost.'
 
 // Circuit breaker. The PRIMARY terminator is the account cooldown chain
-// (pickAccount() returns null once all accounts are limited → enqueue → drain),
+// (pickSeatOfKind() returns null once all seats are limited → enqueue → drain),
 // which naturally bounds rotations to the size of the pool. This counter only
 // guards against a pathological tight loop (e.g. a non-limit error misclassified
 // as a limit that respawns and instantly dies again). Keyed by sessionId, which
@@ -54,7 +55,11 @@ export type AutoResumeOutcome = 'rotated' | 'exhausted' | 'skipped'
  * - 'skipped'   → codex / circuit-breaker tripped (caller falls back to normal review parking)
  */
 export function autoResumeOnLimit(sessionId: string, objective: Objective): AutoResumeOutcome {
-  if (getModelEngine(objective.model) !== 'claude') return 'skipped'
+  // obj 902840: every engine rotates inside its OWN seats (Codex onto another
+  // ChatGPT seat, Gemini 4 Neon onto another Google AI seat), never across
+  // engines. An engine with no seats at all has nothing to rotate to.
+  const engine = getModelEngine(objective.model)
+  if (seatCount(engine) === 0) return 'skipped'
 
   const count = autoResumeCounts.get(sessionId) || 0
   if (count >= MAX_AUTO_RESUMES) {
@@ -63,12 +68,12 @@ export function autoResumeOnLimit(sessionId: string, objective: Objective): Auto
     return 'skipped'
   }
 
-  // Probe availability. pickAccount() is a pure selector (no reservation side
+  // Probe availability. pickSeatOfKind() is a pure selector (no reservation side
   // effect), so calling it here and again inside sendFollowUp is safe.
-  if (!pickAccount()) {
+  if (!pickSeatOfKind(engine)) {
     enqueueSession(objective.id)
     autoResumeCounts.delete(sessionId)
-    console.log(`[session-manager] All Claude accounts limited — objective ${objective.id} queued for drain auto-resume`)
+    console.log(`[session-manager] All ${engine} seats limited — objective ${objective.id} queued for drain auto-resume`)
     return 'exhausted'
   }
 

@@ -87,7 +87,7 @@ function fn(name: string, description: string, parameters: Record<string, unknow
 const BROWSER_SPECS: ToolSpec[] = [
   fn(
     'browser_screenshot',
-    'Open a web page in a disposable headless browser and take a screenshot. Use it to check what a page actually looks like, verify a deploy, or look at a card\'s live preview — you have no browser otherwise. This tool has its OWN strict network guard: loopback, private-network and cloud-metadata addresses are ALWAYS refused, on every redirect hop, regardless of this install\'s other browser settings. It can only reach addresses on this install\'s allowed-origins list (its own domain plus any configured CORS/allowed origins) — by default that is a short list, not the whole public web, and an address outside it is refused.',
+    'Open a web page in a disposable headless browser and take a screenshot. Use it to check what a page actually looks like, verify a deploy, or look at a card\'s live preview — you have no browser otherwise. This tool has its OWN strict network guard: loopback, private-network and cloud-metadata addresses are ALWAYS refused, on every redirect hop, regardless of this install\'s other browser settings. By default it can open any public web page; an install can narrow it to its own domain and allowed origins (BROWSER_BOTS_PUBLIC_WEB=off), and then an address outside that list is refused.',
     obj(
       {
         url: { type: 'string', description: 'Full http(s) URL to open' },

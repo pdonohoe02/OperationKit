@@ -74,8 +74,11 @@ describe('card page — a pending decision is pinned above the description (obj 
     const choose = [...panel.querySelectorAll('button')].filter(b => /^Choose [AB]$/.test(b.textContent?.trim() ?? ''))
     expect(choose.map(b => b.textContent?.trim())).toEqual(['Choose A', 'Choose B'])
 
-    // Open the brief (the description): the decision stays above it.
-    await click([...document.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Brief') ?? null)
+    // The brief (the description) is already open on a card in review (obj 902832);
+    // on any other card the Brief button opens it. The decision stays above it.
+    if (!document.querySelector('[data-testid="brief-panel"]')) {
+      await click([...document.querySelectorAll('button')].find(b => b.textContent?.trim() === 'Brief') ?? null)
+    }
     const brief = document.querySelector('[data-testid="brief-panel"]')!
     expect(brief.textContent).toBe('Users are logged out after five minutes.')
     expect(panel.compareDocumentPosition(brief) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()

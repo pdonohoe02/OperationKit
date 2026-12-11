@@ -194,4 +194,67 @@ describe('QueueAutostartPanel', () => {
       expect(host.textContent).toContain('whole number of minutes')
     })
   })
+  describe('longest limit a bot may set (obj 902644)', () => {
+    const capInput = (label: string) => {
+      const el = host.querySelector<HTMLInputElement>(`input[aria-label="Longest time limit a bot may set in minutes for ${label}"]`)
+      if (!el) throw new Error(`no bot cap input for ${label}`)
+      return el
+    }
+    const capSave = (label: string) => capInput(label).parentElement!.querySelector<HTMLButtonElement>('button')!
+
+    it('shows the admin cap, says when the job time limit stands in, and when bots cannot set a limit', async () => {
+      store.state = {
+        ...stateWith([ON('operationkit')], { operationkit: { minutes: 30, source: 'workspace' }, 'client-a': { minutes: null, source: 'none' } }),
+        bot_time_limit_caps: { operationkit: { minutes: 30, source: 'time_limit' }, 'client-a': { minutes: null, source: 'none' } },
+      }
+      flushSync(() => root.render(<QueueAutostartPanel />))
+      await flush()
+      expect(capInput('OPERATIONKIT').value).toBe('')
+      expect(host.textContent).toContain('Bots may set up to 30 min (the job time limit)')
+      expect(host.textContent).toContain('Bots cannot set a limit until one of these is saved')
+    })
+
+    it('saves the cap to its own route and rejects a non-integer', async () => {
+      store.state = stateWith([ON('operationkit')], { operationkit: { minutes: 30, source: 'workspace' } })
+      apiMock.put.mockResolvedValue({
+        ...stateWith([ON('operationkit')], { operationkit: { minutes: 30, source: 'workspace' } }),
+        bot_time_limit_caps: { operationkit: { minutes: 90, source: 'cap' } },
+      })
+      flushSync(() => root.render(<QueueAutostartPanel />))
+      await flush()
+      setInput(capInput('OPERATIONKIT'), '1.5')
+      await flush()
+      capSave('OPERATIONKIT').click()
+      await flush()
+      expect(apiMock.put).not.toHaveBeenCalled()
+      setInput(capInput('OPERATIONKIT'), '90')
+      await flush()
+      capSave('OPERATIONKIT').click()
+      await flush()
+      expect(apiMock.put).toHaveBeenCalledWith('/admin/queue-autostart/operationkit/bot-time-limit-cap', { minutes: 90 })
+      expect(capInput('OPERATIONKIT').value).toBe('90')
+      expect(capSave('OPERATIONKIT').disabled).toBe(true)
+    })
+
+    it('decision #405: saves the install-wide cap to its own route and shows it on rows without their own cap', async () => {
+      store.state = stateWith([ON('operationkit')], { operationkit: { minutes: null, source: 'none' } })
+      apiMock.put.mockResolvedValue({
+        ...stateWith([ON('operationkit')], { operationkit: { minutes: null, source: 'none' } }),
+        bot_time_limit_caps: { operationkit: { minutes: 45, source: 'default_cap' } },
+        default_bot_time_limit_cap: { minutes: 45 },
+      })
+      flushSync(() => root.render(<QueueAutostartPanel />))
+      await flush()
+      const input = host.querySelector<HTMLInputElement>('input[aria-label="Longest time limit a bot may set in minutes, all workspaces"]')!
+      expect(input.value).toBe('')
+      setInput(input, '45')
+      await flush()
+      input.parentElement!.querySelector<HTMLButtonElement>('button')!.click()
+      await flush()
+      expect(apiMock.put).toHaveBeenCalledWith('/admin/queue-autostart-default/bot-time-limit-cap', { minutes: 45 })
+      expect(input.value).toBe('45')
+      expect(host.textContent).toContain('Bots may set up to 45 min (all workspaces)')
+      expect(capInput('OPERATIONKIT').value).toBe('')
+    })
+  })
 })

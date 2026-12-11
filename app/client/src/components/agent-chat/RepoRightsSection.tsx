@@ -86,7 +86,7 @@ export function RepoRightsSection({ agent, isAdmin }: { agent: ChatAgentInfo; is
       </p>
       {error && <Alert tone="alarm">{error}</Alert>}
       {rr && !rr.operator_tools_on && (
-        <Alert tone="amber">Operator tools are off for this agent, so these rights do nothing until you turn them on above.</Alert>
+        <Alert tone="amber">Operator tools are off for this agent, so these rights do nothing until you turn them on in the DevOps tab.</Alert>
       )}
       {repos.length > 0 && (
         <ul className="flex flex-col gap-1" aria-label="Repos this agent may merge in">

@@ -13,13 +13,15 @@
  *
  *   keys        only names on the pack (exact names, or a `PREFIX_*` family),
  *               plus explicit `secret_env_allowlist` rows for that bot (agent
- *               subject = the bot slug, or the `*` baseline). Skill rows count
- *               only when the session's skills are an explicit list. A pack's
- *               `denyKeys` win over every allowlist row.
+ *               subject = the bot slug, any `allowlistSlugs` declared on its
+ *               pack, or the `*` baseline). Skill rows count only when the
+ *               session's skills are an explicit list. A pack's `denyKeys`
+ *               win over every allowlist row.
  *   connectors  only connectors on the pack, AND only when the owner's
- *               "Who can use it" rule (`connector_access`) names the bot
- *               explicitly. No row (= "everyone") is NOT a grant for a scoped
- *               bot: it fails closed.
+ *               "Who can use it" rule (`connector_access`) covers the bot: it
+ *               names the bot (slug or a pack `allowlistSlugs` alias), or, for
+ *               GitHub only (obj 902823), it is "All agents" (no row). For
+ *               Google "All agents" is still NOT a grant: it fails closed.
  *   MCP servers workspace MCP servers (Settings → Integrations) only when the
  *               pack lists their slug. None are listed today.
  *   broker      the secrets broker (`{{secret:NAME}}`) applies the same key
@@ -47,7 +49,9 @@ import type Database from 'better-sqlite3'
 import type { Objective } from '@operationkit/shared'
 import { getDb } from '../db/index.js'
 import { ALL_AGENTS, type SessionSubjects } from './secret-env-policy.js'
-import { cardOwnerBot } from './bots/card-owner.js'
+import { cardOwnerBot, installedChatBots } from './bots/card-owner.js'
+import { isConnectorCredentialEnvKey } from '../lib/connector-credential-env.js'
+import { isSeatSecretKey, isServerOnlySecretKey } from './secrets-store.js'
 
 export const BOT_SCOPE_SETTING = 'bot_session_scope_enabled'
 export const BOT_SCOPE_ENV = 'CC_BOT_SESSION_SCOPE'
@@ -62,6 +66,13 @@ export type GoogleUse = 'drafts_only' | 'read_and_drafts'
 export interface BotSessionPack {
   slug: string
   name: string
+  /**
+   * Additional `secret_env_allowlist` agent slugs that also apply to this
+   * scoped bot (e.g. a worker persona slug written by Settings → Secrets →
+   * Shared → Agent env access). Exact matches only; never widens `general` or
+   * any other bot's pack.
+   */
+  allowlistSlugs?: readonly string[]
   /** Exact Secrets-store names. May name a key that is not saved yet. */
   keys: readonly string[]
   /** Key families, e.g. `RAILWAY_` for `RAILWAY_*`. */
@@ -73,6 +84,13 @@ export interface BotSessionPack {
   connectors: readonly string[]
   /** Set when GOOGLE is on the list. */
   google?: GoogleUse
+  /**
+   * obj 902821: this bot MAY be granted Google mode `search_and_read_only`
+   * (Gmail search + thread read, nothing else) on one mailbox. The flag alone
+   * changes nothing: a per-workspace, per-mailbox grant must also exist
+   * (services/google-search-read-grants.ts).
+   */
+  gmailSearchRead?: boolean
   /** Workspace MCP server slugs this bot may receive. */
   mcpServers?: readonly string[]
   /** Names on the pack that are known NOT to be saved yet (documentation + report). */
@@ -142,6 +160,7 @@ export const EXAMPLE_BOT_PACKS: Readonly<Record<string, BotSessionPack>> = Objec
     keys: [...TWENTY_BD, 'GRANOLA_API_KEY'],
     connectors: [GOOGLE],
     google: 'drafts_only',
+    gmailSearchRead: true,
   },
   'example-business-development': {
     slug: 'example-business-development',
@@ -153,6 +172,11 @@ export const EXAMPLE_BOT_PACKS: Readonly<Record<string, BotSessionPack>> = Objec
   'example-cto': {
     slug: 'example-cto',
     name: 'Example CTO',
+    // obj 902684: Settings → Secrets → Shared → Agent env access saves
+    // allows for CTO cards under the worker persona slug `cto` (from
+    // objectives.agent_context); read those rows alongside `example-cto`
+    // without touching any other bot's pack.
+    allowlistSlugs: ['cto'],
     keys: [...TWENTY_EXAMPLE],
     keyPrefixes: ['RAILWAY_'],
     connectors: [GITHUB],
@@ -208,6 +232,8 @@ export interface BotScope {
   denyKeys: Set<string>
   denyPrefixes: string[]
   connectors: Set<string>
+  /** Per slug: other names it answers to in a "Who can use it" list (pack `allowlistSlugs`). */
+  aliases: Record<string, readonly string[]>
   google: GoogleUse | null
   mcpServers: Set<string>
 }
@@ -220,6 +246,7 @@ function fromPack(p: BotSessionPack): BotScope {
     denyKeys: new Set(p.denyKeys ?? []),
     denyPrefixes: [...(p.denyPrefixes ?? [])],
     connectors: new Set(p.connectors),
+    aliases: { [p.slug]: [...(p.allowlistSlugs ?? [])] },
     google: p.connectors.includes(GOOGLE) ? (p.google ?? 'drafts_only') : null,
     mcpServers: new Set(p.mcpServers ?? []),
   }
@@ -239,6 +266,7 @@ function intersect(a: BotScope, b: BotScope): BotScope {
     denyKeys: new Set([...a.denyKeys, ...b.denyKeys]),
     denyPrefixes: [...new Set([...a.denyPrefixes, ...b.denyPrefixes])],
     connectors: new Set([...a.connectors].filter(c => b.connectors.has(c))),
+    aliases: { ...a.aliases, ...b.aliases },
     google,
     mcpServers: new Set([...a.mcpServers].filter(s => b.mcpServers.has(s))),
   }
@@ -288,11 +316,17 @@ function matches(key: string, exact: Set<string>, prefixes: string[]): boolean {
   return exact.has(key) || prefixes.some(p => key.startsWith(p))
 }
 
+function allowlistSubjectsForSlug(slug: string): readonly string[] {
+  const aliases = EXAMPLE_BOT_PACKS[slug]?.allowlistSlugs
+  return aliases?.length ? [slug, ...aliases] : [slug]
+}
+
 /**
- * Allowlist rows that also count for a scoped bot: the bot's own agent rows,
- * the `*` baseline, and skill rows only when the session's skills are an
- * explicit list (an unrestricted session would otherwise pick up every skill's
- * list). Read failure → none.
+ * Allowlist rows that also count for a scoped bot: the bot's own agent rows
+ * (plus any `allowlistSlugs` declared on its pack), the `*` baseline, and
+ * skill rows only when the session's skills are an explicit list (an
+ * unrestricted session would otherwise pick up every skill's list). Read
+ * failure → none.
  */
 export function scopedAllowlistRows(scope: BotScope, subjects: SessionSubjects | null, db: Database.Database = getDb()): Set<string> {
   const out = new Set<string>()
@@ -304,31 +338,105 @@ export function scopedAllowlistRows(scope: BotScope, subjects: SessionSubjects |
   }
   const skills = subjects?.skills ? new Set(subjects.skills) : null
   for (const r of rows) {
-    if (r.subject_type === 'agent' && (r.subject === ALL_AGENTS || scope.slugs.every(s => s === r.subject))) out.add(r.key)
-    else if (r.subject_type === 'skill' && skills?.has(r.subject)) out.add(r.key)
+    if (
+      r.subject_type === 'agent' &&
+      (r.subject === ALL_AGENTS || scope.slugs.every(s => allowlistSubjectsForSlug(s).includes(r.subject)))
+    ) {
+      out.add(r.key)
+    } else if (r.subject_type === 'skill' && skills?.has(r.subject)) {
+      out.add(r.key)
+    }
+  }
+  return out
+}
+
+/**
+ * Workspace-scope secrets of `workspace` that a scoped bot gets because its
+ * "All secrets in this workspace" setting is active there (default ON unless
+ * explicitly set to `'off'` in `agent_chat_bot_secret_all`, obj 902736).
+ *
+ * Strictly workspace-scoped (`scope_type = 'workspace' AND workspace = ?`):
+ * never global/Shared secrets, never other workspaces, never connector
+ * credentials (GH_TOKEN/GOOGLE_*), never seat/server-only keys. A pack's
+ * `denyKeys`/`denyPrefixes` still win over this set in `botKeyFilter`.
+ */
+function workspaceAllSecretNames(scope: BotScope, workspace: string | null | undefined, db: Database.Database): Set<string> {
+  const out = new Set<string>()
+  if (!workspace || scope.slugs.length === 0) return out
+  try {
+    // Every scoped bot on the card must have workspace All secrets active (not explicitly 'off').
+    for (const slug of scope.slugs) {
+      const row = db
+        .prepare('SELECT mode FROM agent_chat_bot_secret_all WHERE slug = ? AND workspace = ?')
+        .get(slug, workspace) as { mode: string } | undefined
+      if (row && row.mode === 'off') return out
+    }
+    const rows = db
+      .prepare("SELECT key FROM secrets WHERE scope_type = 'workspace' AND workspace = ?")
+      .all(workspace) as { key: string }[]
+    for (const r of rows) {
+      if (isConnectorCredentialEnvKey(r.key) || isSeatSecretKey(r.key) || isServerOnlySecretKey(r.key)) continue
+      out.add(r.key)
+    }
+  } catch {
+    return out
   }
   return out
 }
 
 /**
  * The Secrets-store key filter for a scoped bot's session. Deny lists win over
- * everything; then the pack; then explicit allowlist rows for that bot.
+ * everything; then the pack; then explicit allowlist rows for that bot; then
+ * workspace-scope secrets of THIS workspace when the bot has All secrets on.
  */
 export function botKeyFilter(
   scope: BotScope,
   subjects: SessionSubjects | null = null,
   db: Database.Database = getDb(),
+  workspace?: string | null,
 ): (key: string) => boolean {
   const extra = scopedAllowlistRows(scope, subjects, db)
+  const wsAll = workspaceAllSecretNames(scope, workspace, db)
   return (key: string) => {
     if (matches(key, scope.denyKeys, scope.denyPrefixes)) return false
-    return matches(key, scope.keys, scope.keyPrefixes) || extra.has(key)
+    return matches(key, scope.keys, scope.keyPrefixes) || extra.has(key) || wsAll.has(key)
   }
 }
 
 /** Is this connector on the scoped bot's pack at all? (The owner's grant is checked separately.) */
 export function packAllowsConnector(scope: BotScope, connectorId: string): boolean {
   return scope.connectors.has(connectorId)
+}
+
+/**
+ * Scoped bots the owner's saved "Who can use it" rule does NOT reach although
+ * it reads as if it did (obj 902823), for Settings → Connectors. Only GitHub
+ * and Google are gated per bot. `grant` is `scopedBotGrant` (connector-guard),
+ * passed in so this module stays free of the guard. Empty when scoping is off.
+ * `installed` is injectable for tests.
+ */
+export function connectorAccessExceptions(
+  connectorId: string,
+  listedAgents: string[] | null,
+  grant: (slugs: string[], aliases: Record<string, readonly string[]>) => string,
+  db?: Database.Database,
+  installed: () => string[] = () => installedChatBots().map(b => b.slug.toLowerCase()),
+): { slug: string; name: string; reason: 'bot_scope' | 'no_grant' }[] {
+  if (connectorId !== GITHUB && connectorId !== GOOGLE) return []
+  if (!botSessionScopeEnabled(db)) return []
+  // Only bots this install actually has: another install never sees these names.
+  const here = new Set(installed())
+  const out: { slug: string; name: string; reason: 'bot_scope' | 'no_grant' }[] = []
+  for (const p of Object.values(EXAMPLE_BOT_PACKS)) {
+    if (!here.has(p.slug)) continue
+    const aliases = { [p.slug]: [...(p.allowlistSlugs ?? [])] }
+    const named = listedAgents !== null && [p.slug, ...aliases[p.slug]].some(s => listedAgents.includes(s))
+    // A list that leaves the bot out already reads as "not this bot".
+    if (listedAgents !== null && !named) continue
+    if (!p.connectors.includes(connectorId)) out.push({ slug: p.slug, name: p.name, reason: 'bot_scope' })
+    else if (!['named', 'everyone'].includes(grant([p.slug], aliases))) out.push({ slug: p.slug, name: p.name, reason: 'no_grant' })
+  }
+  return out
 }
 
 /** Env markers a scoped session gets, so the worker can tell what it holds and why. */
@@ -367,19 +475,19 @@ export function describePack(p: BotSessionPack): {
  * because no row means no bot to scope. Returns undefined for unscoped cards.
  */
 export function sessionBrokerKeyFilter(objectiveId: number, db: Database.Database = getDb()): ((key: string) => boolean) | undefined {
-  let row: { id: number; agent_context: string | null; owner_bot: string | null } | undefined
+  let row: { id: number; agent_context: string | null; owner_bot: string | null; workspace: string | null } | undefined
   try {
-    row = db.prepare('SELECT id, agent_context, owner_bot FROM objectives WHERE id = ?').get(objectiveId) as typeof row
+    row = db.prepare('SELECT id, agent_context, owner_bot, workspace FROM objectives WHERE id = ?').get(objectiveId) as typeof row
   } catch {
     try {
-      row = db.prepare('SELECT id, agent_context, NULL AS owner_bot FROM objectives WHERE id = ?').get(objectiveId) as typeof row
+      row = db.prepare('SELECT id, agent_context, NULL AS owner_bot, workspace FROM objectives WHERE id = ?').get(objectiveId) as typeof row
     } catch {
       return undefined
     }
   }
   if (!row) return undefined
   const scope = sessionBotScope(row as ScopedCard, { db })
-  return scope ? botKeyFilter(scope, null, db) : undefined
+  return scope ? botKeyFilter(scope, null, db, row.workspace) : undefined
 }
 
 /**

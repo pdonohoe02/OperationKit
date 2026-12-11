@@ -24,14 +24,16 @@ import {
   routinesHealth,
   type RoutineRow,
 } from '../services/routine-scheduler.js'
-import { autoPauseThreshold, resumeRoutine } from '../services/routine-auto-pause.js'
+import { autoPauseThreshold, pauseRoutine, resumeRoutine } from '../services/routine-auto-pause.js'
+import { routineInFlight } from '../services/automations/in-flight.js'
+import { routineClockTz } from '../services/automations/list.js'
 import { getRoutineExecution, listRoutineExecutions, routineInfo } from '../services/routine-runs.js'
 import type { JobExecutionsResponse } from '../../../shared/job-executions.js'
 import { ASSISTANT_DIR, AI_WORKSPACE_DIR, SKILLS_DIR } from '../config.js'
 import { knowledgeBaseRoot } from '../lib/knowledge-base-root.js'
 import { resolveAssistantPersona } from '../services/assistant-persona.js'
 import { getSkillGraph } from '../services/skill-graph.js'
-import { defaultModelIdIn } from '../services/model-registry.js'
+import { buildIgnoredSkillsList, buildSkillComparison, buildSkillUsageReport } from '../services/skill-usage.js'
 
 const router = Router()
 
@@ -157,6 +159,43 @@ router.get('/skill-graph', async (_req: AuthRequest, res) => {
   }
 })
 
+// Skill usage (obj 902574) — which skills get loaded, which are ignored, and how
+// cards that used one compare on time and cost. All three are READ-ONLY: nothing
+// here (or in services/skill-usage.ts) deletes, moves or disables a skill.
+// Admin only (the admin.ts facade). `?workspace=<slug>` narrows to one workspace.
+const usageWorkspace = (req: AuthRequest): string | null => {
+  const w = typeof req.query.workspace === 'string' ? req.query.workspace.trim() : ''
+  return w && w !== 'all' ? w.slice(0, 120) : null
+}
+router.get('/skill-usage', (req: AuthRequest, res) => {
+  try {
+    res.json(buildSkillUsageReport(getDb(), { workspace: usageWorkspace(req) }))
+  } catch (err) {
+    console.error('[skill-usage] report failed:', err)
+    res.status(500).json({ error: 'Skill usage unavailable' })
+  }
+})
+router.get('/skill-usage/comparison', (req: AuthRequest, res) => {
+  const days = Number(req.query.window_days)
+  try {
+    res.json(buildSkillComparison(getDb(), {
+      workspace: usageWorkspace(req),
+      windowDays: Number.isFinite(days) && days > 0 ? days : undefined,
+    }))
+  } catch (err) {
+    console.error('[skill-usage] comparison failed:', err)
+    res.status(500).json({ error: 'Skill comparison unavailable' })
+  }
+})
+router.get('/skill-usage/ignored', (req: AuthRequest, res) => {
+  try {
+    res.json(buildIgnoredSkillsList(getDb(), { workspace: usageWorkspace(req) }))
+  } catch (err) {
+    console.error('[skill-usage] ignored list failed:', err)
+    res.status(500).json({ error: 'Ignored skills list unavailable' })
+  }
+})
+
 // Dream cycle — manual trigger
 // Accepts optional { phase: "blockers" | "rollup" | ... | "health" | "all" }
 router.post('/dream-cycle', async (req: AuthRequest, res) => {
@@ -222,9 +261,8 @@ router.get('/routines', (_req: AuthRequest, res) => {
     const rows = getDb()
       .prepare('SELECT * FROM routines ORDER BY id')
       .all() as RoutineRow[]
-    const pendingStmt = getDb().prepare(
-      "SELECT COUNT(*) AS n FROM objectives WHERE routine_id = ? AND status != 'done'"
-    )
+    // obj 902559: "in flight" = real running work only (never cancelled / review /
+    // done cards), and for a paused task only a card whose session is live.
     // obj 2384 — resolve the owning Strategy's title so the Jobs UI can show which
     // strategy steers each routine (null for standalone routines).
     const strategyStmt = getDb().prepare('SELECT title FROM objectives WHERE id = ?')
@@ -235,7 +273,7 @@ router.get('/routines', (_req: AuthRequest, res) => {
       } catch {
         // leave tpl empty — derived fields fall back below
       }
-      const pending = (pendingStmt.get(r.id) as { n: number }).n
+      const pending = routineInFlight(getDb(), r.id, r.enabled === 1)
       const next = nextRunAt(r.cron_expr)
       const health = computeRoutineHealth(r)
       return {
@@ -247,6 +285,9 @@ router.get('/routines', (_req: AuthRequest, res) => {
         max_queue_depth: r.max_queue_depth,
         last_run_at: r.last_run_at,
         next_run_at: next ? next.toISOString() : null,
+        // obj 902559: when the schedule matches next (also while paused), so the page
+        // can say the time in the viewer's own zone.
+        schedule_next_at: next ? next.toISOString() : null,
         created_at: r.created_at,
         title: tplStr(tpl, 'title', r.name),
         workspace: resolveWriteWorkspace(tplStr(tpl, 'workspace')),
@@ -283,6 +324,9 @@ router.get('/routines', (_req: AuthRequest, res) => {
     const summary = routinesHealth()
     res.json({
       routines_enabled: routinesGloballyEnabled(),
+      // obj 902559: the clock routine crons are read in (the process zone), so the
+      // New scheduled task dialog converts the viewer's local time to it.
+      routine_clock_tz: routineClockTz(),
       health: {
         ok: summary.ok,
         last_tick: summary.last_tick,
@@ -369,6 +413,29 @@ router.post('/routines/:id/resume', (req: AuthRequest, res) => {
   res.json({ ok: true, routine: getDb().prepare('SELECT * FROM routines WHERE id = ?').get(id) })
 })
 
+// obj 902604 (client issue #6) — Pause / Turn on from the Workflows page. Before
+// this a routine could only be Run now or Resumed in the app; turning one off took
+// the internal API. Pause = enabled 0 (not an auto-pause), its open "stopped
+// firing" alert cleared, activity row `routine_paused`. Enable = the same path as
+// Resume (clears any auto-pause streak), activity row `routine_resumed`.
+function actorOf(req: AuthRequest): string {
+  return req.user?.username ? `admin:${req.user.username}` : 'admin'
+}
+
+router.post('/routines/:id/pause', (req: AuthRequest, res) => {
+  const routine = loadRoutine(req, res)
+  if (!routine) return
+  pauseRoutine(routine.id, actorOf(req))
+  res.json({ ok: true, routine: getDb().prepare('SELECT * FROM routines WHERE id = ?').get(routine.id) })
+})
+
+router.post('/routines/:id/enable', (req: AuthRequest, res) => {
+  const routine = loadRoutine(req, res)
+  if (!routine) return
+  resumeRoutine(routine.id, actorOf(req))
+  res.json({ ok: true, routine: getDb().prepare('SELECT * FROM routines WHERE id = ?').get(routine.id) })
+})
+
 // ── Strategy nodes + Strategy-owned Jobs authoring (obj 2384) ────────────────
 // A Strategy is a delegate_mode objective (the top orchestrator tier). These two
 // routes let Operator (a) pick an existing strategy and (b) author a recurring
@@ -399,12 +466,18 @@ router.get('/strategies', (_req: AuthRequest, res) => {
  * Off-peak default minute (7) avoids stampeding the top-of-hour. day-of-week
  * uses 0-6 (Sun-Sat). Returns null on an unrecognized cadence.
  */
-function cadenceToCron(cadence: string, hour: number, minute: number, dow: number, dom: number): string | null {
+function cadenceToCron(cadence: string, hour: number, minute: number, dow: number, dom: number, daysOfWeek?: unknown): string | null {
   const h = Number.isInteger(hour) && hour >= 0 && hour <= 23 ? hour : 9
   const m = Number.isInteger(minute) && minute >= 0 && minute <= 59 ? minute : 7
+  // obj 902559: the dialog converts the viewer's local time to the routine clock;
+  // "weekdays" at a local evening hour can land on Tue-Sat there, so it may send
+  // the five shifted days explicitly.
+  const days = Array.isArray(daysOfWeek) && daysOfWeek.length === 5 && daysOfWeek.every(d => Number.isInteger(d) && d >= 0 && d <= 6)
+    ? [...new Set(daysOfWeek as number[])].sort((a, b) => a - b)
+    : null
   switch (cadence) {
     case 'daily':    return `${m} ${h} * * *`
-    case 'weekdays': return `${m} ${h} * * 1-5`
+    case 'weekdays': return `${m} ${h} * * ${days && days.length === 5 ? days.join(',') : '1-5'}`
     case 'weekly':   return `${m} ${h} * * ${Number.isInteger(dow) && dow >= 0 && dow <= 6 ? dow : 1}`
     case 'monthly':  return `${m} ${h} ${Number.isInteger(dom) && dom >= 1 && dom <= 28 ? dom : 1} * *`
     case 'hourly':   return `${m} * * * *`
@@ -413,10 +486,10 @@ function cadenceToCron(cadence: string, hour: number, minute: number, dow: numbe
 }
 
 /**
- * POST /api/admin/strategy-jobs — author a strategy-owned recurring Job.
+ * POST /api/admin/strategy-jobs — author a recurring scheduled task ("New scheduled task").
  * Body: {
- *   strategy_objective_id?: number,   // attach to an existing strategy, OR…
- *   strategy_title?: string,          // …create a new strategy with this title
+ *   strategy_objective_id?: number,   // optional, old callers: attach to an existing strategy card
+ *   strategy_title?: string,          // accepted and IGNORED since obj 902559 (no strategy card is created)
  *   strategy_description?: string,
  *   workspace: string,
  *   job_title: string,                // the recurring run's objective title
@@ -426,8 +499,9 @@ function cadenceToCron(cadence: string, hour: number, minute: number, dow: numbe
  *   hour?, minute?, day_of_week?, day_of_month?: number,
  *   enabled?: boolean,
  * }
- * Creates the strategy (delegate_mode=1) if a title is given, then the linked
- * routine. Returns { strategy, routine }.
+ * `hour` / `minute` / `day_of_week` / `day_of_month` are UTC (the routine clock);
+ * the dialog converts the viewer's local time before it sends them.
+ * Creates the routine. Returns { strategy (null unless an existing one was named), routine }.
  */
 router.post('/strategy-jobs', (req: AuthRequest, res) => {
   const b = req.body as {
@@ -443,6 +517,7 @@ router.post('/strategy-jobs', (req: AuthRequest, res) => {
     minute?: number
     day_of_week?: number
     day_of_month?: number
+    days_of_week?: number[]
     enabled?: boolean
   }
 
@@ -453,7 +528,7 @@ router.post('/strategy-jobs', (req: AuthRequest, res) => {
 
   const cron = cadenceToCron(
     (b.cadence || '').trim(),
-    b.hour ?? 9, b.minute ?? 7, b.day_of_week ?? 1, b.day_of_month ?? 1,
+    b.hour ?? 9, b.minute ?? 7, b.day_of_week ?? 1, b.day_of_month ?? 1, b.days_of_week,
   )
   if (!cron) { res.status(400).json({ error: 'cadence must be one of: daily, weekdays, weekly, monthly, hourly' }); return }
   const cronErr = validateCronExpr(cron)
@@ -464,8 +539,11 @@ router.post('/strategy-jobs', (req: AuthRequest, res) => {
 
   try {
     const tx = db.transaction(() => {
-      // Resolve or create the owning strategy (a delegate_mode objective).
-      let strategyId: number
+      // obj 902559: strategies are obsolete for scheduling. A strategy is never
+      // created here any more and never required. An old caller that still names
+      // an EXISTING strategy card keeps the link (and its promotion to a
+      // delegator, as before); `strategy_title` is accepted and ignored.
+      let strategyId: number | null = null
       if (b.strategy_objective_id != null) {
         const existing = db
           .prepare('SELECT id, delegate_mode FROM objectives WHERE id = ?')
@@ -476,28 +554,6 @@ router.post('/strategy-jobs', (req: AuthRequest, res) => {
           db.prepare("UPDATE objectives SET delegate_mode = 1, updated_at = datetime('now') WHERE id = ?").run(existing.id)
         }
         strategyId = existing.id
-      } else if (b.strategy_title?.trim()) {
-        // Created in 'review' (human-owned), NOT 'queue': a brand-new strategy is
-        // a holder/steerer that Operator activates when ready. fireWake skips delegators
-        // parked in 'review', so the existing (non-flag-gated) reconcile wake fabric
-        // will NOT auto-spawn a session for it just because a routine run completed
-        // under it while CC_STRATEGY_TIER is off. The run-summary still feeds back
-        // into its NOTES.md (append path bypasses fireWake). Operator starts it to engage
-        // autonomy.
-        const r = db.prepare(
-          `INSERT INTO objectives
-             (model, title, description, agent_context, workspace, category, type,
-              delegate_mode, depth, status)
-           VALUES (?, ?, ?, ?, ?, 'strategy', 'project', 1, 0, 'review')`
-        ).run(defaultModelIdIn(db),
-          b.strategy_title.trim(),
-          (b.strategy_description || '').trim(),
-          agentContext,
-          workspace,
-        )
-        strategyId = r.lastInsertRowid as number
-      } else {
-        throw new Error('either strategy_objective_id or strategy_title is required')
       }
 
       // Build the routine's objective_template (no hand-written JSON for the user).
@@ -510,8 +566,9 @@ router.post('/strategy-jobs', (req: AuthRequest, res) => {
         category: 'research',
         type: 'task',
       }
-      // Routine name must be unique; namespace it under the strategy.
-      const baseName = `strategy-${strategyId}-${jobTitleSlug(b.job_title!) || 'job'}`
+      // Routine name must be unique; namespaced under the strategy when one was named.
+      const slug = jobTitleSlug(b.job_title!) || 'job'
+      const baseName = strategyId != null ? `strategy-${strategyId}-${slug}` : `task-${slug}`
       let name = baseName
       let suffix = 1
       while (db.prepare('SELECT 1 FROM routines WHERE name = ?').get(name)) {
@@ -524,7 +581,9 @@ router.post('/strategy-jobs', (req: AuthRequest, res) => {
       ).run(name, cron, JSON.stringify(template), b.enabled ? 1 : 0, strategyId)
       const routineId = rr.lastInsertRowid as number
 
-      const strategy = db.prepare('SELECT id, title, workspace, delegate_mode, depth, status FROM objectives WHERE id = ?').get(strategyId)
+      const strategy = strategyId != null
+        ? db.prepare('SELECT id, title, workspace, delegate_mode, depth, status FROM objectives WHERE id = ?').get(strategyId)
+        : null
       const routine = db.prepare('SELECT * FROM routines WHERE id = ?').get(routineId)
       return { strategy, routine }
     })

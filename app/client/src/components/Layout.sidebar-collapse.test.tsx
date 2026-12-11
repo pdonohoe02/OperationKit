@@ -59,7 +59,7 @@ const realWidth = window.innerWidth
 beforeEach(() => {
   window.localStorage.clear()
   apiMock.get.mockReset()
-  apiMock.get.mockImplementation(async (url: string) => (url === '/decisions/queue/count' ? { count: 4 } : url === '/loops/status' ? { enabled: false } : {}))
+  apiMock.get.mockImplementation(async (url: string) => (url === '/decisions/queue/count' || url.startsWith('/decisions/queue/count?') ? { count: 4 } : url === '/loops/status' ? { enabled: false } : {}))
   window.history.pushState({}, '', '/')
 })
 afterEach(() => {

@@ -4,7 +4,7 @@ import path from 'path'
 import { fileURLToPath } from 'url'
 import http from 'http'
 import express from 'express'
-import { CONTENT_SECURITY_POLICY, DESIGN_FRAME_CSP, securityHeaders } from './security-headers.js'
+import { CONTENT_SECURITY_POLICY, DESIGN_FRAME_CSP, DESIGN_FRAME_PERMISSIONS_POLICY, PERMISSIONS_POLICY, securityHeaders } from './security-headers.js'
 
 let server!: http.Server
 let baseUrl!: string
@@ -34,7 +34,7 @@ describe('securityHeaders', () => {
     expect(res.headers.get('x-content-type-options')).toBe('nosniff')
     expect(res.headers.get('x-frame-options')).toBe('DENY')
     expect(res.headers.get('referrer-policy')).toBe('strict-origin-when-cross-origin')
-    expect(res.headers.get('permissions-policy')).toBe('camera=(), microphone=(), geolocation=()')
+    expect(res.headers.get('permissions-policy')).toBe(PERMISSIONS_POLICY)
     expect(res.headers.get('content-security-policy')).toBe(CONTENT_SECURITY_POLICY)
     expect(res.headers.get('x-powered-by')).toBeNull()
     expect(CONTENT_SECURITY_POLICY).toContain("script-src 'self'")
@@ -47,11 +47,42 @@ describe('securityHeaders', () => {
     expect(res.status).toBe(200)
     expect(res.headers.get('x-frame-options')).toBeNull()
     expect(res.headers.get('content-security-policy')).toBe(DESIGN_FRAME_CSP)
+    // Third-party HTML on our origin: the microphone stays off there.
+    expect(res.headers.get('permissions-policy')).toBe('camera=(), microphone=(), geolocation=()')
     expect(DESIGN_FRAME_CSP).toContain("style-src 'unsafe-inline' https:")
     expect(DESIGN_FRAME_CSP).toContain("script-src 'unsafe-inline'")
     expect(DESIGN_FRAME_CSP).not.toContain("script-src 'unsafe-inline' https:")
     expect(DESIGN_FRAME_CSP).toContain("base-uri https: 'self'")
     expect(DESIGN_FRAME_CSP).toContain("frame-ancestors 'self'")
+  })
+})
+
+// obj 902645: `microphone=()` made the browser refuse bot-chat dictation with
+// `not-allowed` and never show a permission prompt.
+describe('Permissions-Policy and the microphone', () => {
+  const allowlist = (policy: string, feature: string) => {
+    const entry = policy.split(',').map(p => p.trim()).find(p => p.startsWith(`${feature}=`))
+    return entry ? entry.slice(feature.length + 1) : null
+  }
+
+  it('allows the microphone for the app\'s own origin only, and nothing else', () => {
+    expect(allowlist(PERMISSIONS_POLICY, 'microphone')).toBe('(self)')
+    expect(allowlist(PERMISSIONS_POLICY, 'camera')).toBe('()')
+    expect(allowlist(PERMISSIONS_POLICY, 'geolocation')).toBe('()')
+    // No third-party origin and no wildcard anywhere in the policy.
+    expect(PERMISSIONS_POLICY).not.toMatch(/https?:|\*|"/)
+    expect(PERMISSIONS_POLICY).toBe('camera=(), microphone=(self), geolocation=()')
+  })
+
+  // The operator's Caddyfile is not part of the public tree (config/ is stripped there).
+  const caddyfile = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../../../../config/caddy/Caddyfile')
+  it.skipIf(!fs.existsSync(caddyfile))('the edge (Caddyfile) sends the same policy as the app, and keeps the design frame closed', () => {
+    const caddy = fs.readFileSync(caddyfile, 'utf8')
+    const main = caddy.slice(caddy.indexOf('\thandle {'))
+    const frame = caddy.slice(caddy.indexOf('handle @design_frame'), caddy.indexOf('\thandle {'))
+    expect(main).toContain(`Permissions-Policy "${PERMISSIONS_POLICY}"`)
+    expect(frame).toContain(`Permissions-Policy "${DESIGN_FRAME_PERMISSIONS_POLICY}"`)
+    expect(caddy).not.toMatch(/microphone=\((?!self\)|\))/)
   })
 })
 

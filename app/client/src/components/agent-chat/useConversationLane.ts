@@ -3,6 +3,7 @@ import { VOICE_INPUT } from '@operationkit/shared'
 import { api, isRequestTimeout } from '../../lib/api'
 import { actionErrorMessage } from '../../lib/format'
 import { useFileDrop, filesFromClipboard } from '../../hooks/useFileDrop'
+import { subscribeServerMessages } from '../../hooks/useWebSocket'
 import { useDictation } from '../../hooks/useDictation'
 import { useSpokenReplies } from '../../hooks/useSpokenReplies'
 import { appendDictation } from '../../lib/voice'
@@ -18,6 +19,8 @@ import {
   BOT_REPLY_WINDOW_MS,
   FOLLOWUP_POLL_MS,
   OPEN_CARD,
+  THREAD_ACTIVITY_POLL_MS,
+  THREAD_ACTIVITY_PUSH_DEBOUNCE_MS,
   TURN_POLL_MS,
   sentAt,
   type PanelRequest,
@@ -65,6 +68,8 @@ export function useConversationLane({
   const [askAgain, setAskAgain] = useState<{ key: string; text: string; voice: boolean } | null>(null)
   const failedSend = useRef<{ key: string; text: string; id: string } | null>(null)
   const [voiceDraft, setVoiceDraft] = useState(false)
+  /** obj 902772: auto-created threads still running in the background (parentMessageId -> threadId). */
+  const [pendingAutoThreads, setPendingAutoThreads] = useState<Record<number, number>>({})
 
   useEffect(() => {
     if (!notice) return
@@ -129,23 +134,50 @@ export function useConversationLane({
     return null
   }, [thread?.messages])
 
+  const hasPendingAutoThreads = Object.keys(pendingAutoThreads).length > 0
   const serverBusy = !pending && (!!thread?.turn?.running || readyRows > 0)
+  const shouldPoll = serverBusy || hasPendingAutoThreads
   useEffect(() => {
-    if (!serverBusy) return
+    if (!shouldPoll) return
     const t = setInterval(() => void load(), TURN_POLL_MS)
     return () => clearInterval(t)
-  }, [serverBusy, load])
+  }, [shouldPoll, load])
 
   useEffect(() => {
     setText('')
     setImages([])
     setSendError(null)
     setNotice(null)
+    setPendingAutoThreads({})
   }, [msgKey])
 
   const stopDictation = dictation.stop
   useEffect(() => { stopDictation() }, [msgKey, stopDictation])
   useEffect(() => { if (prefill.current) setText(prefill.current) }, [])
+
+  // obj 902646: a reply can land in a reply thread while only the main chat is
+  // on screen (a long reply finishing in the background, a follow-up the bot set
+  // in the thread). The server pings this person's tabs when a bot message is
+  // stored; re-read the main lane then, so the thread's row moves to the bottom
+  // without a reload. The slower re-read is the backstop when the socket is down.
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const unsub = subscribeServerMessages(msg => {
+      if (msg.type !== 'agent_chat_unread' || msg.payload.agent_slug !== slug || timer) return
+      timer = setTimeout(() => {
+        timer = null
+        void load()
+      }, THREAD_ACTIVITY_PUSH_DEBOUNCE_MS)
+    })
+    const poll = setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState !== 'hidden') void load()
+    }, THREAD_ACTIVITY_POLL_MS)
+    return () => {
+      unsub()
+      clearInterval(poll)
+      if (timer) clearTimeout(timer)
+    }
+  }, [slug, load])
 
   const openCards = thread?.cards.some(c => OPEN_CARD.has(c.status)) ?? false
   useEffect(() => {
@@ -187,6 +219,19 @@ export function useConversationLane({
   const activity = useRef(onActivity)
   useEffect(() => { activity.current = onActivity }, [onActivity])
   useEffect(() => { if (newestId) activity.current?.() }, [newestId])
+
+  // Drop pending auto-thread trackers once the bot's reply appears in reply_threads,
+  // and refresh the sidebar so the new unread count shows right away.
+  useEffect(() => {
+    const rt = thread?.reply_threads
+    if (!rt) return
+    const entries = Object.entries(pendingAutoThreads)
+    if (entries.length === 0) return
+    const kept = entries.filter(([pid]) => !rt[pid])
+    if (kept.length === entries.length) return
+    setPendingAutoThreads(Object.fromEntries(kept))
+    activity.current?.()
+  }, [thread?.reply_threads, pendingAutoThreads])
 
   const sentDraft = useRef<{ text: string; images: PendingImage[] } | null>(null)
   useEffect(() => { sentDraft.current = null }, [text, images, msgKey])
@@ -237,6 +282,9 @@ export function useConversationLane({
       const r = await api.post<ThreadResponse>(
         `${base}/messages`,
         {
+          // obj 902802 (L-27 C1 Option A): Main no longer auto-threads a top-level
+          // question — the bot's reply lands inline in Main. Explicit "Reply in
+          // thread" (openReplyThread) is a separate, still-supported action.
           ...(continueFrom ? { continue_from: continueFrom } : { text: msg }),
           client_msg_id: id,
           ...(again ? { send_again: true } : {}),
@@ -246,6 +294,11 @@ export function useConversationLane({
         { timeoutMs: 240_000 },
       )
       writeCache<ThreadResponse>(key, t => mergeThread(t ?? null, r))
+      if (r.background && r.auto_thread) {
+        const at = r.auto_thread
+        setPendingAutoThreads(cur => ({ ...cur, [at.parent_message_id]: at.thread_id }))
+      }
+      if (r.auto_thread) activity.current?.()
       if (shouldAskSendAgain(r)) setAskAgain({ key, text: msg, voice })
       setNotice(duplicateNote(r))
       void side.loadThreads()
@@ -370,7 +423,7 @@ export function useConversationLane({
       return
     }
     side.setReplyThread(null)
-    updateThread(key, t => ({ ...t, messages: [], reply_threads: {} }))
+    updateThread(key, t => ({ ...t, messages: [], reply_threads: {}, thread_activity: [] }))
     await load()
     void side.loadThreads()
   }
@@ -390,7 +443,12 @@ export function useConversationLane({
   const followups = useMemo(() => new Map((thread?.followups ?? []).map(f => [f.id, f])), [thread?.followups])
   const drafts = useMemo(() => new Map((thread?.drafts ?? []).map(d => [d.id, d])), [thread?.drafts])
   const cards = useMemo(() => new Map((thread?.cards ?? []).map(c => [c.id, c])), [thread?.cards])
-  const timeline = useMemo(() => buildTimeline(delivered, side.threads), [delivered, side.threads])
+  const timeline = useMemo(() => buildTimeline(delivered, side.threads, thread?.thread_activity ?? []), [delivered, side.threads, thread?.thread_activity])
+  /** obj 902772: threads with unread replies, newest reply first, for the Unread threads toggle. */
+  const unreadThreads = useMemo(
+    () => (thread?.thread_activity ?? []).filter(a => a.unread_count > 0).sort((a, b) => b.last_reply.id - a.last_reply.id),
+    [thread?.thread_activity],
+  )
 
   const confirmSendAgain = () => {
     if (!askAgain) return
@@ -405,7 +463,7 @@ export function useConversationLane({
     working, stopping, sendError, notice, askAgain, setAskAgain, confirmSendAgain,
     voiceDraft, setVoiceDraft, dictation, spoken, confirmDialog,
     thread, loadError, load, queuedRows, heldRows, queuedCount, continuableId,
-    followups, drafts, cards, timeline, isDragging, dropProps, addFiles, onPaste,
+    followups, drafts, cards, timeline, unreadThreads, pendingAutoThreads, isDragging, dropProps, addFiles, onPaste,
     send, removeQueued, sendHeld, stop, discardQueued, draftAction, clear, cancelFollowup,
     ...side,
   }

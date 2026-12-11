@@ -99,3 +99,31 @@ export function LoopStartedLine({ loop, at }: { loop: { id: number; title: strin
     </div>
   )
 }
+
+const DECISION_ANSWERED_KINDS = new Set(['decision_delivered', 'decision_chat_action'])
+
+/**
+ * obj 902785: a short one-line acknowledgment posted when a decision is answered
+ * renders as a quiet system line instead of a full bot bubble ("Answered by unknown").
+ * Existing multi-line echo rows in old conversations keep their original rendering.
+ */
+export function isDecisionAnsweredNote(m: Pick<ChatMessage, 'role' | 'content' | 'meta'>): boolean {
+  return (
+    m.role === 'assistant' &&
+    typeof m.meta?.kind === 'string' &&
+    DECISION_ANSWERED_KINDS.has(m.meta.kind) &&
+    !m.content.includes('\n')
+  )
+}
+
+export function DecisionAnsweredLine({ m }: { m: Pick<ChatMessage, 'content' | 'meta' | 'created_at'> }) {
+  const when = weekdayTime(m.created_at)
+  return (
+    <div data-testid="decision-answered-line" data-kind={m.meta?.kind}>
+      <CalmMessage role="system">
+        {m.content}
+        {when && ` · ${when}`}
+      </CalmMessage>
+    </div>
+  )
+}

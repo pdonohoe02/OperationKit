@@ -26,11 +26,15 @@
     <style>
       /* Colors mirror the Calm LIGHT tokens (obj 902309) (index.css / tailwind.config.ts)
          hard-coded here because this paints before Tailwind/CSS vars are ready. */
-      #app-shell { height: 100%; display: flex; flex-direction: column; background: #ffffff; }
+      #app-shell {
+        height: 100%; display: flex; flex-direction: column; background: #ffffff;
+        padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px);
+        padding-bottom: env(safe-area-inset-bottom, 0px);
+      }
       #app-shell * { box-sizing: border-box; }
       .as-topbar {
-        height: 48px; flex: 0 0 auto; display: flex; align-items: center; gap: 14px;
-        padding: 0 16px; border-bottom: 1px solid #edece9; background: #ffffff;
+        min-height: calc(48px + env(safe-area-inset-top, 0px)); flex: 0 0 auto; display: flex; align-items: center; gap: 14px;
+        padding: env(safe-area-inset-top, 0px) 16px 0 16px; border-bottom: 1px solid #edece9; background: #ffffff;
       }
       /* Neutral logo placeholder — never a brand glyph (white-label, obj 900543). */
       .as-mark {

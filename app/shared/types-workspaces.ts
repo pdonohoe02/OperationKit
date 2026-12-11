@@ -96,6 +96,11 @@ export interface WorkspaceRepo {
   created_at: string
   /** obj 901770 — the repo's recurring code-health Job (GET …/repos only). */
   code_health?: CodeHealthJobStatus
+  /**
+   * obj 902580 — does `repo_path` exist on this server? null when no path is
+   * stored. Set by GET/PATCH …/repos; a false value shows the red warning.
+   */
+  path_exists?: boolean | null
 }
 
 /** obj 901770 — state of a repo's recurring code-health Job (off by default). */

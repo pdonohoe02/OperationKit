@@ -69,8 +69,8 @@ export function ApiMcpDocs() {
       <div className="space-y-5">
         <p className="max-w-prose text-sm leading-relaxed text-fg-2">
           The full, current contract for this install is the live spec at{' '}
-          <DocLink href={links.spec}><code className="font-mono">{links.spec}</code></DocLink> (never stale) and
-          the discovery doc at <DocLink href={links.discovery}><code className="font-mono">{links.discovery}</code></DocLink>.
+          <DocLink href={links.spec}><code className="break-all font-mono">{links.spec}</code></DocLink> (never stale) and
+          the discovery doc at <DocLink href={links.discovery}><code className="break-all font-mono">{links.discovery}</code></DocLink>.
           {links.readme && links.agentPrompt && (
             <>
               {' '}The guide (auth, scopes, the agent loop, every REST route and its MCP tool) is{' '}
@@ -82,7 +82,7 @@ export function ApiMcpDocs() {
 
         <p className="max-w-prose text-xs text-fg-3">
           Connecting an agent over MCP? Use the setup prompt in <span className="text-fg-1">Connect a coding agent</span>{' '}
-          above — one URL (<code className="font-mono">{origin}/api/mcp</code>) for board and knowledge-base tools,
+          above — one URL (<code className="break-all font-mono">{origin}/api/mcp</code>) for board and knowledge-base tools,
           with a named agent key.
         </p>
 

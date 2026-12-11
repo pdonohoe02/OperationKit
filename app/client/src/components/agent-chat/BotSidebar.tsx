@@ -37,7 +37,7 @@ import type { BotSidebarApi } from './useBotSidebar'
 import type { AgentsResponse, ChatAgentInfo, SidebarBot, SidebarSection } from './types'
 import { botLiveLine, botLiveState, needsYouNow, type BotStatusEntry, type BotStatusResponse } from '@operationkit/shared'
 import { BotLiveLine, BotStatusDot } from './BotLiveStatus'
-import { botLoopLabel, type BotLoopCounts } from '../loops/loops-api'
+import { botLoopLabel, singleWorkspace, type BotLoopCounts } from '../loops/loops-api'
 import { useNavigate } from 'react-router-dom'
 import { useNeedsYouCounts } from '../decisions/needsYouStore'
 import { NEEDS_YOU_ROUTE } from '../../lib/routes'
@@ -184,7 +184,11 @@ export function BotLoopChip({ counts, className }: { counts: BotLoopCounts | und
       data-tone={l.tone}
       className={cn(
         'inline-flex h-5 shrink-0 items-center whitespace-nowrap rounded-pill px-2 text-caption tabular-nums',
-        l.tone === 'needs' ? 'bg-sig-needs-tint font-medium text-sig-needs-text' : 'text-tertiary',
+        l.tone === 'needs'
+          ? 'bg-sig-needs-tint font-medium text-sig-needs-text'
+          : l.tone === 'review'
+            ? 'bg-sig-review-tint font-medium text-sig-review-text'
+            : 'text-tertiary',
         className,
       )}
     >
@@ -279,7 +283,7 @@ function BotRow({
         aria-haspopup="menu"
         onClick={e => onMenu(anchorFor(e.currentTarget), e.currentTarget)}
         className={cn(
-          'absolute right-1.5 top-2 grid h-7 w-7 place-items-center rounded-md text-fg-2 transition-opacity duration-fast',
+          'absolute right-1 top-1 grid h-10 w-10 place-items-center rounded-md text-fg-2 transition-opacity duration-fast sm:right-1.5 sm:top-2 sm:h-7 sm:w-7 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11',
           'hover:bg-surface-4 hover:text-fg-0 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50',
           'opacity-0 focus:opacity-100 group-hover:opacity-100 group-focus-within:opacity-100 [@media(hover:none)]:opacity-100',
         )}
@@ -512,6 +516,7 @@ export function BotSidebar({
   onAgentDeleted,
   liveStatus = null,
   loopsByOwner = null,
+  workspace,
 }: {
   data: AgentsResponse
   active: string | null
@@ -536,6 +541,8 @@ export function BotSidebar({
    * live line.
    */
   loopsByOwner?: Record<string, BotLoopCounts> | null
+  /** L-27 A5: active workspace scope (matches Feed, Board, and Needs you). */
+  workspace?: string
 }) {
   const { state } = sidebar
   const [filter, setFilter] = useState<SidebarFilter>('all')
@@ -559,11 +566,10 @@ export function BotSidebar({
   }
   const view = useMemo(() => buildSidebarView(data.agents, state, filter, query), [data.agents, state, filter, query])
   const devBot = data.agents.find(a => a.slug === DEV_BOT_SLUG) ?? null
-  // obj 902547: ONE Needs-you number — the same decisions the nav badge and the
-  // Needs you page count (shared store, GET /api/decisions/queue/count). Each
-  // row reads its bot's share of them; decisions about no listed agent are
-  // "other", so the rows plus other always add up to the chip.
-  const needs = useNeedsYouCounts()
+  // obj 902547 + L-27 A5+C4(A): ONE workspace-scoped Needs-you number — the same
+  // true human blockers the nav badge and Needs you page count. Each row reads
+  // its bot's share in the same workspace as `loopsByOwner`.
+  const needs = useNeedsYouCounts({ workspace: singleWorkspace(workspace) })
   const navigate = useNavigate()
   const needsYou = needs.count ?? 0
   const listed = useMemo(() => new Set(data.agents.map(a => a.slug)), [data.agents])
@@ -659,7 +665,7 @@ export function BotSidebar({
         : []),
       { key: 'move', label: 'Move to section', icon: <FolderInput className="h-4 w-4" />, submenu: moveItems },
       b.unread
-        ? { key: 'read', label: 'Mark as read', icon: <MailOpen className="h-4 w-4" />, onSelect: () => void sidebar.markRead(a.slug) }
+        ? { key: 'read', label: 'Mark as read', icon: <MailOpen className="h-4 w-4" />, onSelect: () => void sidebar.markRead(a.slug, { all: true }) }
         : { key: 'unread', label: 'Mark as unread', icon: <Mail className="h-4 w-4" />, onSelect: () => void sidebar.markUnread(a.slug) },
       ...(isAdmin
         ? [{ key: 'rename', label: 'Rename…', icon: <Pencil className="h-4 w-4" />, onSelect: () => setDialog({ kind: 'rename-bot', agent: a }) }]
@@ -897,7 +903,7 @@ export function BotSidebar({
                       aria-label={`Actions for the section ${g.title}`}
                       aria-haspopup="menu"
                       onClick={e => setMenu({ kind: 'section', section: g.section!, anchor: anchorFor(e.currentTarget), trigger: e.currentTarget })}
-                      className="grid h-7 w-7 place-items-center rounded-md text-fg-3 opacity-0 transition-opacity duration-fast hover:bg-surface-3 hover:text-fg-0 focus:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 group-hover/section:opacity-100 [@media(hover:none)]:opacity-100"
+                      className="grid h-10 w-10 place-items-center rounded-md text-fg-3 opacity-0 transition-opacity duration-fast hover:bg-surface-3 hover:text-fg-0 focus:opacity-100 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50 group-hover/section:opacity-100 sm:h-7 sm:w-7 [@media(hover:none)]:opacity-100 [@media(pointer:coarse)]:h-11 [@media(pointer:coarse)]:w-11"
                     >
                       <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
                     </button>
@@ -1013,7 +1019,7 @@ export function BotSidebar({
       )}
 
       {toast && (
-        <div className="pointer-events-none fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-4 z-[70] sm:bottom-4">
+        <div className="pointer-events-none fixed bottom-[calc(4.5rem+env(safe-area-inset-bottom))] left-[calc(1rem+env(safe-area-inset-left))] z-[70] sm:bottom-[calc(1rem+env(safe-area-inset-bottom))]">
           <Toast tone={toast.tone} onDismiss={() => setToast(null)}>
             {toast.text}
           </Toast>

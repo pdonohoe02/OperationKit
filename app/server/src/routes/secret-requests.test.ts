@@ -428,3 +428,49 @@ describe('8. masked in-chat secret form (obj 900670): write-only, never echoed, 
     expect(everythingPersisted()).not.toContain(VALUE)
   })
 })
+
+describe('9. login form on a card (obj 902617): each field saved as NAME_<FIELD>, the worker woken with names only', () => {
+  const PASS = 'portal-pass-that-must-never-leak-7Hq2'
+  const USER = 'ops-login@acme.test'
+
+  it('a worker asks for a login; the owner fills it; every field lands in the store and the request clears', async () => {
+    const asked = await call('POST', `/api/objectives/${objId}/request-secret`, { 'X-CC-Session-Token': workerToken() }, {
+      name: 'ACME_PORTAL', reason: 'Download the monthly invoice CSV', kind: 'login', label: 'Acme portal login',
+    })
+    expect(asked.status).toBe(200)
+    const item = asked.json.needs_secret.find((i: { name: string }) => i.name === 'ACME_PORTAL')
+    expect(item).toMatchObject({ kind: 'login', label: 'Acme portal login' })
+    expect(item.fields.map((f: { key: string }) => f.key)).toEqual(['URL', 'USERNAME', 'PASSWORD', 'TOTP', 'NOTES'])
+
+    const missing = await call('POST', `/api/objectives/${objId}/needs-secret/fill`, { Cookie: ownerCookie() }, { name: 'ACME_PORTAL', values: { USERNAME: USER } })
+    expect(missing.status).toBe(400)
+    expect(resolveSecrets({ workspace: WS }).ACME_PORTAL_USERNAME).toBeUndefined()
+
+    const filled = await call('POST', `/api/objectives/${objId}/needs-secret/fill`, { Cookie: ownerCookie() }, { name: 'ACME_PORTAL', values: { USERNAME: USER, PASSWORD: PASS } })
+    expect(filled.status).toBe(200)
+    expect(filled.text).not.toContain(PASS)
+    expect(filled.json).toMatchObject({ saved: ['ACME_PORTAL_USERNAME', 'ACME_PORTAL_PASSWORD'], needs_secret: [], tail: null })
+    expect(resolveSecrets({ workspace: WS })).toMatchObject({ ACME_PORTAL_USERNAME: USER, ACME_PORTAL_PASSWORD: PASS })
+    await flush()
+    const text = (sendFollowUpMock.mock.calls[0] as unknown as [string, string])[1]
+    expect(text).toContain('$ACME_PORTAL_PASSWORD')
+    expect(text).not.toContain(PASS)
+    expect(everythingPersisted()).not.toContain(PASS)
+    expect(everythingPersisted()).not.toContain(USER)
+  })
+
+  it('a token fill answers with a masked tail only', async () => {
+    await raise()
+    const filled = await call('POST', `/api/objectives/${objId}/needs-secret/fill`, { Cookie: ownerCookie() }, { name: 'APIFY_API_TOKEN', value: VALUE })
+    expect(filled.json.tail).toBe(`••••${VALUE.slice(-4)}`)
+    expect(filled.text).not.toContain(VALUE)
+  })
+
+  it('a bad login request is refused with the reason', async () => {
+    const bad = await call('POST', `/api/objectives/${objId}/request-secret`, { 'X-CC-Session-Token': workerToken() }, {
+      name: 'ACME_PORTAL', reason: 'x', kind: 'login', fields: [{ key: 'USERNAME', label: 'User', sensitive: false }],
+    })
+    expect(bad.status).toBe(400)
+    expect(bad.json.error).toMatch(/at least one masked field/)
+  })
+})

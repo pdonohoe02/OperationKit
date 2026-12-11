@@ -1,0 +1,4 @@
+{
+  "_comment": "Workspace slugs that production code seeds as SAMPLES on a fresh install. install-bootstrap archives ONLY these slugs, and only when they hold no data (obj 902608). Today the code seeds no sample workspace, so the list is empty and the bootstrap archives nothing. Add a slug ONLY if production code starts seeding it as a sample, and never a customer or operator slug.",
+  "sample_workspaces": []
+}

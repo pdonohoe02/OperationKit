@@ -11,10 +11,16 @@
 //   - merge and deploy still need an "approve on my behalf" grant: Full access
 //     with every exclusion on approves nothing;
 //   - a bot WITHOUT Full access is untouched by any of it.
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import fs from 'fs'
 import os from 'os'
 import path from 'path'
+
+// obj 902755: release_status's deploy-waiting.ts -> drift-guard.ts -> notifier.ts
+// pulls in ../../ws/index.js (-> node-pty) just for `broadcast`; stub it so this
+// unit test doesn't need a real terminal bridge (node-pty has no prebuilt binary
+// / build toolchain in every sandbox).
+vi.mock('../../ws/index.js', () => ({ broadcast: () => {} }))
 
 process.env.JWT_SECRET = 'test-secret-bot-full-access-xxxx'
 const TMP_DB = path.join(os.tmpdir(), `cc-bot-full-access-${process.pid}-${Date.now()}.db`)
@@ -446,13 +452,15 @@ describe('abilities — allowed when Full access is on', () => {
   it('offers the Full access tools (and the knowledge and board tools it implies) only while it is on', () => {
     grantBotWorkspace('dev', GROWTH, 'jordan')
     const names = (specs: Loose[]) => specs.map(s => s.function.name)
-    expect(names(toolSpecsForContext(ctx(ADMIN, bot())))).toEqual(names(toolSpecsFor(bot())))
+    // The file's tools plus request_secret, which every bot gets in a workspace (obj 902617).
+    const base = [...names(toolSpecsFor(bot())), 'request_secret']
+    expect(names(toolSpecsForContext(ctx(ADMIN, bot())))).toEqual(base)
     fullAccessOn()
     const on = names(toolSpecsForContext(ctx(ADMIN, bot())))
     for (const f of [...FULL_ACCESS_FNS, 'read_file', 'write_doc', 'create_objective', 'list_objectives']) expect(on).toContain(f)
     // Never the secrets tools, and never for a person who is not an admin.
     expect(on).not.toContain('secret_http')
-    expect(names(toolSpecsForContext(ctx(ALICE, bot())))).toEqual(names(toolSpecsFor(bot())))
+    expect(names(toolSpecsForContext(ctx(ALICE, bot())))).toEqual(base)
     expect(fullAccessPromptLine(ctx(ADMIN, bot()))).toMatch(/FULL ACCESS in growth/)
     expect(fullAccessPromptLine(ctx(ALICE, bot()))).toBe('')
   })
@@ -778,6 +786,24 @@ describe('release_status — read-only "merged, waiting for deploy" for a Full a
     fullAccessOn()
     await refused(() => runChatTool(withReader(ctx(ADMIN, bot())), 'release_status', { workspace: OTHER }), /no Full access in "other-co"/)
     expect(reads).toBe(0)
+  })
+
+  it('on a checkout-less image install (DRIFT_GUARD=off), says so cleanly like GET /api/admin/deploy-status — never a stale-checkout diff (obj 902755)', async () => {
+    fullAccessOn()
+    const before = process.env.DRIFT_GUARD
+    process.env.DRIFT_GUARD = 'off'
+    try {
+      // No deployStatusReader stub: this proves the tool short-circuits BEFORE
+      // calling collectDeployStatus() (which would otherwise try, and fail, to
+      // read CC_REPO_DIR).
+      const r = await runChatTool(ctx(ADMIN, bot()), 'release_status', {})
+      expect(r.result).toMatchObject({ ok: false, waiting_for_deploy: [], migrations_waiting: 0 })
+      expect((r.result as Loose).error).toMatch(/runs from an image \(DRIFT_GUARD=off\)/)
+      expect(r.summary).toMatch(/runs from an image \(DRIFT_GUARD=off\)/)
+    } finally {
+      if (before === undefined) delete process.env.DRIFT_GUARD
+      else process.env.DRIFT_GUARD = before
+    }
   })
 
   it('is offered only with Full access, and only to an admin', () => {

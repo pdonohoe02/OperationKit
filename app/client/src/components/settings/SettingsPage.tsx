@@ -1,7 +1,8 @@
 /**
  * One Settings app: Models | API & MCP | Integrations | Secrets | Workspaces |
  * Branding | Email | Knowledge search (admin: embedding provider + index status) |
- * Full Auto (admin: per-workspace switch, obj 901865) | Phone app (everyone, obj 902333).
+ * Full Auto (admin: per-workspace switch, obj 901865) | Phone app (everyone, obj 902333) |
+ * Notifications (admin: Telegram phone alerts + test, obj 902604).
  *
  * Agents & Skills is NOT a Settings tab (obj 900684): it was a second copy of
  * the registry that already lives on the Agents & Skills page (/agents). The old
@@ -19,7 +20,7 @@
 import { Suspense, useEffect, useState, type ReactNode } from 'react'
 import { Navigate, Outlet, useLocation, useNavigate } from 'react-router-dom'
 import { useAuth } from '../../context/AuthContext'
-import { PageContainer, PageHeader, Skeleton, SkeletonText, Tabs } from '../ui'
+import { Button, PageContainer, PageHeader, Skeleton, SkeletonText, Tabs } from '../ui'
 import type { TabItem } from '../ui'
 import { canManageSharedSecrets } from '../../lib/secretsAccess'
 import { isSettingsTabLoaded, preloadSettingsTab, preloadSettingsTabsWhenIdle } from './settingsTabPreload'
@@ -52,6 +53,8 @@ const EMAIL = 'email'
 const KNOWLEDGE_SEARCH = 'knowledge-search'
 const FULL_AUTO = 'full-auto'
 const PHONE_APP = 'phone-app'
+const NOTIFICATIONS = 'notifications'
+const BROWSER = 'browser'
 
 const TAB_COPY: Record<string, string> = {
   [MODELS]: 'Subscription seats, API-key providers, and which model runs by default.',
@@ -63,6 +66,8 @@ const TAB_COPY: Record<string, string> = {
   [EMAIL]: 'Outbound mail and onboarding notifications.',
   [KNOWLEDGE_SEARCH]: 'How knowledge search matches pages by meaning, and the state of its index.',
   [FULL_AUTO]: 'Stop everyday asks in a workspace. Off by default; hard stops always still ask.',
+  [NOTIFICATIONS]: 'Phone alerts when a card needs a person: Telegram, or a webhook to any other app.',
+  [BROWSER]: 'The sandboxed browser that AI reviews and chat bots use: is it running, and did its last check pass.',
   [PHONE_APP]: 'Put the app on your phone Home Screen so it opens as an app, not a browser tab.',
 }
 
@@ -88,6 +93,8 @@ export function SettingsPage() {
           { key: WORKSPACES, label: 'Workspaces' },
           { key: BRANDING, label: 'Branding' },
           { key: EMAIL, label: 'Email' },
+          { key: NOTIFICATIONS, label: 'Notifications' },
+          { key: BROWSER, label: 'Browser' },
           { key: KNOWLEDGE_SEARCH, label: 'Knowledge search' },
           { key: FULL_AUTO, label: 'Full Auto' },
         ]
@@ -165,6 +172,19 @@ export function SettingsPage() {
           shown === SECRETS && !canSharedSecrets
             ? 'Your own secrets. Stored encrypted; never shown again after you save them.'
             : TAB_COPY[shown] || 'Your settings.'
+        }
+        actions={
+          isGlobalAdmin ? (
+            <Button
+              type="button"
+              size="sm"
+              variant="secondary"
+              data-testid="settings-setup-link"
+              onClick={() => navigate('/setup')}
+            >
+              Setup checklist
+            </Button>
+          ) : undefined
         }
       />
       {/* The Suspense boundary sits OUTSIDE the tabs on purpose. Tabs renders

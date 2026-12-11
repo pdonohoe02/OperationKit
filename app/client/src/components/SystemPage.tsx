@@ -14,6 +14,7 @@ import { MODELS_SETTINGS_ROUTE } from '../lib/routes'
 import { SPEND_DISCLAIMER, todayUsageTotals, formatTokens } from '../lib/usage-totals'
 import { CostModule } from './CostModule'
 import { BuildFooter } from './settings/BuildFooter'
+import { GoldenTestsSection } from './golden/GoldenTestsSection'
 import {
   PageContainer,
   PageHeader,
@@ -350,6 +351,9 @@ export function SystemPage() {
             </CardBody>
           </Card>
         ) : null}
+
+        {/* Golden tests (obj 902573): re-run fixed cases on every model in use to catch a model getting worse. */}
+        <GoldenTestsSection />
 
         {/* Seats are managed in Settings → Models (Sprint 4b) — one link, no widgets. */}
         <Link

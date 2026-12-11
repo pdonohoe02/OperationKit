@@ -334,12 +334,13 @@ export const LOOP_TOOLS: McpTool[] = [
             },
           },
         },
+        fyi: { type: 'boolean', description: 'true ONLY when the loop shipped no change (read-only work: no pull request, nothing written, sent or spent outside the cards). The loop is archived as Completed (FYI) and nobody has to close it. The server checks the cards and refuses (409 fyi_not_allowed) when one has a pull request, waits for a sign-off, or may have changed something.' },
         as_bot: AS_BOT_SCHEMA,
       },
     },
     run: async (a, rest) => {
       const id = loopIdArg(a)
-      const r = await loopRest(rest, 'complete_loop', { id }, '', withAsBot(a, { summary: strArg(a, 'summary', true), outcomes: a.outcomes }))
+      const r = await loopRest(rest, 'complete_loop', { id }, '', withAsBot(a, { summary: strArg(a, 'summary', true), outcomes: a.outcomes, ...(a.fyi === undefined ? {} : { fyi: a.fyi }) }))
       return loopReceipt(`Marked ${(r.loop as Record<string, unknown>)?.ref ?? `L-${id}`} complete; it now waits for a person to review it.`, r)
     },
   },

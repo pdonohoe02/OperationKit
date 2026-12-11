@@ -57,7 +57,14 @@ export function cfAccessConfig(env: NodeJS.ProcessEnv = process.env): CfAccessCo
 
 export type CfAccessResult =
   | { ok: true; email: string }
-  | { ok: false; reason: 'malformed' | 'unknown_key' | 'bad_signature' | 'expired' | 'wrong_audience' | 'wrong_issuer' | 'no_email' | 'certs_unavailable' }
+  | { ok: false; reason: CfAccessFailure }
+
+type CfAccessFailure = 'malformed' | 'unknown_key' | 'bad_signature' | 'expired' | 'wrong_audience' | 'wrong_issuer' | 'no_email' | 'certs_unavailable'
+
+/** A service token's assertion (obj 902569): no email, `common_name` = the token's client id. */
+export type CfAccessServiceResult =
+  | { ok: true; exp: number }
+  | { ok: false; reason: CfAccessFailure | 'wrong_identity' }
 
 type FetchLike = (url: string, init?: { signal?: AbortSignal }) => Promise<{ ok: boolean; status: number; json(): Promise<unknown> }>
 
@@ -78,6 +85,35 @@ export class CfAccessVerifier {
   get keyCount(): number { return this.keys.size }
 
   async verify(token: string | undefined | null): Promise<CfAccessResult> {
+    const checked = await this.checkSignedClaims(token)
+    if (!checked.ok) return checked
+    const payload = checked.payload
+    // Service tokens (verify robot, agent passes) carry common_name, not email.
+    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : ''
+    if (!email || !email.includes('@')) return { ok: false, reason: 'no_email' }
+    return { ok: true, email }
+  }
+
+  /**
+   * The SAME signature / audience / issuer / expiry checks as verify(), for the
+   * install's own Access service token (obj 902569): passes only when the token
+   * has no email and its `common_name` is exactly `clientId`. verify() (the
+   * person path used for one-login and pass enrolment) is unchanged.
+   */
+  async verifyServiceToken(token: string | undefined | null, clientId: string): Promise<CfAccessServiceResult> {
+    const checked = await this.checkSignedClaims(token)
+    if (!checked.ok) return checked
+    const payload = checked.payload
+    const cn = typeof payload.common_name === 'string' ? payload.common_name : ''
+    const want = (clientId || '').trim()
+    if (!want || !cn || payload.email !== undefined) return { ok: false, reason: 'wrong_identity' }
+    const a = Buffer.from(cn)
+    const b = Buffer.from(want)
+    if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) return { ok: false, reason: 'wrong_identity' }
+    return { ok: true, exp: payload.exp as number }
+  }
+
+  private async checkSignedClaims(token: string | undefined | null): Promise<{ ok: true; payload: jwt.JwtPayload } | { ok: false; reason: CfAccessFailure }> {
     if (!token || typeof token !== 'string') return { ok: false, reason: 'malformed' }
     const decoded = jwt.decode(token, { complete: true })
     if (!decoded || typeof decoded.payload === 'string') return { ok: false, reason: 'malformed' }
@@ -111,10 +147,7 @@ export class CfAccessVerifier {
     }
     // Cloudflare tokens always carry exp; refuse one that does not.
     if (typeof payload.exp !== 'number') return { ok: false, reason: 'expired' }
-    // Service tokens (verify robot, agent passes) carry common_name, not email.
-    const email = typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : ''
-    if (!email || !email.includes('@')) return { ok: false, reason: 'no_email' }
-    return { ok: true, email }
+    return { ok: true, payload }
   }
 
   private async keyFor(kid: string): Promise<KeyObject | undefined> {

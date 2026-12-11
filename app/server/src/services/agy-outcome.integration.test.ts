@@ -60,6 +60,7 @@ vi.mock('./session-manager.js', async (orig) => {
       return `cc-review-${o.id}-1`
     }),
     sendFollowUp: vi.fn(async () => undefined),
+    sendFollowUpHeld: vi.fn(() => 'resumed'),
     sweepOrphanWorkerTmux: vi.fn(),
   }
 })
@@ -217,7 +218,7 @@ describe('handleDeadSessionOutcome — Antigravity (agy) produced-output vs no-o
     const { id, session_id } = seedNeonCard()
     writeTranscript(session_id, [AGY_INIT])
 
-    expect(await handleDeadSessionOutcome(cardOf(id))).toBe(false) // attempt 1/2
+    expect(await handleDeadSessionOutcome(cardOf(id))).toBe(true) // attempt 1/2 -> one retry, same session (obj 902840)
     expect(getAttempts(db, id, 'noop_respawn')).toBe(1)
 
     expect(await handleDeadSessionOutcome(cardOf(id))).toBe(true) // attempt 2/2 -> blocked
@@ -236,7 +237,7 @@ describe('handleDeadSessionOutcome — Antigravity (agy) produced-output vs no-o
       { event: 'result', result: { conversation_id: '', status: 'ERROR', response: '', error: 'internal error', usage: {} } },
     ])
 
-    expect(await handleDeadSessionOutcome(cardOf(id))).toBe(false)
+    expect(await handleDeadSessionOutcome(cardOf(id))).toBe(true) // retried (obj 902840)
     expect(await handleDeadSessionOutcome(cardOf(id))).toBe(true)
     expect(getAttempts(db, id, 'noop_respawn')).toBe(2)
     expect(cardOf(id).ai_review_verdict).toBe('blocked')

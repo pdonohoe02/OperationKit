@@ -17,12 +17,14 @@ import { explicitKey, findPossibleDuplicate, NEAR_DUPLICATE_THRESHOLD, parseFili
 import { composeCardBrief, normalizeDoneWhen } from '../../../../shared/card-brief.js'
 import { botMayUseWorkspace, personaOwnershipBlocked } from './bot-workspaces.js'
 import { LoopError, loopsEnabled as getLoopsEnabled } from '../loops/core.js'
+import { formatLoopId } from '../../../../shared/loops.js'
 import { protectedPrTextRefusal } from './bot-full-access.js'
 import { fullAccessToolSpecs } from './full-access-tools.js'
 import { decisionChoreErrors } from '../../lib/bot-chore-asks.js'
-import { linkFiledCard, loopForChatTool } from './loop-tools.js'
-import { createProposal, listRules } from '../outcome-intake.js'
+import { autoOpenLoopForNewCard, linkFiledCard, loopForChatTool } from './loop-tools.js'
+import { createProposal, listRules, reviseProposal } from '../outcome-intake.js'
 import { boardUser, chatCardModel, chatOwnerBotName, getBoardCard, loopForRaise, writableWorkspaces } from './board-read-tools.js'
+import { checkBotTimeLimit, limitNotAppliedLine, noTimeLimitLine } from '../bot-time-limit.js'
 import { ToolUseError, noWorkspaceMessage, reqStr, type ToolContext, type ToolOutcome } from './tool-types.js'
 
 /**
@@ -136,7 +138,7 @@ export function createCard(
   rawDescription: string,
   workspaceRaw?: unknown,
   parentRaw?: unknown,
-  opts: { idempotencyKey?: unknown; fileAnyway?: boolean; doneWhen?: unknown; stopConditions?: unknown; loopId?: unknown } = {},
+  opts: { idempotencyKey?: unknown; fileAnyway?: boolean; doneWhen?: unknown; stopConditions?: unknown; loopId?: unknown; timeLimitMinutes?: unknown; skipAutoLoop?: boolean } = {},
 ): CreateCardOutcome {
   const db = getDb()
   const loop = opts.loopId == null || opts.loopId === '' ? null : loopForChatTool(ctx, opts.loopId, 'owner')
@@ -161,6 +163,9 @@ export function createCard(
       throw new ToolUseError(`Parent card #${parentId} is in loop L-${parentLoop.loop_id}, and its children join that loop. File it there or leave parent_id out. The card was NOT filed.`)
     }
   }
+  // obj 902644: a limit above the admin's cap is refused before any lookup or filing.
+  const limit = checkBotTimeLimit(db, workspace, opts.timeLimitMinutes)
+  if (!limit.ok) throw new ToolUseError(limit.error)
   const textRefusal = protectedPrTextRefusal({ slug: ctx.agent.slug, workspace, ability: 'create_objective', title, description, actorUserId: ctx.userId })
   if (textRefusal) throw new ToolUseError(textRefusal)
   const under = parentId != null ? { parent_id: parentId } : {}
@@ -199,6 +204,15 @@ export function createCard(
     }
   }
 
+  // obj 902704: a standalone card (no explicit loop_id, no parent) filed from chat
+  // with no loop of its own belongs to an open loop: open one and link it in the
+  // same filing transaction, the way an explicit loop_id does. A child inherits its
+  // parent's loop automatically (linkInheritedLoop, called on every card insert), so
+  // this only applies here. `skipAutoLoop` is for a caller (outcome-intake's own
+  // approval) that already decides the card's loop itself.
+  let autoLoopId: number | null = null
+  const wantsAutoLoop = !loop && parentId == null && !opts.skipAutoLoop && getLoopsEnabled(db)
+
   // One guarded path for every bot (obj 900960).
   const r = fileBotJob(() => createBotJob(db, {
     userId: ctx.userId,
@@ -210,11 +224,16 @@ export function createCard(
     description,
     idempotencyKey: key,
     completionGoal: doneWhen || null,
+    timeLimitMinutes: limit.minutes,
     parentId,
     agentContext: worker.agentContext,
     model: chatCardModel(ctx.agent),
     force: !!opts.fileAnyway,
-    ...(loop ? { afterInsert: (_db, id) => linkFiledCard(ctx, loop.id, id) } : {}),
+    ...(loop
+      ? { afterInsert: (_db, id) => linkFiledCard(ctx, loop.id, id) }
+      : wantsAutoLoop
+        ? { afterInsert: (_db, id) => { autoLoopId = autoOpenLoopForNewCard(ctx, { workspace, title, goal: doneWhen || title, cardId: id }) } }
+        : {}),
   }))
   if (!r.ok) {
     if (r.code === 'duplicate' && r.existingId != null) {
@@ -233,12 +252,27 @@ export function createCard(
   }
   const id = r.objectiveId
   // (3) Filed is not started. Say which, so the bot never re-files to "start" it.
-  const note = r.reused
-    ? `This is card #${id}, which you already filed for this request. It is ${row.status}. NOTHING new was filed. Do not file it again; follow this card.`
-    : r.start.allowed
-      ? `Filed as card #${id} and cleared to start.`
+  // obj 902644: a replay that carried a limit for a still-queued card with none got it pinned (start.code is then a real decision, not 'replay').
+  const limitAdded = r.reused && r.start.code !== 'replay'
+  const limitText = limit.minutes !== null ? ` with a ${limit.minutes}-minute time limit` : ''
+  const notStarted = (): string =>
+    r.start.code === 'auto_start_no_ceiling'
+      ? `Card #${id} EXISTS on the board. It will NOT start by itself: ${noTimeLimitLine(db, workspace, 'create_objective')} Do not file it again as a new card. Until it has a limit it starts only when a person presses Start on it. If the person has to act, ask ONCE for the workspace limit at that page, never for a run limit per card.`
       : `Card #${id} EXISTS on the board. It will NOT start by itself: ${r.start.reason} Do not file it again. It starts when the person presses Start on the card or the queue picks it up; follow it with get_objective.`
-  return { filed: true, id, status: row.status, reused: r.reused, will_start: !r.reused && r.start.allowed, workspace, ...under, ...(loop ? { loop_id: loop.id } : {}), note }
+  const note = limitAdded
+    ? r.start.allowed
+      ? `This is card #${id}, which you already filed. NOTHING new was filed. It now has a ${limit.minutes}-minute time limit and is cleared to start.`
+      : `This is card #${id}, which you already filed. NOTHING new was filed. It now has a ${limit.minutes}-minute time limit but will not start by itself: ${r.start.reason}`
+    : r.reused
+      ? `This is card #${id}, which you already filed for this request. It is ${row.status}. NOTHING new was filed. Do not file it again; follow this card.${limit.minutes !== null ? limitNotAppliedLine(db, id, row.status, limit.minutes) : ''}`
+      : r.start.allowed
+        ? `Filed as card #${id}${limitText} and cleared to start.`
+        : notStarted()
+  // obj 902704: the authoritative loop link for this card, however it got it —
+  // explicit loop_id, this call's own auto-open, inheriting a parent's loop, or
+  // (on a replay) a loop a PRIOR call already gave it.
+  const loopLink = loop ? loop.id : autoLoopId ?? (db.prepare('SELECT loop_id FROM loop_cards WHERE objective_id = ?').get(id) as { loop_id: number } | undefined)?.loop_id ?? null
+  return { filed: true, id, status: row.status, reused: r.reused, will_start: (!r.reused || limitAdded) && r.start.allowed, workspace, ...under, ...(loopLink != null ? { loop_id: loopLink } : {}), note }
 }
 
 // ── synchronous board-write tool handlers ──
@@ -251,6 +285,7 @@ export function runCreateObjectiveTool(ctx: ToolContext, args: Record<string, un
     doneWhen: args.done_when,
     stopConditions: args.stop_conditions,
     loopId: args.loop_id,
+    timeLimitMinutes: args.time_limit_minutes,
   })
   if (!card.filed) {
     return {
@@ -268,6 +303,16 @@ export function runCreateObjectiveTool(ctx: ToolContext, args: Record<string, un
 export function runProposeOutcomeTool(ctx: ToolContext, args: Record<string, unknown>): ToolOutcome {
   if (ctx.botWake || ctx.cardWake) throw new ToolUseError('propose_outcome is only for a chat with the person, who approves the breakdown there. Nothing was proposed.')
   const workspace = cardWorkspace(ctx, args.workspace)
+  // obj 902704: an outcome proposal may name an open loop it attaches to on approval,
+  // validated the same way create_objective's loop_id is (owner, same workspace, open).
+  let loopId: number | null = null
+  if (args.loop_id != null && args.loop_id !== '') {
+    const loop = loopForChatTool(ctx, args.loop_id, 'owner')
+    if (loop.workspace !== workspace) {
+      throw new ToolUseError(`Loop ${formatLoopId(loop.id)} is in ${loop.workspace}; this proposal is for ${workspace}. Nothing was proposed.`)
+    }
+    loopId = loop.id
+  }
   const out = createProposal(getDb() as never, {
     userId: ctx.userId,
     agentSlug: ctx.agent.slug,
@@ -278,6 +323,7 @@ export function runProposeOutcomeTool(ctx: ToolContext, args: Record<string, unk
       card: { title: args.title, brief: args.brief, done_when: args.done_when, criteria: args.criteria, stop_conditions: args.stop_conditions },
       children: args.children,
       suggested_rules: args.standing_rules,
+      loop_id: loopId,
     },
   })
   if (!out.ok) throw new ToolUseError(`Nothing was proposed. Fix these and call propose_outcome again: ${out.errors.join('; ')}`)
@@ -288,11 +334,62 @@ export function runProposeOutcomeTool(ctx: ToolContext, args: Record<string, unk
       proposal_id: out.row.id,
       workspace,
       cards: 1 + p.children.length,
+      ...(p.loop_id ? { loop_id: p.loop_id } : {}),
       standing_rules_in_force: rules.map(r => ({ id: r.id, text: r.text, applies_to: r.applies_to, why: r.why ?? null, revisit: r.revisit ?? null })),
       note: 'The person now sees this breakdown in the chat, can edit any line, and presses "Approve and start". NOTHING is filed until they do; do not file these cards with create_objective. Tell them in one line that it is waiting for their approval. Standing rules in force are added to every card as criteria on approval.',
     },
     summary: `Proposed a breakdown for approval: ${p.card.title}${p.children.length ? ` (${p.children.length} child card${p.children.length === 1 ? '' : 's'})` : ''}`,
     outcome_proposal_id: out.row.id,
+  }
+}
+
+/**
+ * obj 902671: revise a pending proposal in place. The proposal must be this
+ * bot's own, for this person, in this chat lane, and still pending
+ * (`reviseProposal` → `proposalForLane`). It writes ONLY the proposal row:
+ * no card is filed, nothing starts, and the status stays `pending`.
+ */
+export function runReviseProposedOutcomeTool(ctx: ToolContext, args: Record<string, unknown>): ToolOutcome {
+  if (ctx.botWake || ctx.cardWake) throw new ToolUseError('revise_proposed_outcome is only for a chat with the person, who approves the breakdown there. Nothing was changed.')
+  const id = Number(args.proposal_id)
+  if (!Number.isInteger(id) || id <= 0) throw new ToolUseError('proposal_id is required: the id of the proposed work to change. Nothing was changed.')
+  const summary = typeof args.change_summary === 'string' ? args.change_summary.replace(/\s+/g, ' ').trim() : ''
+  if (!summary) throw new ToolUseError('change_summary is required: one plain line saying what changed. Nothing was changed.')
+  const out = reviseProposal(
+    getDb() as never,
+    id,
+    { userId: ctx.userId, agentSlug: ctx.agent.slug, threadId: ctx.lane && ctx.lane.kind === 'thread' ? ctx.lane.id : null },
+    {
+      title: args.title,
+      brief: args.brief,
+      done_when: args.done_when,
+      criteria: args.criteria,
+      stop_conditions: args.stop_conditions,
+      children: args.children,
+      standing_rules: args.standing_rules,
+    },
+    summary,
+  )
+  if (!out.ok) {
+    throw new ToolUseError(
+      out.code === 'invalid'
+        ? `Nothing was changed. Fix these and call revise_proposed_outcome again: ${out.error}`
+        : `Nothing was changed. ${out.error}`,
+    )
+  }
+  const p = out.row.proposal
+  return {
+    result: {
+      proposal_id: out.row.id,
+      revised: true,
+      revision: out.row.revision_count ?? 1,
+      changed_fields: out.changed,
+      cards: 1 + p.children.length,
+      status: out.row.status,
+      note: 'The SAME proposal in the chat now shows the new content, marked as revised. NOTHING was filed and it is still waiting: only the person\'s "Approve and start" click files and starts the work. Tell them in one line what changed.',
+    },
+    summary: `Revised the proposed work: ${out.row.revision_note ?? summary}`,
+    outcome_proposal_revised_id: out.row.id,
   }
 }
 
@@ -315,8 +412,26 @@ export function runRaiseDecisionTool(ctx: ToolContext, args: Record<string, unkn
     agent_slug: ctx.agent.slug,
     actor: { type: 'bot', slug: ctx.agent.slug, actsForUserId: ctx.userId },
     briefing: { context: args.context, question: args.question, options: args.options, recommended: args.recommended, recommended_why: args.recommended_why },
+    ...(args.secret_request !== undefined ? { secret_request: args.secret_request } : {}),
   })
   if (!out.ok) throw new ToolUseError(`The decision was not raised. Fix these and call raise_decision again: ${out.errors.join('; ')}`)
+  if (out.policy) {
+    // obj 902656: the raise gate settled it; the person was not asked.
+    return {
+      result: {
+        asked: false,
+        decision_id: out.decision.id,
+        policy: out.policy.action,
+        ...(card ? { card: card.id } : {}),
+        note: out.policy.action === 'merged'
+          ? `${out.policy.text} Do not raise it again; tell the person nothing new is waiting.`
+          : `${out.policy.text} The person was NOT asked. Carry on with that default and say in one line what you went with and why. Do not raise it again.`,
+      },
+      summary: `Not asked (${out.policy.action.replace(/_/g, ' ')}): ${out.decision.briefing.question}`.slice(0, 300),
+      ...(card ? { objective_id: card.id } : {}),
+      decision_id: out.decision.id,
+    }
+  }
   const on = card ? `card #${card.id}` : `loop L-${out.decision.loop_id}`
   return {
     result: {

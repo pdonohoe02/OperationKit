@@ -44,6 +44,12 @@ export interface AgentKeyPrincipal {
    * after obj 900303 gets unless its owner says otherwise.
    */
   connectors: string[]
+  /**
+   * Set when this principal is an OAuth 2.1 access token for /api/mcp
+   * (obj 900912, lib/mcp-oauth.ts) rather than a minted key. Its `id` is then
+   * the NEGATIVE grant id, so it never collides with an agent_api_keys row.
+   */
+  oauthGrantId?: number
 }
 
 interface AgentKeyRow {
@@ -315,6 +321,8 @@ const lastTouched = new Map<number, number>()
 
 /** Throttled last_used_at bump — at most once per LAST_USED_THROTTLE_MS per key. */
 export function touchAgentKey(keyId: number, now = Date.now()): void {
+  // OAuth principals (negative ids) track last use on their grant instead.
+  if (keyId <= 0) return
   const prev = lastTouched.get(keyId)
   if (prev != null && now - prev < LAST_USED_THROTTLE_MS) return
   lastTouched.set(keyId, now)

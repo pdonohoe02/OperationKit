@@ -20,7 +20,8 @@ import {
  *
  *   GET    /                         sections + per-bot pin / section / hidden / unread / last-message preview
  *   PATCH  /bots/:slug               { pinned?, section_id?, hidden? }
- *   POST   /bots/:slug/read          opening a bot: everything so far is read
+ *   POST   /bots/:slug/read          opening a bot: everything so far is read, except reply threads
+ *                                    (those are read by opening the thread, or here with { all: true } = "Mark as read")
  *   POST   /bots/:slug/unread        "Mark as unread"
  *   PUT    /pins/order               { slugs: [...] } — the pinned rail's order
  *   POST   /sections                 { name }
@@ -92,7 +93,7 @@ router.post('/bots/:slug/read', (req: AuthRequest, res) => {
   const slug = botOr404(req, res)
   if (!slug) return
   try {
-    markRead(req.user!.id, slug)
+    markRead(req.user!.id, slug, { all: (req.body ?? {}).all === true })
     res.json(state(req))
   } catch (err) {
     fail(res, err)

@@ -27,9 +27,18 @@ saved a plain Safari bookmark.
 
 1. The icon opens `/api/pwa/start`. Cloudflare lets it through (bypass list).
 2. **With a pass:** the server trades the install's Access service token for a
-   fresh `CF_Authorization` cookie on this host (it calls `/theme-init.js`, a path
-   Access really guards, with `CF-Access-Client-Id/Secret`; the token never leaves
-   the server), renews the app session if it has under a day left, and redirects
+   fresh `CF_Authorization` cookie on this host (it calls
+   `/api/home-screen-app/access-probe`, a path Access really guards and can never
+   bypass, with `CF-Access-Client-Id/Secret`; the token never leaves the server).
+   Cloudflare does not always answer a service token with a Set-Cookie, so the
+   probe hands back the `Cf-Access-Jwt-Assertion` Cloudflare forwarded for that very
+   request (the same JWT the cookie would hold; expiry = its `exp`). It answers only
+   to a one-time, 30-second nonce the server just minted, and only for an assertion
+   that verifies for this app AND is the install's own service token (`common_name`
+   = its client id); anything else is a 404, never logged, `no-store`
+   (`lib/cf-access-probe.ts`, obj 902569). Access configured but no token either way
+   = "Cloudflare did not reopen the sign-in just now", never a silent success. The
+   card browser's `--sign-in` uses the same exchange. Then it renews the app session if it has under a day left, and redirects
    to `/` (or the `next` page). Same origin, so iOS stays in the app.
 3. **No pass, Access session still live** (iOS copied Safari's cookies, or the
    session has not run out): redirect to `/`. The app then enrols itself
@@ -101,6 +110,10 @@ an app in place.
 - `server/src/routes/home-screen-app.test.ts`: the Connect page, pairing (once, 10
   minutes, rate limit, cross-site refused), the two-lock enrol rule, refresh,
   revoke, sign-out, idle expiry, `next`, and that no redirect leaves the origin.
+- `server/src/lib/cf-access-probe.test.ts` + the obj 902569 block in
+  `home-screen-app.test.ts`: probe nonce (missing / wrong / replayed / expired),
+  bad signature / wrong AUD / person token = 404, the exchange fallback, and a
+  phone getting `CF_Authorization` from pair → start / refresh with no Set-Cookie.
 - `server/src/routes/branding.pwa.test.ts`: manifest fields.
 - `client/src/pwa-standalone.test.tsx`: `viewport-fit=cover`, Home Screen metas,
   same-origin assets, safe-area use, and a fold → unfold → landscape → fold viewport

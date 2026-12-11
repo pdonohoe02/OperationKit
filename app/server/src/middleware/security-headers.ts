@@ -52,6 +52,22 @@ export const DESIGN_FRAME_CSP = [
   "sandbox allow-scripts",
 ].join('; ')
 
+/**
+ * Permissions-Policy for the app's own pages (obj 902645). The microphone is
+ * allowed for THIS origin only: the bot chat's dictation uses the browser's
+ * speech recognition, and with `microphone=()` the browser refused it with
+ * `not-allowed` and never showed a permission prompt. No third-party origin is
+ * listed, so an embedded frame never gets the mic. Camera and geolocation stay
+ * off. Keep in sync with the main `handle` block in config/caddy/Caddyfile.
+ */
+export const PERMISSIONS_POLICY = 'camera=(), microphone=(self), geolocation=()'
+
+/**
+ * The design-frame proxy serves third-party HTML from our origin, so it keeps
+ * every feature off, the microphone included.
+ */
+export const DESIGN_FRAME_PERMISSIONS_POLICY = 'camera=(), microphone=(), geolocation=()'
+
 export function isDesignFramePath(pathname: string): boolean {
   return DESIGN_FRAME_PATH.test(pathname)
 }
@@ -59,11 +75,12 @@ export function isDesignFramePath(pathname: string): boolean {
 export function securityHeaders(req: Request, res: Response, next: NextFunction): void {
   res.setHeader('X-Content-Type-Options', 'nosniff')
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin')
-  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()')
   if (isDesignFramePath(req.path)) {
+    res.setHeader('Permissions-Policy', DESIGN_FRAME_PERMISSIONS_POLICY)
     // Framed by this origin; X-Frame-Options DENY would blank the canvas.
     res.setHeader('Content-Security-Policy', DESIGN_FRAME_CSP)
   } else {
+    res.setHeader('Permissions-Policy', PERMISSIONS_POLICY)
     res.setHeader('X-Frame-Options', 'DENY')
     res.setHeader('Content-Security-Policy', CONTENT_SECURITY_POLICY)
   }

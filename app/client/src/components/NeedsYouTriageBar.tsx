@@ -158,8 +158,8 @@ export function NeedsYouTriageBar({
         )}
         {/* Neutral until something is selected: the board's preview.css forces
             .bg-accent with !important, which would keep a disabled primary blue. */}
-        <Button size="sm" variant={n === 0 ? 'secondary' : 'primary'} leftIcon={<Check className="h-3.5 w-3.5" />} disabled={!!busy || n === 0} onClick={() => void confirmAndRun('approve')} data-testid="triage-approve">
-          Approve
+        <Button size="sm" variant={n === 0 ? 'secondary' : 'primary'} leftIcon={<Check className="h-3.5 w-3.5" />} disabled={!!busy || n === 0} onClick={() => void confirmAndRun('approve')} data-testid="triage-approve" title="Closes the selected cards as done">
+          {TRIAGE_VERB.approve.label}
         </Button>
         <Button size="sm" leftIcon={<UserRoundCog className="h-3.5 w-3.5" />} disabled={!!busy || n === 0} onClick={() => setReassignOpen(true)} data-testid="triage-reassign">
           Reassign

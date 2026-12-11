@@ -47,10 +47,9 @@ describe('useRoutines (lib/api.ts migration)', () => {
     container.remove()
   })
 
-  it('loads routines and strategies via api.get, treating strategies as best-effort', async () => {
+  it('loads routines and the routine clock zone; never asks for strategies (obj 902559)', async () => {
     apiMock.get.mockImplementation((path: string) => {
-      if (path === '/admin/routines') return Promise.resolve({ routines_enabled: true, routines: [{ id: 1, name: 'nightly' }] })
-      if (path === '/admin/strategies') return Promise.reject(new ApiErrorMock(500, { error: 'fail' }, 'fail'))
+      if (path === '/admin/routines') return Promise.resolve({ routines_enabled: true, routine_clock_tz: 'UTC', routines: [{ id: 1, name: 'nightly' }] })
       return Promise.reject(new Error(`unexpected ${path}`))
     })
 
@@ -66,7 +65,8 @@ describe('useRoutines (lib/api.ts migration)', () => {
     expect(state!.error).toBeNull()
     expect(state!.routinesEnabled).toBe(true)
     expect(state!.routines).toHaveLength(1)
-    expect(state!.strategies).toEqual([])
+    expect(state!.routineClockTz).toBe('UTC')
+    expect(apiMock.get).not.toHaveBeenCalledWith('/admin/strategies')
   })
 
   it('runNow handles success, 409 guard-block ApiError, and network failure without throwing', async () => {

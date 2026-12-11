@@ -132,7 +132,7 @@ export function FileEditorOverlay({ filePath, onClose }: FileEditorOverlayProps)
       onClose={onClose}
       labelledBy={titleId}
       // Full-sheet on mobile, centered card on desktop.
-      panelClassName="flex flex-col inset-0 m-0 h-full max-h-none w-full max-w-none rounded-none overflow-x-hidden overflow-y-hidden bg-surface-0 sm:m-auto sm:h-[85vh] sm:w-[min(960px,92vw)] sm:rounded-lg"
+      panelClassName="flex flex-col inset-0 m-0 h-full max-h-none w-full max-w-none rounded-none overflow-x-hidden overflow-y-hidden bg-surface-0 sm:m-auto sm:h-[85dvh] sm:w-[min(960px,92vw)] sm:rounded-lg"
     >
         {/* Header — quiet meta line, no decorative chrome */}
         <div className="flex items-center justify-between gap-2 border-b border-line bg-surface-1 px-4 py-2">

@@ -120,16 +120,18 @@ export interface BotViewScope {
  * rows are read WITH objective_visibility (middleware getUserWorkspaces drops
  * that column), so 'all' and 'own' memberships are told apart here.
  */
-export function botViewScope(db: Database, slug: string, viewer: BotViewer): BotViewScope {
+export function botViewScope(db: Database, slug: string, viewer: BotViewer, workspace?: string | null): BotViewScope {
   const admin = viewer.role === 'admin'
   const memberships: VisibilityMembership[] = admin
     ? []
     : (db.prepare('SELECT workspace, objective_visibility FROM user_workspaces WHERE user_id = ? ORDER BY workspace').all(viewer.id) as VisibilityMembership[])
   // The one person ∩ bot rule (bot-workspaces.ts, obj 902483).
-  const workspaces = botWorkspacesFor(viewer, slug)
+  const allWorkspaces = botWorkspacesFor(viewer, slug)
+  const ws = workspace && workspace !== 'all' ? workspace : null
+  const workspaces = ws ? allWorkspaces.filter(w => w === ws) : allWorkspaces
   const vis = workspaces.length === 0
     ? null
-    : visibilityClauseFor({ id: viewer.id, role: viewer.role, allowWorkspaces: workspaces }, memberships)
+    : visibilityClauseFor({ id: viewer.id, role: viewer.role, allowWorkspaces: workspaces }, memberships, ws ?? undefined)
   return { workspaces, vis }
 }
 
@@ -221,9 +223,26 @@ export function measuredSpend(db: Database, ids: number[]): Map<number, number> 
   return out
 }
 
+function hasDecisionAnsweredSince(db: Database, objectiveId: number, since: string): boolean {
+  try {
+    const row = db
+      .prepare(
+        `SELECT 1 FROM decisions
+          WHERE objective_id = ? AND state = 'decided'
+            AND datetime(COALESCE(decided_at, updated_at)) >= datetime(?)
+          LIMIT 1`,
+      )
+      .get(objectiveId, since)
+    return !!row
+  } catch {
+    return false
+  }
+}
+
 /**
  * Cards whose bot asked to approve something its grant does not cover
- * (delegation_audit `approval_denied`) with no approval used on the card since.
+ * (delegation_audit `approval_denied`) with no approval used (or person
+ * decision answered) on the card since.
  */
 export function deniedApprovals(db: Database, ids: number[]): Map<number, string | null> {
   const out = new Map<number, string | null>()
@@ -241,7 +260,11 @@ export function deniedApprovals(db: Database, ids: number[]): Map<number, string
       .all(...ids) as { id: number; denied: number | null; used: number | null }[]
     for (const r of rows) {
       if (r.denied == null || (r.used != null && r.used > r.denied)) continue
-      const a = db.prepare('SELECT action FROM delegation_audit WHERE id = ?').get(r.denied) as { action: string | null } | undefined
+      const a = db.prepare('SELECT action, created_at FROM delegation_audit WHERE id = ?').get(r.denied) as
+        | { action: string | null; created_at?: string | null }
+        | undefined
+      // obj 902783: a person answering a decision on the card after the denial resolves it.
+      if (a?.created_at && hasDecisionAnsweredSince(db, r.id, a.created_at)) continue
       out.set(r.id, a?.action ?? null)
     }
   } catch { /* delegation tables absent */ }
@@ -358,20 +381,22 @@ const emptyGroups = (): Record<WorkGroup, BotWorkCard[]> => ({ running: [], revi
 export interface BotWorkOptions {
   /** The person looking. Their board visibility bounds every card in the view. */
   viewer: BotViewer
+  /** L-27 A5: optional workspace filter (matches the sidebar/top-bar selection). */
+  workspace?: string | null
 }
 
 /** Internal: owned cards + their signals, shared by the Work tab, status and attention. */
-export function ownedCardsWithSignals(db: Database, bot: BotRef, viewer: BotViewer) {
+export function ownedCardsWithSignals(db: Database, bot: BotRef, viewer: BotViewer, workspace?: string | null) {
   const ident = botIdentity(bot, db)
   const wakes = wakeRoutineIds(db, bot.slug)
-  const scope = botViewScope(db, bot.slug, viewer)
+  const scope = botViewScope(db, bot.slug, viewer, workspace)
   const rows = loadOwnedCards(db, ident, wakes, scope)
   const signals = cardSignals(db, rows, { allBotOwned: true })
   return { ident, wakes, scope, workspaces: scope.workspaces, rows, signals }
 }
 
 export function buildBotWork(db: Database, bot: BotRef, opts: BotWorkOptions): BotWorkView {
-  const { ident, wakes, workspaces, rows, signals } = ownedCardsWithSignals(db, bot, opts.viewer)
+  const { ident, wakes, workspaces, rows, signals } = ownedCardsWithSignals(db, bot, opts.viewer, opts.workspace)
   const groups = emptyGroups()
   for (const r of rows) {
     const group = workGroupOf(r.status)

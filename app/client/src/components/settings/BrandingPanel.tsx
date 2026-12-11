@@ -5,16 +5,25 @@ import { Button } from '../ui/Button'
 import { CopyButton } from '../ui/CopyButton'
 import { Alert, Checkbox, Field, Input, NavItem, SettingsSection, StatusChip, useConfirm } from '../ui'
 import type { Branding, BrandTokens } from '../../hooks/useBranding'
-import { invalidateBranding, brandTokenVars } from '../../hooks/useBranding'
+import { invalidateBranding, brandTokenVars, DEFAULT_BRAND_NAME } from '../../hooks/useBranding'
 import { deriveAccent } from '@operationkit/shared'
 import { BrandLogo } from '../BrandLogo'
 import { useAuth } from '../../context/AuthContext'
 
-/** Copy-paste prompt for "have your coding agent set this up" (goal #5, docs/branding.md). */
+/**
+ * Copy-paste prompt for "read my website and set up branding" (docs/branding.md).
+ * obj 902599: it is written for the in-app setup bot ({brand} Dev), which reads
+ * the site, shows a preview and applies it once an admin confirms. A coding
+ * agent pointed at the repo can follow it too (it writes config/branding.json
+ * and the logo files).
+ */
 export function brandingAgentPrompt(websiteUrl: string): string {
   const url = websiteUrl.trim() || '<your company website URL>'
-  return `Here is my company website: ${url}. Read the brand colors and logo from it and configure this install's branding (name, colors, logo files) via the env/config file per docs/branding.md.`
+  return `Here is my company website: ${url}. Read the brand name, colors and logo from it and set up this install's branding (name, accent color, logo files). Show me a preview first and apply it once I confirm.`
 }
+
+/** The built-in setup bot's chat (agent-chat builtin operation-kit-dev). */
+export const SETUP_BOT_CHAT_PATH = '/chat/operation-kit-dev'
 
 /* obj 900750: the accent is the ONE brand lever. Its hover / pressed /
    text-on-accent shades are derived from it automatically (shared/brand-color)
@@ -458,8 +467,10 @@ export function BrandingPanel() {
       </div>
 
       <section className="rounded-xl border border-line-default bg-raised px-5 py-4" aria-labelledby="branding-agent-title">
-        <h3 id="branding-agent-title" className="text-heading text-primary">Set this up with your coding agent</h3>
-        <p className="mt-0.5 text-body-sm text-secondary">A copy-paste prompt that reads your website and sets the brand for you.</p>
+        <h3 id="branding-agent-title" className="text-heading text-primary">Set this up from your website</h3>
+        <p className="mt-0.5 text-body-sm text-secondary">
+          Paste this into the <a className="text-accent underline" href={SETUP_BOT_CHAT_PATH}>{branding?.name ?? DEFAULT_BRAND_NAME} Dev</a> bot: it reads your website, shows you a preview of the name, colours and logos, and applies them once you confirm.
+        </p>
         <div className="mt-3 flex flex-col gap-3">
           <Field label="Company website" id="branding-website" className="max-w-sm">
             <Input
@@ -476,8 +487,8 @@ export function BrandingPanel() {
             <CopyButton size="sm" value={brandingAgentPrompt(websiteUrl)} />
           </div>
           <p className="text-caption text-tertiary">
-            Paste this into Claude Code (or any coding agent) pointed at this repo. Full reference: docs/branding.md.
-            Using a custom domain? See docs/custom-domain.md.
+            Prefer a coding agent? Paste the same prompt into Claude Code (or any coding agent) pointed at this repo: it writes
+            config/branding.json and the logo files. Full reference: docs/branding.md. Using a custom domain? See docs/custom-domain.md.
           </p>
         </div>
       </section>

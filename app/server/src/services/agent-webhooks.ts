@@ -64,6 +64,7 @@ import { INDEPENDENT_REVIEW_ASK } from './reviewer-unverifiable-retry.js'
 import { isBlockedAddress, pinnedHttpsPost, resolveWebhookDestination, type PinnedPostInit } from './webhook-egress.js'
 import { resolveBot } from './bots/bot-registry.js'
 import { publicCardUrl } from '../lib/public-url.js'
+import { repeatStalledWakeSuppressed } from './session-failure-alerts.js'
 import { cardWakesGloballyEnabled, enqueueCardWake, resolveCardWakeRoute, type CardWakeRoute, type RouteOptions } from './agent-chat/card-wake-routing.js'
 
 export const CURSOR_SETTING = 'agent_webhook_cursor'
@@ -858,6 +859,9 @@ export function enqueueAgentWebhookEvents(db: Database.Database = getDb(), now =
       }
       if (prev === need.kind) return 0
       setNeed.run(row.objective_id, need.kind, wake ? null : row.key_id)
+      // obj 902840: a stall / crash of a type the owner bot was already told about
+      // on this card is recorded on the card only, never a second wake.
+      if (need.kind === 'stalled' && repeatStalledWakeSuppressed(db, row.objective_id)) return 0
       if (prev && NEED_ORDER.indexOf(need.kind) > NEED_ORDER.indexOf(prev)) return 0
       // obj 901328: the same one-wake-per-need ladder, delivered in-product.
       // The need is read from the card's state NOW, which the card's NEWEST event in

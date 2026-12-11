@@ -8,9 +8,17 @@
  *
  *   npx vite --port 5199  →  http://localhost:5199/harness/calm-bot-chat.html?theme=dark&view=chat
  *
- * view = chat | drag | attached | runs | loops | thread | wakes | branding
+ * view = chat | drag | attached | runs | loops | thread | wakes | branding | secret
+ * (obj 902617: secret = request_secret forms — a token, a login and a saved one.)
  * (obj 902441: runs / loops open the Work panel, thread the "Research" side
  * thread, wakes expands the folded card wakes.)
+ * (obj 902646: reply-activity = a "Reply in thread" thread on an early message got
+ * a new reply, shown as the last row of the chat; reply-activity-open = that row
+ * clicked; reply-activity-before = the same data as the page drew it before.)
+ * (obj 902772: auto-thread = interactive main feed with an existing read thread
+ * and an existing unread thread; typing a new top-level question auto-creates a
+ * thread with an unread bot reply; manual Reply in thread on older messages and
+ * mobile long-press menu also work interactively.)
  */
 import { createRoot } from 'react-dom/client'
 import { MemoryRouter, Routes, Route } from 'react-router-dom'
@@ -135,19 +143,211 @@ const WORK = {
   },
   counts: STATUS.bots['example-cto'].counts, state: 'waiting', line: 'Needs you on #902205',
 }
+// obj 902617: view=secret — a bot asks for a token and a login through the masked form.
+const sr = (id: number, over: Record<string, unknown>) => ({
+  id, agent_slug: 'example-cto', workspace: 'your-org', name: 'APIFY_API_TOKEN', label: 'Apify API token',
+  description: 'Find it in the Apify console under Settings → Integrations.', kind: 'token',
+  fields: [{ key: '', label: 'Value', sensitive: true, optional: false }], status: 'pending', store_names: ['APIFY_API_TOKEN'],
+  existing: [], tail: null, saved_scope: null, origin: 'bot', created_at: at(5), resolved_at: null, ...over,
+})
+const LOGIN_FIELDS = [
+  { key: 'URL', label: 'Site or login URL', sensitive: false, optional: true },
+  { key: 'USERNAME', label: 'Username or email', sensitive: false, optional: false },
+  { key: 'PASSWORD', label: 'Password', sensitive: true, optional: false },
+  { key: 'TOTP', label: 'TOTP seed (2FA), if any', sensitive: true, optional: true },
+]
+const SECRET_REQUESTS: Record<number, unknown> = {
+  71: sr(71, { status: 'saved', tail: '••••Yc4N', saved_scope: 'workspace:your-org', name: 'HUNTER_API_KEY', label: 'Hunter API key', description: 'For email lookups on the new leads.', store_names: ['HUNTER_API_KEY'] }),
+  72: sr(72, {}),
+  73: sr(73, { name: 'ACME_PORTAL', label: 'Acme reseller portal login', description: 'The login you use for the Acme reseller portal. I only need it to download the monthly invoice CSV.', kind: 'login', fields: LOGIN_FIELDS, store_names: ['ACME_PORTAL_URL', 'ACME_PORTAL_USERNAME', 'ACME_PORTAL_PASSWORD', 'ACME_PORTAL_TOTP'] }),
+}
+const SECRET_THREAD = {
+  messages: [
+    msg(1, 'user', 'Enrich the 40 new leads and pull last month\'s Acme invoices.'),
+    msg(2, 'tool', 'Asked for Hunter API key through a secure form', { tool_name: 'request_secret', meta: { ok: true, secret_request_id: 71 } }),
+    msg(3, 'tool', 'Saved HUNTER_API_KEY to the secrets store (workspace:your-org). The value is not in this chat.', { tool_name: 'request_secret', meta: { ok: true, kind: 'secret_saved', secret_request_id: 71 } }),
+    msg(4, 'tool', 'Asked for Apify API token through a secure form', { tool_name: 'request_secret', meta: { ok: true, secret_request_id: 72 } }),
+    msg(5, 'tool', 'Asked for Acme reseller portal login through a secure form', { tool_name: 'request_secret', meta: { ok: true, secret_request_id: 73 } }),
+    msg(6, 'assistant', 'Hunter is saved, thanks. I put two secure forms above: the Apify token for the enrichment run, and your Acme portal login for the invoices. What you type goes straight to the encrypted secrets store; I only get the names.', { meta: { provider_label: 'Claude' } }),
+  ],
+  drafts: [], cards: [],
+}
+// obj 902646: a reply thread on message 5 (far up the chat) whose newest reply is newer than everything in Main.
+const REPLY_THREAD_ID = 60
+const REPLY_LANE = {
+  messages: [
+    msg(20, 'user', 'Does the new Pro price apply to customers on annual plans too?', { created_at: at(9) }),
+    msg(21, 'assistant', 'No. Annual customers keep their price until renewal; I added that line to the pricing page FAQ and to PR #998.', { created_at: at(2), meta: { provider_label: 'Claude' } }),
+  ],
+  drafts: [], cards: [],
+}
+let replyUnread = 1
+const replyActivity = () => ({
+  thread_id: REPLY_THREAD_ID, parent_message_id: 5, parent_role: 'assistant',
+  parent_preview: 'On it. I changed the price, updated the page copy and opened PR #998. One decision is waiting for you in Needs you.',
+  reply_count: 2, unread_count: replyUnread,
+  last_reply: { id: 21, role: 'assistant', preview: REPLY_LANE.messages[1].content, created_at: at(2) },
+})
+const replyViews = view.startsWith('reply-activity')
+const autoThreadView = view === 'auto-thread'
+// obj 902772: stateful in-memory store for interactive browser verification of c1-c5.
+type HarnessMsg = ReturnType<typeof msg>
+const autoMain: HarnessMsg[] = [
+  msg(1, 'user', 'Raise Pro for new customers and update the pricing page.'),
+  msg(2, 'assistant', 'On it. I changed the price, updated the page copy and opened PR #998.', { meta: { provider_label: 'Claude' } }),
+  msg(3, 'user', 'Did the annual plan banner card start?'),
+  msg(4, 'assistant', 'It is queued behind the pricing page card and starts when that one merges.', { meta: { provider_label: 'Claude' } }),
+]
+const autoThreads: Record<number, { parentId: number; messages: HarnessMsg[]; unread: number }> = {
+  70: {
+    parentId: 2,
+    messages: [
+      msg(30, 'user', 'Does Pro apply to annual plans?', { created_at: at(10) }),
+      msg(31, 'assistant', 'No. Annual customers keep their price until renewal.', { created_at: at(8), meta: { provider_label: 'Claude' } }),
+    ],
+    unread: 0,
+  },
+  71: {
+    parentId: 4,
+    messages: [
+      msg(32, 'assistant', 'Update: PR #998 merged, so the annual plan banner card just started.', { created_at: at(3), meta: { provider_label: 'Claude' } }),
+    ],
+    unread: 1,
+  },
+}
+let nextAutoMsgId = 100
+let nextAutoThreadId = 80
+const autoActivity = () =>
+  Object.entries(autoThreads)
+    .filter(([, t]) => t.messages.length > 0)
+    .map(([id, t]) => {
+      const parent = autoMain.find(m => m.id === t.parentId)!
+      const last = t.messages[t.messages.length - 1]
+      return {
+        thread_id: Number(id),
+        parent_message_id: parent.id,
+        parent_role: parent.role,
+        parent_preview: parent.content,
+        reply_count: t.messages.length,
+        unread_count: t.unread,
+        last_reply: { id: last.id, role: last.role, preview: last.content, created_at: last.created_at },
+      }
+    })
+    .sort((a, b) => a.last_reply.id - b.last_reply.id)
+const autoReplyThreads = () =>
+  Object.fromEntries(
+    autoActivity().map(a => [
+      a.parent_message_id,
+      { thread_id: a.thread_id, reply_count: a.reply_count, last_reply_at: a.last_reply.created_at, unread_count: a.unread_count },
+    ]),
+  )
+const autoUnreadTotal = () => Object.values(autoThreads).reduce((n, t) => n + t.unread, 0)
+// A day of ordinary chat after the threaded message, so the parent is far up the conversation.
+const LATER = [
+  msg(11, 'user', 'Start the December send plan.'),
+  msg(12, 'assistant', 'Started. I pulled last December\'s numbers: 41% open rate, 3.2% click rate. I will draft three subject lines.', { meta: { provider_label: 'Claude' } }),
+  msg(13, 'user', 'Keep the subject lines under 45 characters.'),
+  msg(14, 'assistant', 'Done. All three are under 45 characters and the draft is in the loop for review.', { meta: { provider_label: 'Claude' } }),
+  msg(15, 'user', 'Did the annual plan banner card start?'),
+  msg(16, 'assistant', 'It is queued behind the pricing page card and starts when that one merges.', { meta: { provider_label: 'Claude' } }),
+  msg(17, 'user', 'Good. Anything blocked?'),
+  msg(18, 'assistant', 'Nothing is blocked. Two cards are running and one waits for your decision.', { meta: { provider_label: 'Claude' } }),
+]
+const mainThread = () => {
+  if (!replyViews) return THREAD
+  const THREAD_LONG = { ...THREAD, messages: [...THREAD.messages, ...LATER] }
+  const summary = { thread_id: REPLY_THREAD_ID, reply_count: 2, last_reply_at: at(2) }
+  // "before": the answer an older server gave, drawn as the page drew it then.
+  if (view === 'reply-activity-before') return { ...THREAD_LONG, reply_threads: { 5: summary } }
+  return { ...THREAD_LONG, reply_threads: { 5: { ...summary, unread_count: replyUnread } }, thread_activity: [replyActivity()] }
+}
 const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'Content-Type': 'application/json' } })
 
-window.fetch = (async (input: RequestInfo | URL) => {
+window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
   const u = new URL(url, location.origin)
   const p = u.pathname
   if (p === '/api/auth/me') return json({ id: 1, username: 'operator', role: 'admin', workspaces: [{ workspace: 'your-org', role: 'admin' }] })
   if (p === '/api/branding') return json(KIT)
   if (p === '/api/agent-chat/agents') return json({ agents: BOTS, demo: false, providers: { demo: true }, default_provider: null, tool_catalog: [] })
-  if (p === '/api/agent-chat/sidebar') return json(SIDEBAR)
+  if (p.startsWith('/api/agent-chat/sidebar')) {
+    if (autoThreadView) {
+      const n = autoUnreadTotal()
+      const cto = { ...SIDEBAR.bots['example-cto'], unread_count: n, thread_unread_count: n, unread: n > 0 }
+      return json({ ...SIDEBAR, bots: { ...SIDEBAR.bots, 'example-cto': cto } })
+    }
+    if (!replyViews || view === 'reply-activity-before') return json(SIDEBAR)
+    const cto = { ...SIDEBAR.bots['example-cto'], unread_count: replyUnread, thread_unread_count: replyUnread, unread: replyUnread > 0 }
+    return json({ ...SIDEBAR, bots: { ...SIDEBAR.bots, 'example-cto': cto } })
+  }
+  if (autoThreadView) {
+    const openMatch = init?.method === 'POST' && /\/messages\/(\d+)\/thread$/.exec(p)
+    if (openMatch) {
+      const pid = Number(openMatch[1])
+      const parent = autoMain.find(m => m.id === pid)
+      if (!parent) return json({ error: 'Message not found' }, 404)
+      let found = Object.entries(autoThreads).find(([, t]) => t.parentId === pid)
+      if (!found) {
+        const tid = nextAutoThreadId++
+        autoThreads[tid] = { parentId: pid, messages: [], unread: 0 }
+        found = [String(tid), autoThreads[tid]]
+      }
+      return json({
+        thread: { id: Number(found[0]), title: 'Thread', pinned: false, archived: false, last_active_at: at(0), created_at: at(0), updated_at: at(0), message_count: found[1].messages.length, parent_message_id: pid },
+        parent, drafts: [], cards: [],
+      })
+    }
+    const readMatch = init?.method === 'POST' && /\/threads\/(\d+)\/read$/.exec(p)
+    if (readMatch) {
+      const t = autoThreads[Number(readMatch[1])]
+      if (t) t.unread = 0
+      return json({ ok: true })
+    }
+    if (init?.method === 'POST' && p.endsWith('/messages')) {
+      const body = JSON.parse(String(init.body ?? '{}')) as { text?: string; thread_id?: number; auto_thread?: boolean; client_msg_id?: string }
+      const text = String(body.text ?? '').trim()
+      if (body.thread_id) {
+        const t = autoThreads[body.thread_id]
+        if (!t) return json({ error: 'Thread not found' }, 404)
+        const u = msg(nextAutoMsgId++, 'user', text, { created_at: at(0), meta: { client_msg_id: body.client_msg_id } })
+        const a = msg(nextAutoMsgId++, 'assistant', `Got it — following up in this thread on: "${text}"`, { created_at: at(0), meta: { provider_label: 'Claude' } })
+        t.messages.push(u, a)
+        return json({ messages: [u, a], drafts: [], cards: [], turn: { running: false, queued: 0 }, reply_threads: {} })
+      }
+      if (body.auto_thread) {
+        const u = msg(nextAutoMsgId++, 'user', text, { created_at: at(0), meta: { client_msg_id: body.client_msg_id } })
+        autoMain.push(u)
+        const tid = nextAutoThreadId++
+        const a = msg(nextAutoMsgId++, 'assistant', `Auto-threaded answer for "${text}": Q3 pipeline is $420k across 12 deals.`, { created_at: at(0), meta: { provider_label: 'Claude' } })
+        autoThreads[tid] = { parentId: u.id, messages: [a], unread: 1 }
+        return json({
+          messages: [u], drafts: [], cards: [], turn: { running: false, queued: 0 },
+          auto_thread: { thread_id: tid, parent_message_id: u.id },
+          reply_threads: autoReplyThreads(), thread_activity: autoActivity(),
+        })
+      }
+    }
+    if (p.endsWith('/messages') && u.searchParams.get('thread_id')) {
+      const tid = Number(u.searchParams.get('thread_id'))
+      return json({ messages: autoThreads[tid]?.messages ?? [], drafts: [], cards: [], turn: { running: false, queued: 0 }, reply_threads: {} })
+    }
+    if (p.endsWith('/messages')) {
+      return json({ messages: [...autoMain], drafts: [], cards: [], turn: { running: false, queued: 0 }, reply_threads: autoReplyThreads(), thread_activity: autoActivity() })
+    }
+  }
+  if (replyViews && init?.method === 'POST' && p.endsWith('/messages/5/thread')) {
+    return json({ thread: { id: REPLY_THREAD_ID, title: 'Thread', pinned: false, archived: false, last_active_at: at(2), created_at: at(9), updated_at: at(2), message_count: 2, parent_message_id: 5 }, parent: THREAD.messages[4], drafts: [], cards: [] })
+  }
+  if (replyViews && init?.method === 'POST' && p.endsWith(`/threads/${REPLY_THREAD_ID}/read`)) {
+    replyUnread = 0
+    return json({ ok: true })
+  }
+  if (replyViews && p.endsWith('/messages') && u.searchParams.get('thread_id') === String(REPLY_THREAD_ID)) return json(REPLY_LANE)
   if (p.endsWith('/threads')) return json(p.includes('/example-cto/') ? SIDE_THREADS : { threads: [], max_open: 10 })
   if (p.endsWith('/messages') && u.searchParams.get('thread_id')) return json(LANE)
-  if (p.endsWith('/messages')) return json(p.includes('/example-cto/') ? THREAD : { messages: [], drafts: [], cards: [] })
+  if (p.endsWith('/messages')) return json(p.includes('/example-cto/') ? (view === 'secret' ? SECRET_THREAD : mainThread()) : { messages: [], drafts: [], cards: [] })
+  const srm = /^\/api\/agent-chat\/secret-requests\/(\d+)$/.exec(p)
+  if (srm && SECRET_REQUESTS[Number(srm[1])]) return json({ request: SECRET_REQUESTS[Number(srm[1])] })
   if (p === '/api/agent-chat/bot-status') return json(STATUS)
   if (p === '/api/agent-chat/agents/example-cto/work') return json(WORK)
   if (p === '/api/decisions/9') return json({ decision: DECISION })
@@ -188,6 +388,14 @@ function SignedIn({ children }: { children: ReactNode }) {
 if (view === 'wakes') {
   const t = setInterval(() => {
     const b = document.querySelector<HTMLButtonElement>('[data-testid="folded-card-wakes"] button[aria-expanded]')
+    if (!b) return
+    clearInterval(t)
+    b.click()
+  }, 100)
+}
+if (view === 'reply-activity-open') {
+  const t = setInterval(() => {
+    const b = document.querySelector<HTMLButtonElement>('[data-testid="thread-activity-row"]')
     if (!b) return
     clearInterval(t)
     b.click()

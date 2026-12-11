@@ -78,7 +78,7 @@ export function WikiSection({
 
   return (
     <Card inset className="mt-5">
-      <CardHeader eyebrow="Context" title="Your Context" />
+      <CardHeader eyebrow="Memory" title="Your Memory" />
       <CardBody className="flex flex-col gap-4">
         <p className="max-w-[72ch] text-sm leading-relaxed text-fg-2">
           Everything you upload or import is turned into linked pages — one per person, company and topic — each

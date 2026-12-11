@@ -35,27 +35,59 @@ export function modelOptions(models: ModelRow[]): { value: string; label: string
 }
 
 /** Bot chat providers (agent-chat ProviderId), kept structural so this file has no agent-chat import. */
-type ChatProvider = 'claude' | 'anthropic' | 'openai' | 'xai' | 'openai-compatible' | 'demo'
+type ChatProvider = 'claude' | 'anthropic' | 'openai' | 'xai' | 'gemini' | 'openai-compatible' | 'demo'
 
 const ENGINE_PROVIDERS: Record<ModelEngine, ChatProvider[]> = {
   claude: ['claude', 'anthropic'],
   codex: ['openai'],
   grok: ['xai'],
-  // Gemini 4 Neon runs only as a CARD engine on a Google subscription seat
-  // (obj 901948). No chat provider runs it, so picking it never switches the
-  // bot's chat provider: it is the model the bot's cards run on.
-  antigravity: [],
+  antigravity: ['gemini'],
 }
 
 /**
  * A bot sees the whole registry, so an admin can pick a model its current
- * provider cannot run (an xAI model on Claude). Returns the provider the bot
- * should switch to for that model, or null when the current one already fits.
- * An OpenAI-compatible endpoint can serve any id, so it is never switched.
+ * provider cannot run (an xAI model on Claude, or Gemini 4 Neon on Claude).
+ * Returns the provider the bot should switch to for that model, or null when
+ * the current one already fits. An OpenAI-compatible endpoint can serve any
+ * id, so it is never switched.
  */
 export function providerForModel(engine: ModelEngine, current: ChatProvider): ChatProvider | null {
   if (current === 'openai-compatible') return null
   const fits = ENGINE_PROVIDERS[engine] ?? []
   if (fits.length === 0) return null
   return fits.includes(current) ? null : fits[0]
+}
+
+/** True when `provider` can serve a model belonging to `engine`. */
+export function modelMatchesProvider(engine: ModelEngine, provider: ChatProvider): boolean {
+  if (provider === 'openai-compatible') return true
+  return (ENGINE_PROVIDERS[engine] ?? []).includes(provider)
+}
+
+const PROVIDER_ORDER: ChatProvider[] = ['claude', 'anthropic', 'openai', 'xai', 'gemini', 'openai-compatible', 'demo']
+/** Seat-gated providers appear only when connected (same gate as Default model) or already saved on the bot. */
+const SEAT_GATED_PROVIDERS = new Set<ChatProvider>(['gemini'])
+
+/**
+ * Build the AI provider dropdown options from the server's connected-providers
+ * map + enabled model registry (obj 902680), so seat-gated providers like
+ * Gemini appear whenever the Google AI seat is connected — matching Default
+ * model — and a saved choice is never hidden if the seat later disconnects.
+ */
+export function chatProviderOptions(
+  providers: Partial<Record<ChatProvider, boolean>> | undefined,
+  models: ModelRow[] | undefined,
+  selected?: ChatProvider | '' | null,
+  fileDefault?: ChatProvider | null,
+): { id: ChatProvider; connected: boolean; known: boolean }[] {
+  const hasEngine = (engine: ModelEngine) => !!models?.some(m => m.engine === engine)
+  const statusKnown = (id: ChatProvider): boolean => !!providers && typeof providers[id] === 'boolean'
+  const connected = (id: ChatProvider): boolean => {
+    if (providers && typeof providers[id] === 'boolean') return providers[id]!
+    if (id === 'gemini') return hasEngine('antigravity')
+    return false
+  }
+  return PROVIDER_ORDER
+    .filter(id => !SEAT_GATED_PROVIDERS.has(id) || connected(id) || id === selected || id === fileDefault)
+    .map(id => ({ id, connected: connected(id), known: statusKnown(id) || id === 'gemini' }))
 }

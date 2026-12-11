@@ -140,7 +140,7 @@ export function ConnectMcpServerDialog({
 
   return (
     <Modal open={open} onClose={close} labelledBy={titleId} panelClassName="max-w-xl">
-      <div className="max-h-[85vh] overflow-y-auto p-5 sm:p-6">
+      <div className="max-h-[85dvh] overflow-y-auto p-5 sm:p-6">
         <h2 id={titleId} className="font-display text-lg font-semibold tracking-tight text-fg-0">
           Connect an MCP server
         </h2>

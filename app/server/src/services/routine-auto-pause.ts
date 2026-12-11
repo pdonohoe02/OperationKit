@@ -32,11 +32,15 @@
  *    only the run's terminal outcome resets the streak. Otherwise fire-ok /
  *    run-cancelled would alternate reset/+1 forever and never pause.
  */
+import type Database from 'better-sqlite3'
 import { getDb } from '../db/index.js'
 import { logActivity } from './activity-log.js'
-import { notify } from './notifier.js'
+import { autoResolve, notify } from './notifier.js'
 import { classifyFlowRun } from './flow-routines.js'
 import { defaultWorkspaceSlug, resolveWriteWorkspace } from './workspaces.js'
+import { installedChatBots } from './bots/card-owner.js'
+import { firstPersonFor } from './agent-chat/card-wake-routing.js'
+import { HIGH_AGENCY_PREFIX } from '../../../shared/high-agency.js'
 
 export const DEFAULT_AUTO_PAUSE_FAILURES = 5
 export const AUTO_PAUSE_SETTING_KEY = 'routine_auto_pause_failures'
@@ -130,11 +134,83 @@ export interface FailureRecordResult {
 }
 
 /**
+ * The chat-bot slug a routine belongs to, when its name follows the High
+ * Agency convention (`high-agency:<slug>`, obj 900748). null for a routine
+ * with no owning bot (code-health, a hand-made AI/script routine, …).
+ */
+export function routineOwnerBotSlug(name: string): string | null {
+  if (!name.startsWith(HIGH_AGENCY_PREFIX)) return null
+  const slug = name.slice(HIGH_AGENCY_PREFIX.length).trim()
+  return slug || null
+}
+
+/** Injectable so a test can exercise the notice without real chat-bot files or High Agency rows. */
+export interface AutoPauseBotNoticeDeps {
+  installedChatBots: () => { slug: string }[]
+  /** The person this bot's own routine acts for in `workspace`, or null when none qualifies. */
+  personFor: (db: Database.Database, slug: string, workspace: string) => number | null
+}
+
+const defaultBotNoticeDeps: AutoPauseBotNoticeDeps = {
+  installedChatBots: () => installedChatBots(),
+  personFor: (db, slug, workspace) => firstPersonFor(db, [], slug, workspace),
+}
+
+/**
+ * obj 902818: in addition to the AlertBell (which an admin may never open), the
+ * OWNING bot itself is told its own routine went dark — named, with the
+ * failure count, the reason, and a link to resume it — so a paused High Agency
+ * bot never just goes silently quiet. One message per pause (deduped on
+ * routine id + the exact `auto_paused_at` instant, so a repeat pause after a
+ * resume posts again, but a retried call for the SAME pause never doubles up).
+ * Best effort throughout: any lookup failure here must never break auto-pause
+ * itself, which has already committed its DB write and alert by the time this
+ * runs.
+ */
+export function notifyOwningBotOfAutoPause(
+  r: { id: number; name: string },
+  workspace: string,
+  count: number,
+  reason: string,
+  pausedAt: string,
+  deps: AutoPauseBotNoticeDeps = defaultBotNoticeDeps,
+): void {
+  try {
+    const slug = routineOwnerBotSlug(r.name)
+    if (!slug) return
+    const bot = deps.installedChatBots().find(b => b.slug.toLowerCase() === slug.toLowerCase())
+    if (!bot) return
+    const db = getDb()
+    const userId = deps.personFor(db, bot.slug, workspace)
+    if (userId == null) return
+    const dedupKey = `${r.id}:${pausedAt}`
+    const already = db
+      .prepare("SELECT id FROM agent_chat_messages WHERE user_id = ? AND lower(agent_slug) = lower(?) AND meta LIKE '%\"kind\":\"routine_auto_paused\"%' AND meta LIKE ?")
+      .get(userId, bot.slug, `%"dedup_key":"${dedupKey}"%`)
+    if (already) return
+    db.prepare(
+      "INSERT INTO agent_chat_messages (user_id, agent_slug, role, content, meta, created_at) VALUES (?, ?, 'assistant', ?, ?, datetime('now'))",
+    ).run(
+      userId,
+      bot.slug,
+      `My routine '${r.name}' auto-paused after ${count} consecutive failures. ${reason} See /jobs?view=runs to review and resume it.`,
+      JSON.stringify({ kind: 'routine_auto_paused', routine_id: r.id, consecutive_failures: count, dedup_key: dedupKey }),
+    )
+  } catch (err) {
+    console.warn('[routines] could not notify the owning bot of the auto-pause:', err instanceof Error ? err.message : err)
+  }
+}
+
+/**
  * Count one failed run. Persists last_error, bumps consecutive_failures and —
  * when the streak reaches K (> 0) on a still-enabled routine — pauses it,
  * writes an activity row and raises a deduped high alert.
  */
-export async function recordRoutineFailure(routineId: number, error: string): Promise<FailureRecordResult | null> {
+export async function recordRoutineFailure(
+  routineId: number,
+  error: string,
+  botNoticeDeps: AutoPauseBotNoticeDeps = defaultBotNoticeDeps,
+): Promise<FailureRecordResult | null> {
   const db = getDb()
   db.prepare(
     'UPDATE routines SET consecutive_failures = COALESCE(consecutive_failures, 0) + 1, last_error = ? WHERE id = ?',
@@ -177,6 +253,7 @@ export async function recordRoutineFailure(routineId: number, error: string): Pr
     dedup_key: `routine-auto-paused-${r.id}`,
     url: '/jobs?view=runs',
   })
+  notifyOwningBotOfAutoPause(r, workspaceOf(r), count, reason, now, botNoticeDeps)
   return { consecutive_failures: count, threshold: k, paused: true }
 }
 
@@ -211,6 +288,38 @@ export function resumeRoutine(routineId: number, actor = 'operator'): boolean {
     console.warn('[routines] resume activity log failed:', err instanceof Error ? err.message : err)
   }
   console.log(`[routines] '${r.name}' (#${r.id}) resumed by ${actor}`)
+  return true
+}
+
+/**
+ * Pause (turn off) a routine on a person's word (obj 902604, client issue #6).
+ * enabled=0 with NO auto-pause fields (it is not a failure), an activity row, and
+ * any open "stopped firing" / "auto-paused" alert for it is cleared: a paused
+ * routine is dark on purpose, never a stall (the stall sweep only reads enabled
+ * routines). Returns false when the routine does not exist.
+ */
+export function pauseRoutine(routineId: number, actor = 'operator'): boolean {
+  const db = getDb()
+  const r = db.prepare('SELECT * FROM routines WHERE id = ?').get(routineId) as
+    | (AutoPauseRoutineFields & { enabled: number })
+    | undefined
+  if (!r) return false
+  db.prepare('UPDATE routines SET enabled = 0 WHERE id = ?').run(routineId)
+  autoResolve(`routine-overdue-${routineId}`)
+  autoResolve(`routine-auto-paused-${routineId}`)
+  try {
+    logActivity({
+      project: 'operationkit',
+      workspace: workspaceOf(r),
+      event_type: 'decision',
+      title: `Routine '${r.name}' paused`,
+      detail: r.enabled ? null : 'was already off',
+      metadata: { kind: 'routine_paused', routine_id: r.id, actor },
+    })
+  } catch (err) {
+    console.warn('[routines] pause activity log failed:', err instanceof Error ? err.message : err)
+  }
+  console.log(`[routines] '${r.name}' (#${r.id}) paused by ${actor}`)
   return true
 }
 

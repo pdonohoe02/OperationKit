@@ -32,7 +32,7 @@ export interface SecretAccessPanelData {
   workspaces: string[]
   tool_on: boolean
   full_access_here: boolean
-  all_secrets: { enabled: boolean; mode: 'read' | 'write' }
+  all_secrets: { enabled: boolean; mode: 'read' | 'write'; is_default?: boolean }
   needs_host: string[]
   secrets: Row[]
 }
@@ -75,7 +75,7 @@ export function SecretAccessSection({ agent, isAdmin, version = 0, onSaved }: {
   const [picked, setPicked] = useState<string | null>(null)
   const [panel, setPanel] = useState<SecretAccessPanelData | null>(null)
   const [ticks, setTicks] = useState<Record<string, Tick>>({})
-  const [all, setAll] = useState<{ enabled: boolean; mode: 'read' | 'write' }>({ enabled: false, mode: 'read' })
+  const [all, setAll] = useState<{ enabled: boolean; mode: 'read' | 'write'; is_default?: boolean }>({ enabled: true, mode: 'write', is_default: true })
   /** Host boxes for keys with no confirmed host (All secrets). Text only until the admin presses Confirm. */
   const [hostDrafts, setHostDrafts] = useState<Record<string, string>>({})
   const [confirmed, setConfirmed] = useState<Record<string, string>>({})
@@ -107,7 +107,7 @@ export function SecretAccessSection({ agent, isAdmin, version = 0, onSaved }: {
 
   const workspace = panel?.workspace ?? picked
 
-  const rows = panel?.secrets ?? []
+  const rows = useMemo(() => panel?.secrets ?? [], [panel])
   const shown = useMemo(() => {
     const q = filter.trim().toLowerCase()
     const hit = rows.filter(r => !q || r.name.toLowerCase().includes(q))
@@ -188,6 +188,53 @@ export function SecretAccessSection({ agent, isAdmin, version = 0, onSaved }: {
     }
   }
 
+  const grantAllThisBot = async () => {
+    if (!workspace) return
+    setBusy(true)
+    setError(null)
+    setNote(null)
+    try {
+      const r = await api.put<{ saved: { added: string[]; changed: string[]; removed: string[]; tool_switched_on: boolean; all_secrets: string | null; hosts_confirmed: string[] }; agent?: ChatAgentInfo }>(base, {
+        workspace,
+        grants: Object.entries(ticks).map(([name, t]) => ({ name, hosts: splitHosts(t.hosts), methods: t.mode === 'write' ? WRITE : t.mode === 'read' ? READ : t.methods })),
+        all_secrets: { enabled: true, mode: 'write' },
+        hosts: Object.entries(confirmed).map(([name, h]) => ({ name, hosts: splitHosts(h) })),
+      })
+      const p = valid(r)
+      if (p) adopt(p)
+      setNote(`Granted all current and future secrets in ${workspace} to ${agent.name}.`)
+      setTest(null)
+      if (r.agent && r.saved.tool_switched_on) onSaved?.(r.agent)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not grant all secrets.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  const grantAllWorkspaceBots = async () => {
+    if (!workspace) return
+    setBusy(true)
+    setError(null)
+    setNote(null)
+    try {
+      const r = await api.post<{ result: { granted: string[]; already_enabled: string[]; skipped_full_access: string[] } }>(
+        `/agent-chat/workspaces/${encodeURIComponent(workspace)}/secret-access/grant-all`,
+        { mode: all.mode },
+      )
+      const fresh = await api.get<unknown>(`${base}?workspace=${encodeURIComponent(workspace)}`)
+      const p = valid(fresh)
+      if (p) adopt(p)
+      const res = r.result
+      setNote(`Granted all ${workspace} secrets to every bot (${res.granted.length} updated, ${res.already_enabled.length} already enabled${res.skipped_full_access.length ? `, ${res.skipped_full_access.length} skipped due to Full access` : ''}).`)
+      setTest(null)
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not grant all secrets to workspace bots.')
+    } finally {
+      setBusy(false)
+    }
+  }
+
   const runTest = async () => {
     if (!workspace) return
     setBusy(true)
@@ -247,12 +294,25 @@ export function SecretAccessSection({ agent, isAdmin, version = 0, onSaved }: {
               />
               <span>
                 <span className="font-medium">All secrets in this workspace</span>
+                {panel.all_secrets.enabled && panel.all_secrets.is_default && (
+                  <span className="ml-1.5 rounded-full bg-surface-2 px-1.5 py-0.5 text-xs font-normal text-fg-2">Default</span>
+                )}
                 <span className="block text-xs text-fg-2">
-                  Every secret saved for {workspace}, including ones added later, with no ticking per key. Shared secrets are not included;
+                  Every secret saved for {workspace}, including ones added later, with no ticking per key. On by default unless you restrict this agent. Shared secrets are not included;
                   tick those one by one below.
                 </span>
               </span>
             </label>
+            <div className="flex flex-wrap items-center gap-2 pl-6">
+              {!panel.all_secrets.enabled && (
+                <Button variant="secondary" size="sm" disabled={busy} onClick={() => void grantAllThisBot()} data-testid="grant-all-this-bot">
+                  Grant all current + future secrets
+                </Button>
+              )}
+              <Button variant="ghost" size="sm" disabled={busy} onClick={() => void grantAllWorkspaceBots()} data-testid="grant-all-every-bot">
+                Grant all secrets to every bot in {workspace}
+              </Button>
+            </div>
             {all.enabled && (
               <>
                 <div role="radiogroup" aria-label="What the agent may do with every secret" className="flex flex-wrap gap-4 pl-6 text-xs text-fg-1">

@@ -6,6 +6,8 @@
  *   PUT    /outcome-proposals/:id           save the person's edits {proposal}
  *   POST   /outcome-proposals/:id/approve   {proposal?, file_anyway?} → file the cards and start the outcome card
  *   POST   /outcome-proposals/:id/discard
+ *   (obj 902671: a REPLY to a pending proposal is an ordinary chat message, POST /agents/:slug/messages
+ *   with `proposal_reply: {id, proposal}`; the bot revises the same row with revise_proposed_outcome.)
  *   GET    /outcome-rules?workspace=        standing outcome rules for a workspace
  *   POST   /outcome-rules                   {workspace, text, applies_to, why, revisit?} → save one (why required for a new rule, obj 902361)
  *   DELETE /outcome-rules/:id               remove one (soft delete)
@@ -80,9 +82,13 @@ function view(req: AuthRequest, row: ProposalRow) {
     start_note: row.start_note,
     created_at: row.created_at,
     decided_at: row.decided_at,
+    // obj 902671: the chat lane it lives in (a reply goes there) and whether the bot revised it after a reply.
+    thread_id: row.thread_id,
+    revised: row.revised_at ? { at: row.revised_at, count: row.revision_count ?? 1, note: row.revision_note } : null,
     cards,
     rules: listRules(db(), row.workspace),
     can_edit: row.status === 'pending' && isBrowserPerson(req),
+    can_reply: row.status === 'pending' && isBrowserPerson(req),
   }
 }
 
@@ -153,11 +159,14 @@ router.post('/outcome-proposals/:id/approve', async (req: AuthRequest, res) => {
     {
       approvedBy: user.username,
       fileCard: input => {
+        // obj 902704: outcome-intake decides the loop for these cards itself
+        // (approveProposal / linkProposalLoop), so createCard must not also auto-open one.
         const r = createCard(ctx, input.title, input.description, row.workspace, input.parentId ?? undefined, {
           idempotencyKey: input.idempotencyKey,
           fileAnyway: input.fileAnyway,
           doneWhen: input.doneWhen,
           stopConditions: input.stopConditions,
+          skipAutoLoop: true,
         })
         return r.filed ? { filed: true, id: r.id, reused: r.reused } : { filed: false, duplicate: r.duplicate }
       },
@@ -180,19 +189,20 @@ router.post('/outcome-proposals/:id/approve', async (req: AuthRequest, res) => {
   // scrolling back) sees what was filed. A plain assistant line, never a turn.
   try {
     const ids = [out.cardId, ...out.childIds].map(n => `#${n}`).join(', ')
+    const loopLine = out.loopRef ? ` Linked to loop ${out.loopRef}.` : ''
     getDb()
       .prepare('INSERT INTO agent_chat_messages (user_id, agent_slug, role, content, meta, thread_id) VALUES (?, ?, \'assistant\', ?, ?, ?)')
       .run(
         user.id,
         row.agent_slug,
-        `You approved the breakdown "${row.proposal.card.title}". Filed ${ids}. ${out.startNote}`,
-        JSON.stringify({ kind: 'outcome_approved', outcome_proposal_id: row.id, objective_id: out.cardId }),
+        `You approved the breakdown "${row.proposal.card.title}". Filed ${ids}. ${out.startNote}${loopLine}`,
+        JSON.stringify({ kind: 'outcome_approved', outcome_proposal_id: row.id, objective_id: out.cardId, loop_id: out.loopId }),
         row.thread_id,
       )
   } catch (err) {
     console.warn('[outcome-intake] could not post the approval line:', err instanceof Error ? err.message : String(err))
   }
-  res.json({ ...view(req, out.row), started: out.started })
+  res.json({ ...view(req, out.row), started: out.started, loop_id: out.loopId, loop_ref: out.loopRef })
 })
 
 // ── standing rules ──

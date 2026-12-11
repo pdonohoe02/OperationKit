@@ -21,7 +21,8 @@
  *                  "localhost" for the reviewer always meant the app's box.
  *   chat   :8932   the chat bots' `browser_screenshot` tool. Policy = the
  *                  strict chat policy (strictChatBrowserPolicy): loopback,
- *                  private network and cloud metadata always refused.
+ *                  private network and cloud metadata always refused; any
+ *                  public page allowed unless CARD_BROWSER_CHAT_PUBLIC_WEB=off.
  *
  * The app reaches the browser over the same interface it has always used: the
  * Playwright MCP tools (`browser_navigate`, `browser_take_screenshot`, …). Only
@@ -42,11 +43,13 @@
  * app's to take.
  */
 import { spawn, type ChildProcess } from 'node:child_process'
+import crypto from 'node:crypto'
+import http from 'node:http'
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { BROWSER_CLEAN_PATH, GLOBAL_NODE_MODULES, PLAYWRIGHT_BROWSERS_ROOT, buildPlaywrightMcpArgs, resolveChromiumBinary } from '../lib/card-browser.js'
-import { LOOPBACK_ORIGINS, resolveBrowserPolicy, strictChatBrowserPolicy, type BrowserPolicy } from '../lib/browser-policy.js'
+import { LOOPBACK_ORIGINS, chatBrowserPublicWeb, resolveBrowserPolicy, strictChatBrowserPolicy, type BrowserPolicy } from '../lib/browser-policy.js'
 import { isConnectorCredentialEnvKey } from '../lib/connector-credential-env.js'
 import { startBrowserEgressProxy, type EgressProxyHandle } from './browser-egress-proxy.js'
 
@@ -126,7 +129,13 @@ export function resolveCardBrowserServerConfig(env: NodeJS.ProcessEnv = process.
   // The chat endpoint never reaches loopback/private/metadata, and never runs
   // without the OS sandbox (same rule hostCardBrowser enforces in the app).
   // Playwright's own origin list drops localhost too, so it agrees with the guard.
-  const chat: BrowserPolicy = { ...strictChatBrowserPolicy(base), sandbox: true, allowedOrigins: base.allowedOrigins.filter((o) => !loop.has(o)) }
+  // obj 902618: by default the chat browser may open any PUBLIC page ('*'); the
+  // guard still refuses loopback / private / metadata by resolved address.
+  const chat: BrowserPolicy = {
+    ...strictChatBrowserPolicy(base),
+    sandbox: true,
+    allowedOrigins: chatBrowserPublicWeb(env) ? ['*'] : base.allowedOrigins.filter((o) => !loop.has(o)),
+  }
 
   return {
     serviceHost,
@@ -156,7 +165,7 @@ export function resolveCardBrowserServerConfig(env: NodeJS.ProcessEnv = process.
  * workers, sandbox, origin lists, the guard as proxy) minus its `npx` prefix
  * and persistent profile, plus HTTP transport on the internal network.
  */
-export function buildCardBrowserServerMcpArgs(ep: CardBrowserEndpoint, serviceHost: string, chromiumBin: string, outputDir: string): string[] {
+export function buildCardBrowserServerMcpArgs(ep: CardBrowserEndpoint, serviceHost: string, chromiumBin: string, outputDir: string, storageState: string | null = null): string[] {
   const shared = buildPlaywrightMcpArgs('-', chromiumBin, ep.policy, ep.guardPort)
   const args: string[] = []
   for (let i = 0; i < shared.length; i++) {
@@ -180,7 +189,91 @@ export function buildCardBrowserServerMcpArgs(ep: CardBrowserEndpoint, serviceHo
     '--allowed-hosts', [serviceHost, 'localhost', '127.0.0.1'].map((h) => `${h}:${ep.mcpPort}`).join(','),
     '--output-dir', outputDir,
   )
+  // obj 902618: saved logins. Each client still gets its OWN isolated context,
+  // seeded from this file, so nothing one session does reaches another.
+  if (storageState) args.push('--storage-state', storageState)
   return args
+}
+
+/** An empty Playwright storage state: no cookies, no local storage. */
+export const EMPTY_STORAGE_STATE = '{"cookies":[],"origins":[]}\n'
+
+/** Largest saved-logins file the control port accepts (bytes). */
+export const SAVED_LOGINS_MAX_BYTES = 1024 * 1024
+/** The control port the app pushes saved logins to (internal network only). */
+export const SAVED_LOGINS_CONTROL_PORT = 8939
+
+/**
+ * Saved logins (obj 902618). This container has NO volume (obj 901742), so it
+ * keeps nothing across a restart by itself. The saved logins live in the APP's
+ * data volume, and the app hands them over on the control port
+ * (`services/card-browser-saved-logins.ts`): a Playwright storage state per
+ * endpoint (cookies + local storage) that every isolated session starts from.
+ *
+ * Returns the parsed text when it is a storage state ({cookies:[], origins:[]}),
+ * else an error. Never throws.
+ */
+export function validateStorageState(text: string): { ok: true; text: string } | { ok: false; error: string } {
+  if (Buffer.byteLength(text, 'utf8') > SAVED_LOGINS_MAX_BYTES) return { ok: false, error: 'too large' }
+  try {
+    const v = JSON.parse(text) as { cookies?: unknown; origins?: unknown }
+    if (!v || typeof v !== 'object' || !Array.isArray(v.cookies) || !Array.isArray(v.origins)) {
+      return { ok: false, error: 'not a Playwright storage state ({cookies:[], origins:[]})' }
+    }
+    return { ok: true, text }
+  } catch {
+    return { ok: false, error: 'not JSON' }
+  }
+}
+
+export function sha256Hex(text: string): string {
+  return crypto.createHash('sha256').update(text, 'utf8').digest('hex')
+}
+
+export interface SavedLoginsState { sha256: string; from_app: boolean; at: string }
+
+/**
+ * The control server: `GET /saved-logins` (what each endpoint started from, as
+ * a hash — never the contents) and `PUT /saved-logins/<endpoint>` (the app's
+ * file; a changed one restarts that endpoint's MCP server with it). It listens
+ * on the container's networks, which only the app shares (`ok-browser` is
+ * internal; `ok-browser-egress` has nothing else on it). It holds no secret and
+ * returns no login.
+ */
+export function createSavedLoginsControlServer(opts: {
+  endpoints: string[]
+  state: () => Record<string, SavedLoginsState>
+  apply: (name: string, text: string) => Promise<boolean>
+}): http.Server {
+  return http.createServer((req, res) => {
+    const send = (code: number, body: unknown) => {
+      res.writeHead(code, { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' })
+      res.end(JSON.stringify(body))
+    }
+    const url = (req.url || '').split('?')[0]
+    if (req.method === 'GET' && url === '/saved-logins') return send(200, { endpoints: opts.state() })
+    const m = /^\/saved-logins\/([a-z]+)$/.exec(url)
+    if (!m || req.method !== 'PUT') return send(404, { error: 'not_found' })
+    const name = m[1]
+    if (!opts.endpoints.includes(name)) return send(404, { error: 'unknown_endpoint' })
+    const chunks: Buffer[] = []
+    let size = 0
+    let tooBig = false
+    req.on('data', (c: Buffer) => {
+      size += c.length
+      if (size > SAVED_LOGINS_MAX_BYTES) { tooBig = true; return }
+      chunks.push(c)
+    })
+    req.on('end', () => {
+      if (tooBig) return send(413, { error: 'too_large' })
+      const v = validateStorageState(Buffer.concat(chunks).toString('utf8'))
+      if (!v.ok) return send(400, { error: v.error })
+      opts.apply(name, v.text).then(
+        (changed) => send(200, { ok: true, changed, sha256: sha256Hex(v.text) }),
+        (err: Error) => send(500, { error: err.message.slice(0, 200) }),
+      )
+    })
+  })
 }
 
 /** The ONLY environment the MCP server (and so Chromium) is started with. */
@@ -217,17 +310,22 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<void> 
   const scratch = env.CARD_BROWSER_SCRATCH_DIR || '/tmp/card-browser'
 
   const guards: EgressProxyHandle[] = []
-  const children: ChildProcess[] = []
+  const children = new Map<string, ChildProcess>()
+  const restarting = new Set<string>()
+  const saved: Record<string, SavedLoginsState> = {}
+  let control: http.Server | null = null
   let stopping = false
   const stop = (code: number) => {
     if (stopping) return
     stopping = true
-    for (const c of children) { try { c.kill('SIGTERM') } catch { /* gone */ } }
+    for (const c of children.values()) { try { c.kill('SIGTERM') } catch { /* gone */ } }
+    try { control?.close() } catch { /* not listening */ }
     void Promise.allSettled(guards.map((g) => g.close())).then(() => process.exit(code))
   }
   process.on('SIGTERM', () => stop(0))
   process.on('SIGINT', () => stop(0))
 
+  const stateFiles = new Map<string, string>()
   for (const ep of cfg.endpoints) {
     const guard = await startBrowserEgressProxy(ep.policy, {
       port: ep.guardPort,
@@ -238,20 +336,56 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<void> 
     const out = path.join(scratch, ep.name, 'output')
     fs.mkdirSync(home, { recursive: true, mode: 0o700 })
     fs.mkdirSync(out, { recursive: true, mode: 0o700 })
-    const args = buildCardBrowserServerMcpArgs(ep, cfg.serviceHost, chromiumBin, out)
-    const child = spawn(process.execPath, [cli, ...args], { env: cardBrowserChildEnv(home), stdio: ['ignore', 'inherit', 'inherit'] })
-    children.push(child)
-    child.on('exit', (code, signal) => {
-      if (stopping) return
-      console.error(`[card-browser] ${ep.name} MCP server exited (${signal ?? code}); stopping so the container restarts`)
-      stop(1)
-    })
+    // Saved logins start EMPTY here (tmpfs) and are replaced by what the app
+    // pushes on the control port (obj 902618).
+    const stateFile = path.join(scratch, ep.name, 'storage-state.json')
+    fs.writeFileSync(stateFile, EMPTY_STORAGE_STATE, { mode: 0o600 })
+    stateFiles.set(ep.name, stateFile)
+    saved[ep.name] = { sha256: sha256Hex(EMPTY_STORAGE_STATE), from_app: false, at: new Date().toISOString() }
+    const args = buildCardBrowserServerMcpArgs(ep, cfg.serviceHost, chromiumBin, out, stateFile)
+    const start = () => {
+      const child = spawn(process.execPath, [cli, ...args], { env: cardBrowserChildEnv(home), stdio: ['ignore', 'inherit', 'inherit'] })
+      children.set(ep.name, child)
+      child.on('exit', (code, signal) => {
+        if (stopping) return
+        if (restarting.delete(ep.name)) { start(); return }
+        console.error(`[card-browser] ${ep.name} MCP server exited (${signal ?? code}); stopping so the container restarts`)
+        stop(1)
+      })
+    }
+    start()
     console.log(
       `[card-browser] ${ep.name}: MCP on 0.0.0.0:${ep.mcpPort} (hosts ${cfg.serviceHost}), guard 127.0.0.1:${guard.port}, ` +
       `sandbox ${ep.policy.sandbox ? 'on' : 'OFF'}, ${ep.policy.allowedOrigins.length} allowed origin pattern(s), ` +
       `loopback ${ep.policy.allowLoopback ? `-> ${ep.loopbackUpstream}` : 'refused'}`,
     )
   }
+
+  // Saved logins from the app (obj 902618): a changed file restarts only that
+  // endpoint's MCP server, so new sessions start from it.
+  const apply = async (name: string, text: string): Promise<boolean> => {
+    const sha = sha256Hex(text)
+    const file = stateFiles.get(name)
+    const child = children.get(name)
+    if (!file || !child) throw new Error('unknown endpoint')
+    if (saved[name].sha256 === sha) {
+      saved[name] = { ...saved[name], from_app: true }
+      return false
+    }
+    fs.writeFileSync(file, text, { mode: 0o600 })
+    saved[name] = { sha256: sha, from_app: true, at: new Date().toISOString() }
+    restarting.add(name)
+    child.kill('SIGTERM')
+    console.log(`[card-browser] ${name}: saved logins updated from the app; MCP server restarted`)
+    return true
+  }
+  const controlPort = Number(env.CARD_BROWSER_CONTROL_PORT) || SAVED_LOGINS_CONTROL_PORT
+  control = createSavedLoginsControlServer({ endpoints: [...stateFiles.keys()], state: () => ({ ...saved }), apply })
+  control.on('error', (err) => {
+    console.error(`[card-browser] control port ${controlPort} failed: ${err.message}; stopping so the container restarts`)
+    stop(1)
+  })
+  control.listen(controlPort, '0.0.0.0', () => console.log(`[card-browser] saved-logins control on 0.0.0.0:${controlPort}`))
 }
 
 // Run when executed directly (the container's entrypoint), never on import.

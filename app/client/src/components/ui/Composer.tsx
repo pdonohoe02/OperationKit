@@ -179,7 +179,7 @@ export function Composer({
           onChange={(e) => onChange(e.target.value)}
           onKeyDown={onKeyDown}
           className={cn(
-            'max-h-48 min-h-[24px] w-full resize-none border-0 bg-transparent px-1 text-body text-primary outline-none placeholder:text-tertiary',
+            'max-h-48 min-h-[24px] w-full resize-none border-0 bg-transparent px-1 text-lg text-primary outline-none placeholder:text-tertiary sm:text-body',
             'disabled:cursor-not-allowed disabled:text-disabled',
             showDrop && 'invisible',
           )}

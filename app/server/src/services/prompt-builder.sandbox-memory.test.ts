@@ -125,6 +125,6 @@ describe('non-sandboxed prompt is unchanged', () => {
   })
 
   it('a delegator still gets its host save-file path', () => {
-    expect(prompt(null, { delegate_mode: true })).toContain(`(/home/operator/ai-workspace/objective-memory/${ID}/NOTES.md)`)
+    expect(prompt(null, { delegate_mode: true })).toContain(`(${objectiveMemoryDir(ID)}/NOTES.md)`)
   })
 })

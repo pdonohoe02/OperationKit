@@ -5,8 +5,45 @@ tokens (obj 902309): a black-and-white core with one Blue accent, light theme
 by default with a dark toggle, the OK logo kit (mark, horizontal and stacked
 lockups, each for light and dark backgrounds) and favicon. You can re-brand without
 touching code or rebuilding
-the container: set env vars, drop in a config file, or use the
-Settings > Branding admin panel.
+the container: ask the built-in setup bot to read your website (fastest),
+use the Settings → Branding admin panel, drop in a config file, or set env vars.
+
+## Quickest: let the setup bot read your website
+
+On the **Agents** page, open the built-in **`<your brand>` Dev** bot (it is
+called "Operation Kit Dev" until you rename the product) as an **admin** and
+paste:
+
+> Here is my company website: `https://example.com`. Read the brand name,
+> colors and logo from it and set up this install's branding (name, accent
+> color, logo files). Show me a preview first and apply it once I confirm.
+
+(The same prompt, with your website filled in, is on Settings → Branding with
+a Copy button.) The bot then:
+
+1. reads the public page with `branding_from_website` (the same SSRF-guarded
+   fetch as its web tools: private, loopback and cloud-metadata addresses are
+   refused). It picks the name (`og:site_name`, `application-name`, the page
+   title), brand colours (`theme-color`, brand CSS variables such as
+   `--brand-primary`, the most used non-grey colours in the site's own CSS)
+   and logo files (an `<img>` or inline `<svg>` marked as the logo, the
+   `apple-touch-icon`, the favicon);
+2. shows a **preview** in the chat: the name, colour swatches (pick another
+   one if you like), logo thumbnails and anything it could not use.
+   **Nothing is saved yet**;
+3. applies it only after you confirm: press **Apply branding** on the preview,
+   or answer "yes, apply it" in a new message. It writes through the same code
+   as the panel (`config/branding.json` for the name and accent, the logo
+   files into the branding data folder; SVG, PNG or ICO, 2 MB max, SVGs
+   sanitised). A field set by an `OK_BRAND_*` env var is left alone and the
+   bot says so.
+
+These setup tools (`setup` in the bot's tool list:
+`setup_status`, `branding_read`, `branding_from_website`, `branding_apply`)
+exist only for admins, never on a wake, and the apply step also needs the
+admin signed in in the browser. Each change is recorded in the setting-change
+log. **Setup → Bot tools** shows whether they (and the bots' web tools) are on,
+with a one-click **Turn on**.
 
 ## White-labeling = one accent + your logo
 
@@ -124,12 +161,10 @@ Calm redesign (`accent #2B2BE8`, `verify #1A7F37`, `verifyOnDark #3FB950`,
 accent still re-derives every shade, and the next panel Save removes them
 from the file. Any other value you set by hand is kept.
 
-### Settings > Branding panel
+### Settings → Branding panel
 
-Sign in as an admin and open the Branding panel (exported from
-`app/client/src/components/settings/BrandingPanel.tsx`; mounted at
-`/dev/branding` for now — the settings-reorg work wires it into real
-navigation). It shows a live preview as you edit, a **Reset to default**
+Sign in as an admin and open **Settings → Branding** (`/settings/branding`;
+`app/client/src/components/settings/BrandingPanel.tsx`). It shows a live preview as you edit, a **Reset to default**
 button, and disables any field that's locked by an environment variable
 (labeled "env-locked"). Saving writes `config/branding.json` through
 `POST /api/branding` and applies the new tokens to the whole app immediately
@@ -165,16 +200,11 @@ favicon data URI baked there for the very first paint — that's cosmetic
 (it's replaced the instant React mounts and `/api/branding` resolves) and not
 part of the normal re-branding flow above.
 
-## Have your coding agent set this up
+## Or have a coding agent set this up
 
-Paste this into Claude Code (or any coding agent) with this repo open — also
-available as a copy-paste button in the Branding panel:
-
-> Here is my company website: `<your company website URL>`. Read the brand
-> colors and logo from it and configure Operation Kit branding (env/config
-> file + logo files) per docs/branding.md.
-
-A capable agent will: fetch the site, pick out the primary brand color (and
+The in-app setup bot above is the easy route. If you would rather use a coding
+agent (Claude Code or similar) with this repo open, paste the same prompt from
+the Branding panel and add "per docs/branding.md". A capable agent will: fetch the site, pick out the primary brand color (and
 a sensible hover/pressed shade), grab the logo/favicon assets, and either set
 `OK_BRAND_*` env vars or write `config/branding.json`, plus drop the logo
 files via the Branding panel's upload endpoints (`POST

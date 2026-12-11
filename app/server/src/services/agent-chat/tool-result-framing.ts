@@ -30,6 +30,8 @@ export function toolResultSource(fnName: string, isMcp: boolean): string | null 
   if (isMcp) return 'mcp'
   if (TRUSTED_TOOL_RESULTS.has(fnName)) return null
   if (fnName === 'web_search' || fnName === 'web_fetch') return 'web'
+  // obj 902599: a branding preview carries a name, colours and URLs read off a public website.
+  if (fnName === 'branding_from_website') return 'web'
   if (fnName.startsWith('email_')) return 'email'
   if (fnName.startsWith('calendar_')) return 'calendar'
   if (fnName === 'secret_http') return 'third-party-api'

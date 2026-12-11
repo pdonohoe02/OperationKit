@@ -157,7 +157,19 @@ STARTER_PACKS="knowledge-import"
 # in your own terminal (install.sh offers it at the end of an interactive run).
 BACKUP_TARGET=""
 BACKUP_TIME="03:30"
-BACKUP_KEEP_LOCAL="7"
+BACKUP_KEEP_LOCAL="4"
+# Every update first saves a rollback point, INSTALL_DIR/backups/pre-update-<time>/.
+# The newest BACKUP_KEEP_PRE_UPDATE finished ones stay (1 or more; the one an
+# update just took and the newest finished one are never removed).
+BACKUP_KEEP_PRE_UPDATE="2"
+# A restore (and a deploy that rolls itself back) moves the current data aside to
+# INSTALL_DIR/backups/pre-restore-<time>/. The newest BACKUP_KEEP_PRE_RESTORE stay,
+# plus any younger than 7 days; older ones are removed by the next backup run.
+BACKUP_KEEP_PRE_RESTORE="2"
+# Free disk space, in GB, an update must have on top of its own backup before it
+# starts (new images are built beside the old ones). With less, update.sh stops
+# before changing anything and says how much is free and how much is needed.
+DEPLOY_MIN_FREE_GB="10"
 # How many off-server copies restic keeps (BACKUP_TARGET only): one per day for
 # the last BACKUP_KEEP_DAILY days, one per week for BACKUP_KEEP_WEEKLY weeks, one
 # per month for BACKUP_KEEP_MONTHLY months. About 17 snapshots with the defaults.
@@ -195,9 +207,48 @@ SESSION_ISOLATION="docker"
 # the exact script this checkout ships, with this install's own paths.
 HOST_RUNNER="off"
 
+# The delivery loop's host deploy watcher (obj 902638): a root systemd unit
+# (ok-loop-deploy.path / .timer / .service) that lets the delivery loop deploy its
+# own merged pull requests WITHOUT the host runner above. The app only drops one
+# small request file in its data folder; the watcher checks it and runs the normal
+# update (backup, health checks, automatic rollback). It never edits this file.
+# It does nothing until the delivery loop is switched on in the app (Settings ->
+# Full Auto -> Delivery loop). "off" = install.sh / update.sh remove the units.
+LOOP_DEPLOY_WATCHER="on"
+# The bare git store the loop fast-forwards and update.sh pulls from.
+LOOP_DEPLOY_BARE_STORE="/opt/operationkit-private.git"
+
+# Host disk cleanup (obj 902830): an hourly root timer (ok-disk-cleanup.timer,
+# install/disk-cleanup.sh) that keeps the disk from filling up. It removes only
+# known folders: backups beyond BACKUP_KEEP_PRE_UPDATE / BACKUP_KEEP_LOCAL /
+# BACKUP_KEEP_PRE_RESTORE above (the same rules backup.sh uses; never the newest
+# backup), sandbox scratch (and broken worktree folders) of cards done or
+# cancelled for a day (git worktrees are the app's worktree reaper's),
+# *.stale-* worktree copies older than 7 days, docker build cache + dangling
+# images (after every deploy, or when the disk is over DISK_CLEAN_PCT), and caps
+# the system journal at 500M. It never touches the database, home / vault data,
+# this file or secrets. Before a deploy over DISK_CLEAN_PCT it cleans first; a
+# deploy is refused only while the disk stays at DISK_DEPLOY_BLOCK_PCT or more.
+# "off" = install.sh / update.sh remove the timer and nothing is deleted.
+DISK_CLEANUP="on"
+DISK_CLEAN_PCT="85"
+DISK_DEPLOY_BLOCK_PCT="95"
+
 # Size of each sandbox's in-memory /tmp. Leave at "2g": the old 256m filled up
 # when an AI review cloned a large repo. It only uses RAM for what is written.
 JAIL_TMP_SIZE="2g"
+
+# Memory cap for each sandbox (obj 902605). Leave empty for the default: about
+# half of this server's RAM, never under 4g (16 GB server -> 8g). A sandbox that
+# goes over is stopped and its card says "Stopped: ran out of memory (cap 8g)",
+# instead of one card starving the whole server. Set a docker size to override
+# ("12g", "6144m", at least 512m), or "unlimited" for the old no-cap behaviour.
+# No extra swap is given on top of the cap. The in-memory /tmp above counts
+# against it.
+JAIL_MEMORY=""
+
+# Most processes one sandbox may run at once. Empty = 4096. "unlimited" = off.
+JAIL_PIDS_LIMIT=""
 
 # Put Claude's scratch files on disk (the sandbox's own home folder) instead of
 # the in-memory /tmp. Leave empty for off; "on" to enable.
@@ -244,3 +295,16 @@ BROWSER_ALLOW_LOOPBACK="on"
 # container. Do not turn it off. If the browser will not start, fix the host
 # (the installer's checks tell you how) rather than switching this off.
 BROWSER_SANDBOX="on"
+
+# Let chat bots' browser (screenshots) open any PUBLIC web page ("on", the
+# default), the same reach their web_fetch tool already has. Private addresses,
+# localhost and cloud metadata are refused either way. "off" limits it to this
+# install's own site and BROWSER_ALLOWED_ORIGINS. AI reviews are not affected.
+BROWSER_BOTS_PUBLIC_WEB="on"
+
+# The browser's resource cap (its own container, ok-card-browser). One heavy page
+# cannot starve the app or the AI workers. Raise it if many reviews and bots use
+# the browser at once on a big server. Saved browser logins live in the app's
+# data folder (card-browser/review and card-browser/chat), which updates never touch.
+BROWSER_MEMORY="4g"
+BROWSER_CPUS="2"

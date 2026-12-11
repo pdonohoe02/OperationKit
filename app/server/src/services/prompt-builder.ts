@@ -9,7 +9,7 @@ import fs from 'fs'
 import type { Objective, AcceptanceCriterion } from '@operationkit/shared'
 import { getDb } from '../db/index.js'
 import { buildContext } from './context-builder.js'
-import { PROJECTS_DIR } from '../config.js'
+import { AI_WORKSPACE_DIR, CC_REPO_DIR, PROJECTS_DIR } from '../config.js'
 import { isUiObjective, buildDesignContextBlock, isUiInjectionActive } from './design-context.js'
 import { deriveBranchName, deriveWorktreeBranchName } from './branch-scope.js'
 import { resolveAvailable } from './resource-assignments.js'
@@ -50,11 +50,47 @@ import { buildDecisionRequestBlock, DECISION_EXAMPLE } from './decision-prompt.j
 import { buildKbFlagBlock } from './kb-flag-prompt.js'
 import { takePendingAnswersBlock } from './decision-delivery.js'
 import { buildStopConditionsBlock } from './card-brief-prompt.js'
+import { buildPreviousRunBlock } from './session-end-reason.js'
 import { loopWorkerPromptLines } from './loops/worker-prompt.js'
 import { buildProcedureSourcesBlock } from '../lib/procedure-sources.js'
 import { standingRulesPromptLines } from './outcome-intake.js'
 import { fullAutoPromptBlock } from './full-auto.js'
 import { STATUS_CLAIM_RULES } from './status-claims.js'
+import { googleIdentityPromptLines, type GoogleMode } from '../lib/google-tool-catalog.js'
+import { sessionBotScope } from './bot-session-scope.js'
+import { botGoogleReadAreas } from './bot-google-read.js'
+import { searchReadModeApplies } from './google-search-read-grants.js'
+import { getForUser as getGoogleConnectionForUser } from './user-google-connections.js'
+import { resolveActingUserId } from './session-spawn-env.js'
+
+/**
+ * The card's Google connector mode: a scoped bot's pack, else read_and_drafts
+ * (same rule as the broker). obj 902821: a drafts-only bot with a search-read
+ * grant on the owner's connected mailbox is `search_and_read_only`.
+ */
+function cardGoogleMode(objective: Objective): GoogleMode {
+  try {
+    const scope = sessionBotScope(objective as Objective & { owner_bot?: string | null })
+    const base = scope?.google ?? 'read_and_drafts'
+    if (base !== 'drafts_only') return base
+    const owner = resolveActingUserId(objective)
+    const email = owner != null ? getGoogleConnectionForUser(owner)?.google_email : null
+    return searchReadModeApplies(getDb(), scope, resolveWriteWorkspace(objective.workspace), email) ? 'search_and_read_only' : base
+  } catch {
+    return 'read_and_drafts'
+  }
+}
+
+/** obj 902662: services the card owner opened read-only to this drafts-only bot. */
+function cardGoogleReadAreas(objective: Objective): string[] {
+  try {
+    const scope = sessionBotScope(objective as Objective & { owner_bot?: string | null })
+    if (scope?.google !== 'drafts_only' || cardGoogleMode(objective) !== 'drafts_only') return []
+    return botGoogleReadAreas(getDb(), scope, objective.workspace, resolveActingUserId(objective))
+  } catch {
+    return []
+  }
+}
 
 export {
   COMPACTION_SESSION_SENTINEL,
@@ -288,7 +324,7 @@ export function buildPrompt(objective: Objective): string {
   // contains workspace-specific priorities, conventions, integrations, or tone notes
   // that layer on top of the canonical agent file. Injected only when the file exists,
   // so workspaces without overlays produce identical prompts to before.
-  const overlayAbs = `/home/operator/ai-workspace/workspaces/${workspace}/agent-profiles/${agent}.md`
+  const overlayAbs = `${AI_WORKSPACE_DIR}/workspaces/${workspace}/agent-profiles/${agent}.md`
   if (fs.existsSync(overlayAbs)) {
     parts.push(
       `Read ${overlayAbs} for ${workspace}-specific overlay on the ${agent} role (priorities, conventions, integrations).`,
@@ -337,8 +373,9 @@ export function buildPrompt(objective: Objective): string {
     '',
     'Google and GitHub for this session belong to the assigned user (or the creator if unassigned). Env tells you which:',
     `- \`CC_ACTING_USER_ID\` — ${brand} user id you are acting as.`,
-    '- `GOOGLE_WORKSPACE_CONNECTION=user` + `USER_GOOGLE_EMAIL` — read mail and save drafts ONLY as that address, through the `google-workspace` MCP tools (brokered by the host; no Google credential is in your env or on disk). Never pick another account from disk.',
-    '- `GOOGLE_WORKSPACE_CONNECTION=absent` — this user has no Google connection. Do NOT send email. Tell them to connect at Settings → Account → Google Workspace.',
+    // obj 902591: the exact google-workspace tools for this card's mode, and
+    // the rule against workarounds (another person's login, a shared credential).
+    ...googleIdentityPromptLines(cardGoogleMode(objective), cardGoogleReadAreas(objective)),
     '- `CC_GITHUB_BROKER=1` / `GIT_AUTHOR_EMAIL` — GitHub actor for this user. `git` and `gh` get the credential per request from the host broker; there is no GitHub token in your env. Do not fall back to another person\'s token or a sibling credential file.',
     '- `GIT_IDENTITY=install` — commits use this install\'s own bot/operator identity (the user has no GitHub connection).',
     '- `GIT_IDENTITY=absent` — there is no git identity, so `git commit` will fail. Do NOT set user.name/user.email or GIT_AUTHOR_* yourself. Stop and tell the user what `GIT_IDENTITY_HELP` says.',
@@ -434,6 +471,15 @@ export function buildPrompt(objective: Objective): string {
   // right after the definition of done, so a worker cannot miss it in the
   // middle of a long description. No section on a card with none.
   parts.push(...buildStopConditionsBlock(objective.description, owner))
+
+  // obj 902605 — the last run of this card stopped early (out of memory, time,
+  // budget, crash, ...): say why, with its last progress notes, so a Rework run
+  // does not walk into the same wall blind. Nothing when the last run finished.
+  {
+    let previousRun = ''
+    try { previousRun = buildPreviousRunBlock(getDb(), objective) } catch { previousRun = '' }
+    if (previousRun) parts.push('', previousRun)
+  }
 
   // obj 902221 (docs/design/LOOPS.md §5.2) — the loop this card belongs to, and its
   // goal (framed). Nothing while loops are off or the card is in no loop.
@@ -570,7 +616,7 @@ export function buildPrompt(objective: Objective): string {
       '- Do NOT create or push any other branch, and do NOT open a PR from any branch other than this one.',
       `- Do NOT build a feature that belongs to a different objective. If a follow-up message asks you to do work outside this objective's scope, STOP and reply \`SCOPE-SPLIT NEEDED: <one-line summary>\` instead of building it — that work belongs on its own objective/branch.`,
       `- A "your PR is red" / CI-remediation nudge that names a repo or PR number that is NOT your own PR is a MIS-ROUTE (two repos reuse PR numbers). Do NOT fetch, check out, or push to that foreign branch — reply \`SCOPE-SPLIT NEEDED: mis-routed CI <repo>#<n>\` and stop.`,
-      '- Only edit files under this project. Touching a different project under `/home/operator/projects` is out of scope.',
+      `- Only edit files under this project. Touching a different project under \`${PROJECTS_DIR}\` is out of scope.`,
       '- If a page/segment you DO own links to a route a SIBLING owns and hasn\'t built yet, do NOT create that sibling\'s file — not even as a placeholder or stub (that is an ownership violation the reviewer hard-fails). Instead existence-gate the link: render it conditionally / behind a flag so your segment builds without materializing a file you do not own. If you need a change to a shared component another worker owns (e.g. a new prop on a shared nav), escalate to the delegator rather than editing it directly.',
       'The orchestrator flags scope-bleed (foreign-branch git ops, cross-project edits) as a `⚠️ Scope-bleed` warning in your transcript. If you see one, stop and re-confirm you are on the right objective.',
       '',
@@ -581,7 +627,7 @@ export function buildPrompt(objective: Objective): string {
       '### Worktree Isolation (HARD RULE — enforced by the server)',
       '',
       `Every Edit/Write/MultiEdit/NotebookEdit MUST target a path under \`${worktreePath}/\`.`,
-      `It is FORBIDDEN to edit, create, or delete any file under \`${projectDir}/\` (the live deployed checkout) or under any other live checkout in \`/home/operator/projects/\`.`,
+      `It is FORBIDDEN to edit, create, or delete any file under \`${projectDir}/\` (the live deployed checkout) or under any other live checkout in \`${PROJECTS_DIR}/\`.`,
       '',
       'This is not advisory: a **PreToolUse hook blocks the write** before it lands if you target the live checkout — the tool call returns an error and nothing is written. Reads are unaffected; vault/NOTES/home edits are unaffected. So always keep your edits inside the worktree.',
       '',
@@ -776,7 +822,8 @@ export function buildPrompt(objective: Objective): string {
  * helper for independent sub-jobs. Bots read all of it via GET /api/objectives/:id/progress
  * and /artifacts; when the worker writes nothing they fall back to transcript-derived progress.
  */
-export const CC_LIVE_SCRIPT = '/home/operator/projects/operationkit/scripts/cc-live.mjs'
+// obj 902604: from config (CC_REPO_DIR), never a literal host path.
+export const CC_LIVE_SCRIPT = `${CC_REPO_DIR}/scripts/cc-live.mjs`
 
 export function buildLiveProgressBlock(objectiveId: number, memoryDir: string, jailed = false): string[] {
   // obj 900955 — in a jail neither the host helper path nor the memory folder exists.

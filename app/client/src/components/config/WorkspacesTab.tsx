@@ -49,6 +49,7 @@ export function WorkspacesTab() {
   const [repoBusy, setRepoBusy] = useState<string | null>(null)
   const [repoError, setRepoError] = useState<Record<string, string | null>>({})
   const [wsBusy, setWsBusy] = useState<string | null>(null)
+  const [repoPathsFixing, setRepoPathsFixing] = useState<string | null>(null)
   const { confirm, confirmDialog } = useConfirm()
 
   const loadAdminRecords = useCallback(async () => {
@@ -104,6 +105,23 @@ export function WorkspacesTab() {
       setContextContent(prev => ({ ...prev, [wsKey]: data.content }))
     } catch {}
   }, [contextContent])
+
+  // obj 902580 — a card that could not start links here with ?workspace=<slug>
+  // (#repos): open that workspace so its Repos & projects (and any red path
+  // warning) are on screen.
+  const [linkedWorkspace] = useState<string | null>(() => {
+    try { return new URLSearchParams(window.location.search).get('workspace') } catch { return null }
+  })
+  useEffect(() => {
+    if (!linkedWorkspace || loading || canonicalLoading) return
+    setExpanded(linkedWorkspace)
+    loadRepos(linkedWorkspace)
+    loadKbFolder(linkedWorkspace)
+    const t = setTimeout(() => {
+      document.getElementById(`repos-${linkedWorkspace}`)?.scrollIntoView?.({ block: 'center' })
+    }, 300)
+    return () => clearTimeout(t)
+  }, [linkedWorkspace, loading, canonicalLoading, loadRepos, loadKbFolder])
 
   function toggleExpand(key: string, ws: MergedWorkspace) {
     const next = expanded === key ? null : key
@@ -259,6 +277,44 @@ export function WorkspacesTab() {
     }
   }
 
+  // obj 902580 — "Edit path". The server checks the folder exists and is a git
+  // checkout; its refusal message is shown in the form and nothing is saved.
+  async function saveRepoPath(slug: string, repo: WorkspaceRepo, repoPath: string): Promise<string | null> {
+    try {
+      const updated = await api.patch<WorkspaceRepo>(`/admin/workspaces/${slug}/repos/${repo.id}`, { repo_path: repoPath })
+      setRepos(prev => ({
+        ...prev,
+        [slug]: (prev[slug] || []).map(r => (r.id === repo.id ? { ...r, ...updated, code_health: r.code_health } : r)),
+      }))
+      toast.success(`Saved the folder for ${repo.name}`)
+      return null
+    } catch (e) {
+      return e instanceof Error ? e.message : 'Failed to save the path'
+    }
+  }
+
+  // obj 902580 — "Fix paths": leftover /home/operator/... paths → the install home's matching folder when it exists.
+  async function fixRepoPaths(slug: string) {
+    setRepoPathsFixing(slug)
+    try {
+      const r = await api.post<{ changed: unknown[]; skipped: Array<{ to: string; reason: string }>; repos: WorkspaceRepo[] }>(
+        `/admin/workspaces/${slug}/repos/fix-paths`,
+      )
+      if (Array.isArray(r.repos)) setRepos(prev => ({ ...prev, [slug]: r.repos }))
+      const missing = r.skipped.filter(x => x.reason === 'target_missing')
+      if (r.changed.length > 0) toast.success(`Fixed ${r.changed.length} repo path${r.changed.length === 1 ? '' : 's'}`)
+      if (missing.length > 0) {
+        toast.error(`Not fixed: ${missing.map(x => x.to).join(', ')} does not exist on this server either. Use Edit path.`)
+      } else if (r.changed.length === 0) {
+        toast.info('No leftover paths to fix')
+      }
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : 'Failed to fix paths')
+    } finally {
+      setRepoPathsFixing(null)
+    }
+  }
+
   async function removeRepo(slug: string, repo: WorkspaceRepo) {
     if (!(await confirm({
       title: 'Remove repo?',
@@ -371,6 +427,9 @@ export function WorkspacesTab() {
             onToggleDocs={repo => void toggleDocs(key, repo)}
             onSetCodeHealth={(repo, next) => void setCodeHealth(key, repo, next)}
             onRemoveRepo={repo => void removeRepo(key, repo)}
+            onSaveRepoPath={(repo, p) => saveRepoPath(key, repo, p)}
+            onFixRepoPaths={() => void fixRepoPaths(key)}
+            repoPathsFixing={repoPathsFixing === key}
             onDraftChange={patch => setDraft(key, patch)}
             onAddRepo={e => void addRepo(key, e)}
             onReloadRepos={() => void loadRepos(key)}

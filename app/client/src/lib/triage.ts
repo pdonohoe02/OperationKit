@@ -125,7 +125,9 @@ export async function previewTriage(
 }
 
 export const TRIAGE_VERB: Record<TriageAction, { label: string; past: string; effect: string }> = {
-  approve: { label: 'Approve', past: 'approved', effect: 'moves from Needs You to Done' },
+  // The action KEY stays 'approve' (API, audit rows); the WORDS say what it does.
+  // 'Approve' is kept for approving a proposal or decision only (client issue #9).
+  approve: { label: 'Mark done', past: 'marked done', effect: 'moves from Needs You to Done' },
   dismiss: { label: 'Dismiss', past: 'dismissed', effect: 'moves from Needs You to Cancelled' },
   reassign: { label: 'Reassign', past: 'reassigned', effect: 'gets the new owner and stays where it is' },
 }

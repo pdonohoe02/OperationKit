@@ -34,6 +34,14 @@ interface Recorded {
 let rec: Recorded
 const deps = {
   wake: (_db: Db, w: { loopId: number; kind: 'stuck' | 'idle'; why: string; sourceId: number }) => { rec.wakes.push(w); return true },
+  // obj 902669: the stuck wake goes through the unstick path. Here the owner can always be
+  // woken and its wake stays queued; unstick.test.ts covers refusals, fallback and the person.
+  unstick: {
+    wakeRefusal: () => null,
+    wake: (_db: Db, w: { loopId: number; why: string; sourceId: number }) => { rec.wakes.push({ loopId: w.loopId, kind: 'stuck', why: w.why, sourceId: w.sourceId }); return { ok: true as const, wakeId: rec.wakes.length } },
+    wakeState: () => ({ status: 'pending', error: null }),
+    fallbackBots: () => [],
+  },
   notify: (a: { kind: string; dedup_key: string; url: string; title: string }) => { rec.notes.push(a) },
   resolveAlert: (k: string) => { rec.resolved.push(k) },
   awakeHighAgencyBots: () => rec.awake,
@@ -358,13 +366,20 @@ describe('F7: notify cursor and decision withdrawal errors', () => {
 })
 
 describe('notification types', () => {
-  it('loops:review is on; loops:stuck and loops:handoff are off by default', async () => {
+  it('loops:review, loops:stuck and loops:handoff are all on by default (obj 902818)', async () => {
     const { isNotificationTypeEnabled, NOTIFICATION_TYPES } = await import('../notifier.js')
     expect(isNotificationTypeEnabled('loops:review')).toBe(true)
-    expect(isNotificationTypeEnabled('loops:stuck')).toBe(false)
-    expect(isNotificationTypeEnabled('loops:handoff')).toBe(false)
+    expect(isNotificationTypeEnabled('loops:stuck')).toBe(true)
+    expect(isNotificationTypeEnabled('loops:handoff')).toBe(true)
     for (const k of ['loops:review', 'loops:stuck', 'loops:handoff']) {
       expect(NOTIFICATION_TYPES.find(t => t.key === k)?.reason.length).toBeGreaterThan(10)
     }
+  })
+
+  it('an install may still mute loops:stuck or loops:handoff explicitly', async () => {
+    const { isNotificationTypeEnabled } = await import('../notifier.js')
+    db.prepare("INSERT INTO settings (key, value) VALUES ('notify:loops:stuck', '0')").run()
+    expect(isNotificationTypeEnabled('loops:stuck')).toBe(false)
+    expect(isNotificationTypeEnabled('loops:handoff')).toBe(true)
   })
 })

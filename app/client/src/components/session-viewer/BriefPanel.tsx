@@ -9,6 +9,8 @@ import { Card, Badge, cn } from '../ui'
 import { formatCost, formatDateTime, humanize } from '../../lib/format'
 import { SpendPanel } from './SpendPanel'
 import { parseCardBrief } from '../../../../shared/card-brief'
+import { useState } from 'react'
+import { ARTIFACT_FILE, ArtifactPreview, useHasArtifact } from './ArtifactPreview'
 
 /** Who closed it, in plain words, from the audit actor. */
 function closedBy(by: string | null): string {
@@ -36,9 +38,26 @@ export function BriefPanel({
   // lines buried in the description.
   const brief = parseCardBrief(objective.description)
   const doneWhen = objective.completion_goal?.trim() || ''
+  // obj 902832: the card's ARTIFACT.md can be read here, next to the brief.
+  const artifactKey = `${objective.status}:${objective.updated_at ?? ''}`
+  const hasArtifact = useHasArtifact(objective.id, artifactKey)
+  const [tab, setTab] = useState<'brief' | 'artifact'>('brief')
+  const showArtifact = hasArtifact && tab === 'artifact'
+  const tabClass = (on: boolean) => cn('rounded px-2 py-1 text-xs font-medium', on ? 'bg-surface-3 text-fg-0' : 'text-fg-2 hover:text-fg-0')
   return (
     <div className="border-b border-line bg-surface-2/40">
-      <div className="mx-auto max-w-4xl space-y-3 px-4 py-3">
+      {hasArtifact && (
+        <div role="tablist" aria-label="Brief sections" className="mx-auto flex max-w-4xl gap-1 px-4 pt-3" data-testid="brief-tabs">
+          <button type="button" role="tab" aria-selected={!showArtifact} className={tabClass(!showArtifact)} onClick={() => setTab('brief')} data-testid="brief-tab-brief">Brief</button>
+          <button type="button" role="tab" aria-selected={showArtifact} className={tabClass(showArtifact)} onClick={() => setTab('artifact')} data-testid="brief-tab-artifact">{ARTIFACT_FILE}</button>
+        </div>
+      )}
+      {showArtifact && (
+        <div className="mx-auto max-w-4xl px-4 py-3">
+          <ArtifactPreview objectiveId={objective.id} refreshKey={artifactKey} />
+        </div>
+      )}
+      <div className={cn('mx-auto max-w-4xl space-y-3 px-4 py-3', showArtifact && 'hidden')}>
         {/* Metadata row */}
         <div className="flex flex-wrap items-center gap-1.5">
           {objective.agent_context && (

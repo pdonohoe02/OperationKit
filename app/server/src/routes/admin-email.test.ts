@@ -116,10 +116,11 @@ describe('when email is NOT configured', () => {
     expect(Number(row.must_change_password)).toBe(0)
   })
 
-  it('setup checklist: nothing done yet, in branding → email → models order', async () => {
+  it('setup checklist: nothing done yet, in branding → email → models → tools order; built-in bot tools are on out of the box', async () => {
     const r = await call('GET', '/api/admin/setup-status')
-    expect(r.json.steps.map((s: { id: string }) => s.id)).toEqual(['branding', 'email', 'models'])
-    expect(r.json.steps.map((s: { done: boolean }) => s.done)).toEqual([false, false, false])
+    expect(r.json.steps.map((s: { id: string }) => s.id)).toEqual(['branding', 'email', 'models', 'tools'])
+    // obj 902599: a fresh install's built-in bots ship web page reading, web search and (Dev) the setup tools.
+    expect(r.json.steps.map((s: { done: boolean }) => s.done)).toEqual([false, false, false, true])
   })
 
   it('is admin-only', async () => {
@@ -283,7 +284,7 @@ describe('email sign-in link', () => {
 describe('onboarding checklist', () => {
   it('branding can be accepted as-is; models stays open with no coding account', async () => {
     const r = await call('POST', '/api/admin/setup/branding', { done: true })
-    expect(r.json.steps.map((s: { done: boolean }) => s.done)).toEqual([true, true, false])
+    expect(r.json.steps.map((s: { done: boolean }) => s.done)).toEqual([true, true, false, true])
     expect(r.json.complete).toBe(false)
   })
 
@@ -293,5 +294,23 @@ describe('onboarding checklist', () => {
     expect(r.json.has_credential.smtp).toBe(false)
     const s = await call('GET', '/api/admin/setup-status')
     expect(s.json.steps[1].done).toBe(false)
+  })
+
+  it('Setup → Tools "Turn on" works for an admin and is rate limited', async () => {
+    const { SETUP_TOOLS_ENABLE_LIMIT } = await import('./admin-email.js')
+    const ok = await call('POST', '/api/admin/setup/tools/enable', { slug: 'operation-kit-dev' })
+    expect(ok.status).toBe(200)
+    expect(Array.isArray(ok.json.steps)).toBe(true)
+    const dev = ok.json.tools.bots.find((b: { slug: string }) => b.slug === 'operation-kit-dev')
+    expect(dev).toBeTruthy()
+    expect(dev.web_fetch).toBe(true)
+    for (let i = 1; i < SETUP_TOOLS_ENABLE_LIMIT; i++) {
+      const r = await call('POST', '/api/admin/setup/tools/enable', { slug: 'operation-kit-dev' })
+      expect(r.status).toBe(200)
+    }
+    const limited = await call('POST', '/api/admin/setup/tools/enable', { slug: 'operation-kit-dev' })
+    expect(limited.status).toBe(429)
+    expect(limited.json.code).toBe('rate_limited')
+    expect(limited.headers.get('ratelimit-policy') ?? limited.headers.get('ratelimit')).toBeTruthy()
   })
 })

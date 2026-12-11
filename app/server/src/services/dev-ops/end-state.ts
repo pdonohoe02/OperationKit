@@ -34,7 +34,8 @@ import { buildCommit } from '../../lib/build-info.js'
 import type { ExecFn } from '../ci-green-gate-decide.js'
 import { repoFromPrUrl } from '../ci-green-gate-run.js'
 import { resolveMergeGithubAuth } from '../grant-merge-github-auth.js'
-import { devOpsHostConfig, parseRunnerJson, runOnHost } from './host-exec.js'
+import { devOpsHostConfig, HOST_RUNNER_OFF_WHY, isHostRunnerOffRefusal, parseRunnerJson, runOnHost } from './host-exec.js'
+import { readWatcherHeartbeat, watcherUnavailable } from '../delivery-loop/host-watcher.js'
 
 export const DEFAULT_SYNC_BRANCH = 'sync/from-upstream'
 const REPO_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_.-]{1,100}$/
@@ -79,6 +80,11 @@ export interface EndStateDeps {
   exec?: ExecFn | null
   liveCommit?: () => string | null
   env?: NodeJS.ProcessEnv
+  /**
+   * When false, never fall back to the privileged host runner (`src-info`);
+   * read the host checkout state only from the host deploy watcher's heartbeat.
+   */
+  allowHostRunner?: boolean
 }
 
 export interface EndStateQuery {
@@ -137,15 +143,19 @@ export function endStateRepos(botSlug: string, env: NodeJS.ProcessEnv = process.
 }
 
 /** The host checkout: HEAD, origin repo, origin main head. Never throws. */
-export async function readSourceCheckout(env: NodeJS.ProcessEnv = process.env): Promise<{ ok: true; head: string | null; origin_repo: string | null; origin_main_head: string | null } | { ok: false; error: string }> {
+export async function readSourceCheckout(env: NodeJS.ProcessEnv = process.env): Promise<{ ok: true; head: string | null; origin_repo: string | null; origin_main_head: string | null; update_running: boolean | null } | { ok: false; error: string; host_runner_off?: true }> {
   const hc = devOpsHostConfig(env)
   if (!hc.ok) return { ok: false, error: hc.error }
   try {
     const r = await runOnHost(hc.config.helperImage, ['src-info', hc.config.srcDir, hc.config.configPath], { timeoutMs: 60_000 })
     const j = parseRunnerJson(r.stdout)
+    // obj 902635: the docker proxy refusing the helper (HOST_RUNNER off) is its own, plain reason.
+    if (!j && isHostRunnerOffRefusal(`${r.stderr}\n${r.stdout}`)) return { ok: false, error: HOST_RUNNER_OFF_WHY, host_runner_off: true }
     if (!j || j.ok !== true) return { ok: false, error: String(j?.message ?? (r.stderr || `exit ${r.code}`)).trim().slice(0, 300) }
     const sha = (v: unknown) => (typeof v === 'string' && SHA_RE.test(v.trim()) ? v.trim().toLowerCase() : null)
-    return { ok: true, head: sha(j.head), origin_repo: repoOrNull(typeof j.origin_repo === 'string' ? j.origin_repo : ''), origin_main_head: sha(j.origin_main) }
+    // update_running (obj 902598): an update.sh or ok-update-* unit is running now; absent (older runner) = unknown.
+    const upd = typeof j.update_running === 'boolean' ? j.update_running : null
+    return { ok: true, head: sha(j.head), origin_repo: repoOrNull(typeof j.origin_repo === 'string' ? j.origin_repo : ''), origin_main_head: sha(j.origin_main), update_running: upd }
   } catch (err) {
     return { ok: false, error: (err as Error).message.slice(0, 300) }
   }
@@ -237,9 +247,19 @@ export async function readEndState(q: EndStateQuery, deps: EndStateDeps = {}): P
   const live = (deps.liveCommit ?? buildCommit)()
   const cfg = endStateRepos(q.botSlug, env)
 
-  const src = await readSourceCheckout(env)
-  const source_checkout = src.ok ? { head: src.head, origin_repo: src.origin_repo, origin_main_head: src.origin_main_head } : null
-  if (!src.ok) notes.push(`Host checkout not read: ${src.error}`)
+  const hc = devOpsHostConfig(env)
+  const hb = readWatcherHeartbeat(hc.ok ? hc.config.dataDir : (env.CC_DEV_OPS_DATA_DIR || '/app/data'))
+  let source_checkout: EndState['source_checkout'] = null
+  if (hb.present && hb.fresh) {
+    // Prefer the host deploy watcher's heartbeat (no privileged docker spawn).
+    source_checkout = { head: hb.head, origin_repo: hb.origin_repo ?? null, origin_main_head: null }
+  } else if (deps.allowHostRunner !== false) {
+    const src = await readSourceCheckout(env)
+    if (src.ok) source_checkout = { head: src.head, origin_repo: src.origin_repo, origin_main_head: src.origin_main_head }
+    else notes.push(`Host checkout not read: ${src.error}`)
+  } else {
+    notes.push(`Host checkout not read: ${watcherUnavailable(hb)?.why ?? 'host deploy watcher unavailable'}`)
+  }
 
   const publicRepo = cfg.publicRepo ?? source_checkout?.origin_repo ?? null
   if (!publicRepo) notes.push('The repo this server updates from is not known (the host checkout was not read and dev_ops_public_repo is not set).')

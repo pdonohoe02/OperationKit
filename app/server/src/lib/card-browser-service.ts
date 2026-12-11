@@ -77,20 +77,17 @@ type FetchLike = (input: string, init?: RequestInit) => Promise<Response>
 interface McpContent { type: string; text?: string; data?: string }
 interface McpToolResult { content?: McpContent[]; isError?: boolean }
 
-/**
- * One isolated browser context in the card-browser container: resize →
- * navigate → (wait) → screenshot → close. Every call is its own MCP session,
- * so nothing (cookies, storage, history) carries over between screenshots.
- */
-export async function remoteCardBrowserScreenshot(
-  endpoint: string,
-  pageUrl: string,
-  opts: { widthPx: number; heightPx: number; waitMs: number; timeoutMs: number },
-  fetchImpl: FetchLike = fetch,
-): Promise<RemoteScreenshot> {
+/** One MCP session against a card-browser endpoint (each is its own isolated browser context). */
+interface CardBrowserMcpSession {
+  call: (name: string, args: Record<string, unknown>) => Promise<McpToolResult>
+  close: (closeBrowser?: boolean) => Promise<void>
+}
+
+const textOf = (r: McpToolResult) => (r.content ?? []).filter((c) => c.type === 'text').map((c) => c.text ?? '').join('\n')
+
+async function openCardBrowserSession(endpoint: string, deadline: number, clientName: string, fetchImpl: FetchLike): Promise<CardBrowserMcpSession> {
   let sessionId: string | null = null
   let nextId = 1
-  const deadline = Date.now() + Math.max(5_000, opts.timeoutMs + opts.waitMs + 15_000)
 
   const rpc = async (method: string, params?: unknown, notify = false): Promise<unknown> => {
     const id = notify ? undefined : nextId++
@@ -127,31 +124,109 @@ export async function remoteCardBrowserScreenshot(
   }
   const call = async (name: string, args: Record<string, unknown>): Promise<McpToolResult> =>
     (await rpc('tools/call', { name, arguments: args })) as McpToolResult
-  const textOf = (r: McpToolResult) => (r.content ?? []).filter((c) => c.type === 'text').map((c) => c.text ?? '').join('\n')
-
+  const close = async (closeBrowser = true) => {
+    if (!sessionId) return
+    if (closeBrowser) { try { await call('browser_close', {}) } catch { /* best effort */ } }
+    try {
+      await fetchImpl(endpoint, { method: 'DELETE', headers: { 'mcp-session-id': sessionId }, signal: AbortSignal.timeout(5_000) })
+    } catch { /* best effort: the server reaps idle sessions */ }
+  }
   try {
-    await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'command-center-chat-browser', version: '1' } })
+    await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: clientName, version: '1' } })
     await rpc('notifications/initialized', undefined, true)
-    await call('browser_resize', { width: opts.widthPx, height: opts.heightPx })
-    const nav = await call('browser_navigate', { url: pageUrl })
-    const text = textOf(nav)
-    const status = /HTTP status:\s*(\d{3})/.exec(text)
-    if (nav.isError || (status && status[1] === '403') || /ERR_TUNNEL_CONNECTION_FAILED|ERR_BLOCKED_BY_CLIENT|card-browser egress guard/.test(text)) {
-      throw new CardBrowserRefusedError(`the card browser refused or could not open ${pageUrl}: ${text.replace(/\s+/g, ' ').slice(0, 300)}`)
-    }
+  } catch (err) {
+    await close()
+    throw err
+  }
+  return { call, close }
+}
+
+/** Navigate; throw CardBrowserRefusedError when the guard or origin list refused the page. */
+async function navigateOrRefuse(s: CardBrowserMcpSession, pageUrl: string): Promise<string> {
+  const nav = await s.call('browser_navigate', { url: pageUrl })
+  const text = textOf(nav)
+  const status = /HTTP status:\s*(\d{3})/.exec(text)
+  if (nav.isError || (status && status[1] === '403') || /ERR_TUNNEL_CONNECTION_FAILED|ERR_BLOCKED_BY_CLIENT|card-browser egress guard/.test(text)) {
+    throw new CardBrowserRefusedError(`the card browser refused or could not open ${pageUrl}: ${text.replace(/\s+/g, ' ').slice(0, 300)}`)
+  }
+  return text
+}
+
+/**
+ * One isolated browser context in the card-browser container: resize →
+ * navigate → (wait) → screenshot → close. Every call is its own MCP session,
+ * so nothing (cookies, storage, history) carries over between screenshots.
+ */
+export async function remoteCardBrowserScreenshot(
+  endpoint: string,
+  pageUrl: string,
+  opts: { widthPx: number; heightPx: number; waitMs: number; timeoutMs: number },
+  fetchImpl: FetchLike = fetch,
+): Promise<RemoteScreenshot> {
+  const deadline = Date.now() + Math.max(5_000, opts.timeoutMs + opts.waitMs + 15_000)
+  const s = await openCardBrowserSession(endpoint, deadline, 'command-center-chat-browser', fetchImpl)
+  try {
+    await s.call('browser_resize', { width: opts.widthPx, height: opts.heightPx })
+    const text = await navigateOrRefuse(s, pageUrl)
     const finalUrl = /Page URL:\s*(\S+)/.exec(text)?.[1] ?? pageUrl
-    if (opts.waitMs > 0) await call('browser_wait_for', { time: Math.min(30, opts.waitMs / 1000) })
-    const shot = await call('browser_take_screenshot', { type: 'png' })
+    if (opts.waitMs > 0) await s.call('browser_wait_for', { time: Math.min(30, opts.waitMs / 1000) })
+    const shot = await s.call('browser_take_screenshot', { type: 'png' })
     const img = (shot.content ?? []).find((c) => c.type === 'image' && typeof c.data === 'string')
     if (shot.isError || !img?.data) throw new Error(`the card browser returned no screenshot: ${textOf(shot).slice(0, 200)}`)
     const bytes = Buffer.from(img.data, 'base64').length
     return { finalUrl, pngBase64: img.data, widthPx: opts.widthPx, heightPx: opts.heightPx, bytes }
   } finally {
-    if (sessionId) {
-      try { await call('browser_close', {}) } catch { /* best effort */ }
-      try {
-        await fetchImpl(endpoint, { method: 'DELETE', headers: { 'mcp-session-id': sessionId }, signal: AbortSignal.timeout(5_000) })
-      } catch { /* best effort: the server reaps idle sessions */ }
-    }
+    await s.close()
   }
+}
+
+/** Read `document.title` from a browser_evaluate reply ("### Result\n\"…\"" in 0.0.85). */
+export function titleFromEvaluate(text: string): string | null {
+  const m = /### Result\s*\n([^\n]*)/.exec(text)
+  const raw = (m ? m[1] : text).trim()
+  if (!raw) return null
+  try {
+    const v = JSON.parse(raw)
+    return typeof v === 'string' ? v : null
+  } catch {
+    return null
+  }
+}
+
+export interface RemotePageTitle { finalUrl: string; title: string }
+
+/**
+ * The real smoke test (obj 902618): open a page in one isolated context of the
+ * card-browser container and read its title. Proves the whole path a bot or a
+ * reviewer uses: MCP endpoint → Playwright → sandboxed Chromium → egress guard.
+ */
+export async function remoteCardBrowserPageTitle(
+  endpoint: string,
+  pageUrl: string,
+  opts: { timeoutMs: number },
+  fetchImpl: FetchLike = fetch,
+): Promise<RemotePageTitle> {
+  const deadline = Date.now() + Math.max(5_000, opts.timeoutMs)
+  const s = await openCardBrowserSession(endpoint, deadline, 'command-center-browser-smoke', fetchImpl)
+  try {
+    const text = await navigateOrRefuse(s, pageUrl)
+    const finalUrl = /Page URL:\s*(\S+)/.exec(text)?.[1] ?? pageUrl
+    let title = /Page Title:\s*([^\n]*)/.exec(text)?.[1]?.trim() ?? ''
+    if (!title) {
+      const ev = await s.call('browser_evaluate', { function: '() => document.title' })
+      if (!ev.isError) title = titleFromEvaluate(textOf(ev)) ?? ''
+    }
+    return { finalUrl, title }
+  } finally {
+    await s.close()
+  }
+}
+
+/**
+ * Is the endpoint up? An MCP handshake only: no browser is launched. Used for
+ * the Settings "running / not running" line; the smoke test above is the real check.
+ */
+export async function pingCardBrowser(endpoint: string, timeoutMs: number, fetchImpl: FetchLike = fetch): Promise<void> {
+  const s = await openCardBrowserSession(endpoint, Date.now() + timeoutMs, 'command-center-browser-ping', fetchImpl)
+  await s.close(false)
 }

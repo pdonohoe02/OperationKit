@@ -41,6 +41,13 @@ export interface ConnectorStatus {
   checked_at: string | null
   /** Plain-language problem when state is 'error'. */
   error: string | null
+  /**
+   * Connected, but the grant is missing something agents need (obj 902591:
+   * Google Forms on a grant made before Forms existed). The card shows the
+   * reason and a button that runs the connector's own sign-in again. Absent =
+   * nothing to add.
+   */
+  reconnect?: { label: string; reason: string } | null
 }
 
 /**
@@ -57,6 +64,14 @@ export interface ConnectorAccess {
    * person's outside accounts to whoever did the routing.
    */
   allow_delegated?: boolean
+}
+
+/** One bot a "Who can use it" rule does not reach. Names and a reason only. */
+export interface ConnectorAccessException {
+  slug: string
+  name: string
+  /** `bot_scope`: not on the bot's own connector list. `no_grant`: the rule must name this bot. */
+  reason: 'bot_scope' | 'no_grant'
 }
 
 /** One withheld credential, for the admin audit view. Never carries a value. */
@@ -127,6 +142,13 @@ export interface ConnectorSummary {
   can_check: boolean
   status: ConnectorStatus
   access: ConnectorAccess
+  /**
+   * Bots the saved rule does NOT reach although it reads as if it did (obj
+   * 902823): a bot with its own connector list that leaves this connector out,
+   * or one that must be named while the rule says All agents. Optional for
+   * older servers; absent or empty = the rule means what it says.
+   */
+  access_exceptions?: ConnectorAccessException[]
   auth_path: ConnectorAuthPath | null
   /** Set only for `auth_path === 'oauth_guided'` connectors. */
   oauth_setup: ConnectorOAuthSetup | null

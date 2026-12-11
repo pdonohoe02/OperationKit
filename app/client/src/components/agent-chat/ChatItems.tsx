@@ -1,12 +1,16 @@
 import { useState } from 'react'
 import { DecisionPointer, LoopStartedLine, loopStartedOf } from './ChatPointers'
-import { ChatOutcomeProposal } from './OutcomeProposal'
-import { AlarmClock, ArrowRight, BookOpen, CalendarDays, Clock, Download, LayoutGrid, Mail, X, type LucideIcon } from 'lucide-react'
+import { ChatOutcomeProposal, ProposalRevisedSignal } from './OutcomeProposal'
+import { ChatBrandingProposal } from './BrandingProposal'
+import { ChatSecretRequestCard } from './ChatSecretRequest'
+import { AlarmClock, ArrowRight, BookOpen, CalendarDays, Clock, Download, FileText, KeyRound, LayoutGrid, Mail, X, type LucideIcon } from 'lucide-react'
 import { Badge, Button, Modal, cn } from '../ui'
 import { StatusDot } from '../design/primitives'
 import { renderMarkdown } from '../../lib/markdown'
 import {
   COLOUR_CLASSES,
+  documentBadgeLabel,
+  isImageMediaType,
   type ChatAgentInfo,
   type ChatCard,
   type ChatDraft,
@@ -16,6 +20,7 @@ import {
   type EmailDraftPayload,
   type EventDraftPayload,
 } from './types'
+import { humanSize } from './attachments'
 import { CardNumber } from '../CardNumber'
 
 /* Pieces of ONE bot conversation (obj 719987): avatar, bubbles, the inline
@@ -60,27 +65,58 @@ export function time(iso: string): string {
 }
 
 /**
- * Thumbnails for a message's attached images (obj 901028), shared by both the
- * person's and the bot's bubbles. Click a thumbnail to open it full size in a
- * lightbox with a download link and its alt text as a caption.
+ * Thumbnails and document chips for a message's attachments (obj 901028 / obj 902815),
+ * shared by both the person's and the bot's bubbles. Click an image thumbnail to open
+ * it full size in a lightbox; click a document chip to download it.
  */
 export function ChatImageGallery({ images, className }: { images: ChatImage[]; className?: string }) {
   const [openId, setOpenId] = useState<number | null>(null)
   if (images.length === 0) return null
-  const open = images.find(img => img.id === openId) ?? null
+  const imageItems = images.filter(img => isImageMediaType(img.media_type))
+  const docItems = images.filter(img => !isImageMediaType(img.media_type))
+  const open = imageItems.find(img => img.id === openId) ?? null
   return (
     <>
-      <div className={cn('flex flex-wrap gap-1.5', className)}>
-        {images.map(img => (
-          <button
-            key={img.id}
-            type="button"
-            onClick={() => setOpenId(img.id)}
-            className="block overflow-hidden rounded-md border border-line-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
-          >
-            <img src={img.url} alt={img.alt_text || img.name} className="max-h-48 object-contain" />
-          </button>
-        ))}
+      <div className={cn('flex flex-col gap-1.5', className)}>
+        {imageItems.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {imageItems.map(img => (
+              <button
+                key={img.id}
+                type="button"
+                onClick={() => setOpenId(img.id)}
+                className="block overflow-hidden rounded-md border border-line-soft focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+              >
+                <img src={img.url} alt={img.alt_text || img.name} className="max-h-48 object-contain" />
+              </button>
+            ))}
+          </div>
+        )}
+        {docItems.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {docItems.map(doc => (
+              <a
+                key={doc.id}
+                href={doc.url}
+                download={doc.name}
+                data-testid="chat-document-attachment"
+                title={`Download ${doc.name} (${humanSize(doc.size)})`}
+                className="inline-flex min-h-[36px] max-w-full items-center gap-2 rounded-md border border-line bg-surface-1 px-2.5 py-1 text-xs text-fg-0 transition-colors duration-fast hover:border-line-strong hover:bg-surface-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50"
+              >
+                <span
+                  aria-hidden="true"
+                  className="inline-flex shrink-0 items-center gap-1 rounded bg-surface-2 px-1.5 py-0.5 text-xs font-semibold uppercase tracking-eyebrow text-fg-2"
+                >
+                  <FileText className="h-3 w-3" />
+                  {documentBadgeLabel(doc.media_type, doc.name)}
+                </span>
+                <span className="max-w-[200px] truncate font-medium">{doc.name}</span>
+                <span className="shrink-0 text-fg-3">{humanSize(doc.size)}</span>
+                <Download aria-hidden="true" className="h-3.5 w-3.5 shrink-0 text-fg-3" />
+              </a>
+            ))}
+          </div>
+        )}
       </div>
       <Modal open={open !== null} onClose={() => setOpenId(null)} size="lg" labelledBy="chat-image-lightbox-title">
         {open && (
@@ -133,7 +169,7 @@ export function UserBubble({
   held,
   onRemove,
 }: {
-  m: Pick<ChatMessage, 'content' | 'images' | 'created_at'>
+  m: Pick<ChatMessage, 'content' | 'images' | 'created_at'> & { meta?: ChatMessage['meta'] }
   queued?: boolean
   sending?: boolean
   /** obj 901488: queued when the person pressed Stop — it waits for them, not for the bot. */
@@ -152,6 +188,10 @@ export function UserBubble({
           waiting ? 'border border-dashed border-line-strong bg-canvas text-secondary' : 'bg-inset text-primary',
         )}
       >
+        {/* obj 902671: this message was addressed to a proposed breakdown above. */}
+        {typeof m.meta?.proposal_reply_id === 'number' && (
+          <p className="mb-1 text-xs font-medium text-fg-2" data-testid="proposal-reply-label">Reply to proposed work</p>
+        )}
         {images.length > 0 && <ChatImageGallery images={images} className="mb-2" />}
         {m.content && <p className="whitespace-pre-wrap break-words">{m.content}</p>}
         {waiting ? (
@@ -180,27 +220,13 @@ export function UserBubble({
 }
 
 /** A small "Open thread" link to a bot-to-bot conversation (obj 900859). */
-export function BotThreadLink({ id, onOpen, className }: { id: number; onOpen: (id: number) => void; className?: string }) {
-  return (
-    <button
-      type="button"
-      onClick={() => onOpen(id)}
-      className={cn('text-xs text-accent-hover underline-offset-2 hover:text-accent hover:underline focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent/50', className)}
-    >
-      Open agent thread #{id}
-    </button>
-  )
-}
-
 export function AssistantBubble({
   m,
   agent,
-  onOpenBotThread,
   onContinue,
 }: {
   m: ChatMessage
   agent: ChatAgentInfo
-  onOpenBotThread?: (id: number) => void
   /** obj 901488: set on the newest step-limit answer while nothing was sent after it — resumes from where it stopped. */
   onContinue?: () => void
 }) {
@@ -213,7 +239,6 @@ export function AssistantBubble({
   // A line the server relayed from a bot-to-bot thread (obj 900859): no model
   // answered it in THIS chat, so say where it came from instead of "Answered by".
   const relayed = m.meta?.kind === 'bot_reply' || m.meta?.kind === 'bot_message_failed'
-  const threadId = m.meta?.bot_conversation_id
   const images = m.images ?? []
   return (
     <div className="flex items-start gap-3">
@@ -235,12 +260,6 @@ export function AssistantBubble({
             </>
           )}
           <span>· {time(m.created_at)}</span>
-          {relayed && threadId && onOpenBotThread && (
-            <>
-              <span>·</span>
-              <BotThreadLink id={threadId} onOpen={onOpenBotThread} />
-            </>
-          )}
         </p>
         {(stepLimit || turnLimit) && (
           <p className="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 px-1 text-xs text-fg-2" data-testid="step-limit-note">
@@ -285,6 +304,15 @@ export function ErrorLine({ m }: { m: ChatMessage }) {
       </p>
     )
   }
+  // obj 902825: another connected provider read the attached images for this
+  // bot's provider. Not a failure: one small, quiet line.
+  if (m.meta?.kind === 'images_read') {
+    return (
+      <p className="mx-auto max-w-[90%] text-center text-xs text-fg-2" data-testid="images-read-line">
+        {m.content}
+      </p>
+    )
+  }
   return (
     <div role="alert" className="mx-auto max-w-[90%] rounded-md border border-danger/30 bg-danger/10 px-3 py-2 text-sm text-fg-0">
       <span className="font-medium text-danger">Couldn't answer. </span>
@@ -298,15 +326,19 @@ const TOOL_ICON: Record<string, LucideIcon> = {
   calendar: CalendarDays,
   board: LayoutGrid,
   knowledge: BookOpen,
+  secret: KeyRound,
 }
 
 function toolFamily(name: string | null): keyof typeof TOOL_ICON {
   if (!name) return 'knowledge'
+  if (name === 'request_secret') return 'secret'
   if (name.startsWith('email')) return 'email'
   if (name.startsWith('calendar')) return 'calendar'
   if (name.endsWith('objective') || name.endsWith('objectives')) return 'board'
   return 'knowledge'
 }
+
+const SECRET_RESULT_KINDS = new Set(['secret_saved', 'secret_cancelled', 'secret_removed'])
 
 export function ToolLine({ m }: { m: ChatMessage }) {
   const failed = m.meta?.ok === false
@@ -328,6 +360,12 @@ export function ToolLine({ m }: { m: ChatMessage }) {
       {images.length > 0 && <ChatImageGallery images={images} />}
       {/* obj 901764: a propose_outcome call renders the breakdown, editable, with Approve and start. */}
       {!failed && typeof m.meta?.outcome_proposal_id === 'number' && <ChatOutcomeProposal id={m.meta.outcome_proposal_id} />}
+      {/* obj 902671: a revision is this one line; the EXISTING card with that id reloads. Never a second card. */}
+      {!failed && typeof m.meta?.outcome_proposal_revised_id === 'number' && <ProposalRevisedSignal id={m.meta.outcome_proposal_revised_id} />}
+      {/* obj 902599: a branding_from_website preview renders with swatches, logos and Apply. */}
+      {!failed && m.tool_name === 'branding_from_website' && typeof m.meta?.branding_proposal_id === 'string' && <ChatBrandingProposal id={m.meta.branding_proposal_id} />}
+      {/* obj 902617: a request_secret ask (or a form offered after a pasted key was cut out) renders the masked form; the saved / closed / deleted lines are text only. */}
+      {!failed && typeof m.meta?.secret_request_id === 'number' && !SECRET_RESULT_KINDS.has(m.meta?.kind ?? '') && <ChatSecretRequestCard id={m.meta.secret_request_id} />}
     </div>
   )
 }

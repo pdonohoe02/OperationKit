@@ -16,7 +16,7 @@ import {
   autoResumeOnTurns,
   getSessionOutput,
   resolveWorkdir,
-  sendFollowUp,
+  sendFollowUpHeld,
   followUpSessionText,
   transcriptPathFor,
 } from './session-manager.js'
@@ -30,7 +30,6 @@ import { appendTranscriptSync, readTranscriptFromSync } from './jail-path-guard.
 import { getRouterStatus } from './account-router.js'
 import { decideAuthDeath, blockObjectiveForAccountAuth } from './account-auth-park.js'
 import type { SessionDeathResult } from './session-death.js'
-import { sendTelegram } from './notifier.js'
 import { getArenaCohort, evaluateAndPromoteArena } from './arena-lifecycle.js'
 import { broadcast } from '../ws/index.js'
 import { runMachineStatusUpdate } from '../lib/status-lock.js'
@@ -39,6 +38,14 @@ import { deliverQueuedFollowUps, listPendingFollowUps } from './followup-queue.j
 import { handleUnansweredFollowUp, readUnansweredFollowUps, resendUnanswered } from './unanswered-followup.js'
 import { bootResumeInterrupted, BOOT_RESUME_START_REASON, type BootResumeBudget, type BootResumeOutcome } from './boot-resume.js'
 import { noteStartReason } from './session-start-reasons.js'
+import { alertOwnerBotOnce } from './session-failure-alerts.js'
+import { waitForDiskInsteadOfRetry } from './session-failure-retry.js'
+import { releaseBranchLease } from './branch-lease.js'
+import { releaseSessionLeasesForObjective } from './session-lease.js'
+
+const LIMIT_DISK_WAIT_MESSAGE =
+  '[auto-retry] The account you were running on hit its usage limit and the server disk was full, so the card ' +
+  'waited for space. Continue the work exactly where you left off: check `git status` / `git log` in your worktree first.'
 
 // Track JSONL byte offsets for incremental knowledge capture scanning
 export const knowledgeScanOffsets = new Map<string, number>()
@@ -250,14 +257,19 @@ export function emitAllAccountsLimited(objective: Objective): void {
       objective.workspace,
       objective.id,
       objective.session_id,
-      `All Claude accounts hit their usage limits — objective queued for automatic resume.${resetNote}`
+      `All connected accounts of this card's engine hit their usage limits — objective queued for automatic resume.${resetNote}`
     )
   } catch (err) {
     console.error(`[state-poller] Failed to log all-accounts-limited for obj ${objective.id}:`, err)
   }
 
-  void sendTelegram(
-    `⏸️ Objective #${objective.id} ("${objective.title}") paused — all Claude accounts hit their usage limits. It will auto-resume when one frees up.${resetNote}`
+  // obj 902840: ONE note to the card's owner bot per card (not a Telegram line
+  // per card per limit — 21 cards on 2026-12-08 sent 22). Repeats stay on the card.
+  alertOwnerBotOnce(
+    db,
+    objective,
+    'usage_limit',
+    `every connected seat of its engine hit its usage limit, so the card is paused and queued; it resumes by itself when a seat frees up.${resetNote}`,
   )
   console.log(`[state-poller] Objective ${objective.id} parked (all accounts limited) — drain will auto-resume.${resetNote}`)
 }
@@ -291,8 +303,12 @@ export function emitSpendCapHit(objective: Objective): void {
     console.error(`[state-poller] Failed to log spend-cap-hit for obj ${objective.id}:`, err)
   }
 
-  void sendTelegram(
-    `🛑 Objective #${objective.id} ("${objective.title}") paused — your org hit its monthly spend limit. Raise the cap at claude.ai/admin-settings/usage, then resume manually. This will NOT auto-resume.`
+  // obj 902840: one note to the card's owner bot per card, not a line per card in the owner's chat.
+  alertOwnerBotOnce(
+    db,
+    objective,
+    'usage_limit',
+    'the AI account hit its org monthly spend limit. It will NOT resume by itself: the cap has to be raised (claude.ai/admin-settings/usage), then the card restarted.',
   )
   console.log(`[state-poller] Objective ${objective.id} parked (org spend cap) — needs admin action, no auto-resume.`)
 }
@@ -316,6 +332,21 @@ export function handleLimitDeath(objective: Objective, spendCapHit = false): boo
     broadcast({ type: 'objective_updated', payload: parked })
     return true
   }
+
+  // obj 902840: a full disk would fail the rotated respawn too — wait for space.
+  if (waitForDiskInsteadOfRetry(objective, LIMIT_DISK_WAIT_MESSAGE, 'resume on another account', {
+    db,
+    broadcast: (id) => {
+      const row = db.prepare('SELECT * FROM objectives WHERE id = ?').get(id) as Objective | undefined
+      if (row) broadcast({ type: 'objective_updated', payload: row })
+    },
+    release: (obj) => {
+      const branch = deriveBranchName(obj)
+      if (branch) { try { releaseBranchLease(db, branch) } catch { /* non-fatal */ } }
+      try { releaseSessionLeasesForObjective(db, obj.id) } catch { /* non-fatal */ }
+    },
+    log: (m) => console.warn(m),
+  })) return true
 
   const outcome = autoResumeOnLimit(objective.session_id!, objective)
 
@@ -459,9 +490,10 @@ export function handleUnansweredFollowUps(objective: Objective): boolean {
   try {
     return handleUnansweredFollowUp(objective, {
       jsonlPathFor: sid => transcriptPathFor(sid),
-      deliver: (sid, msg, obj, opts) => sendFollowUp(sid, msg, obj, opts),
+      deliver: (sid, msg, obj, opts) => sendFollowUpHeld(sid, msg, obj, opts),
       stamp: (m, sender) => followUpSessionText(m, sender),
       noteStart: (id, actor) => noteStartReason(id, 'follow_up', actor, 'unanswered_retry'),
+      db: getDb(),
     })
   } catch (err) {
     console.error(`[unanswered-followup] failed for obj ${objective.id} (routing normally):`, err)
@@ -485,7 +517,7 @@ export function handleQueuedFollowUps(objective: Objective): boolean {
   try {
     delivered = deliverQueuedFollowUps(objective, {
       db,
-      deliver: (sid, msg, obj, opts) => sendFollowUp(sid, msg, obj, opts),
+      deliver: (sid, msg, obj, opts) => sendFollowUpHeld(sid, msg, obj, opts),
       stamp: (m, sender) => followUpSessionText(m, sender),
       jsonlPathFor: sid => transcriptPathFor(sid),
       noteStart: (id, actor) => noteStartReason(id, 'follow_up', actor, 'queued'),
@@ -527,17 +559,20 @@ export function bootResumeProd(
       hasQueued: obj => listPendingFollowUps(db, obj.id).length > 0,
       deliverQueued: obj => deliverQueuedFollowUps(obj, {
         db,
-        deliver: (sid, msg, o, opts) => sendFollowUp(sid, msg, o, opts),
+        deliver: (sid, msg, o, opts) => sendFollowUpHeld(sid, msg, o, opts),
         stamp: (m, sender) => followUpSessionText(m, sender),
         jsonlPathFor: sid => transcriptPathFor(sid),
         noteStart: noteStart('queued'),
       }),
       hasUnanswered: obj => readUnansweredFollowUps(obj, sid => transcriptPathFor(sid)).length > 0,
-      resendUnanswered: obj => resendUnanswered(obj, readUnansweredFollowUps(obj, sid => transcriptPathFor(sid)), {
+      // obj 902752: resendUnanswered also returns 'queued' (every seat busy —
+      // parked, card moved off 'working'); that still counts as "handled" here.
+      resendUnanswered: obj => !!resendUnanswered(obj, readUnansweredFollowUps(obj, sid => transcriptPathFor(sid)), {
         jsonlPathFor: sid => transcriptPathFor(sid),
-        deliver: (sid, msg, o, opts) => sendFollowUp(sid, msg, o, opts),
+        deliver: (sid, msg, o, opts) => sendFollowUpHeld(sid, msg, o, opts),
         stamp: (m, sender) => followUpSessionText(m, sender),
         noteStart: noteStart('unanswered'),
+        db,
       }),
       abnormalEnd,
     })

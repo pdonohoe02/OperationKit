@@ -271,6 +271,26 @@ describe('unread + last-message preview', () => {
     expect(r.json.bots['dev-bot'].last_message).toMatchObject({ role: 'user', preview: 'thanks' })
   })
 
+  it('reply threads: opening the bot leaves a thread reply unread, "Mark as read" clears it (obj 902646)', async () => {
+    await sidebar(OWNER)
+    const db = getDb()
+    const parentId = msg(OWNER, 'dev-bot', 'assistant', 'parent message')
+    const thread = Number(
+      db.prepare("INSERT INTO agent_chat_threads (user_id, agent_slug, title, parent_message_id) VALUES (?, 'dev-bot', 'Thread', ?)").run(OWNER, parentId).lastInsertRowid,
+    )
+    msg(OWNER, 'dev-bot', 'assistant', 'reply in the thread', thread)
+    let r = await sidebar(OWNER)
+    expect(r.json.bots['dev-bot']).toMatchObject({ unread: true, unread_count: 2, thread_unread_count: 1 })
+
+    // Opening the bot reads the main conversation only.
+    r = await call('POST', '/sidebar/bots/dev-bot/read', { as: OWNER })
+    expect(r.json.bots['dev-bot']).toMatchObject({ unread: true, unread_count: 1, thread_unread_count: 1 })
+
+    // "Mark as read" from the bot's menu reads the threads too.
+    r = await call('POST', '/sidebar/bots/dev-bot/read', { as: OWNER, body: { all: true } })
+    expect(r.json.bots['dev-bot']).toMatchObject({ unread: false, unread_count: 0, thread_unread_count: 0 })
+  })
+
   it('counts a real turn through the HTTP chat path', async () => {
     await sidebar(OWNER)
     const sent = await call('POST', '/agents/ops-bot/messages', { as: OWNER, body: { text: 'hello' } })

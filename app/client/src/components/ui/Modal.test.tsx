@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { describe, it, expect, afterEach, vi } from 'vitest'
 import { cleanup, press, render } from '../../test/render'
-import { Modal } from './Modal'
+import { Modal, fitsBesideFold, foldHalfWidth } from './Modal'
 
 
 /* obj 700071 regression — Modal focus stability.
@@ -100,5 +100,26 @@ describe('Modal — focus is stable across onClose identity changes', () => {
     await new Promise((r) => setTimeout(r, 0))
     expect(document.activeElement).toBe(trigger)
     trigger.remove()
+  })
+})
+
+// obj 902678: on a foldable opened flat (951px wide, fold at ~475) a narrow dialog
+// is centred in the right half; a wide one stays centred.
+describe('fitsBesideFold', () => {
+  it('small (448px) and default (512px) dialogs go beside the fold of a 951px window', () => {
+    expect(fitsBesideFold(448, 951)).toBe(true)
+    expect(fitsBesideFold(512, 951)).toBe(true)
+    expect(foldHalfWidth(951)).toBe(451)
+  })
+  it('the large dialog (576px) and wider custom panels stay centred', () => {
+    expect(fitsBesideFold(576, 951)).toBe(false)
+    expect(fitsBesideFold(900, 951)).toBe(false)
+  })
+  it('stays centred when a half is too narrow for a dialog (840px window)', () => {
+    expect(fitsBesideFold(448, 840)).toBe(false)
+  })
+  it('nothing moves before the panel has a width', () => {
+    expect(fitsBesideFold(0, 951)).toBe(false)
+    expect(fitsBesideFold(448, 0)).toBe(false)
   })
 })

@@ -18,10 +18,12 @@ import { ApiError } from '../../lib/api'
 import { useMediaQuery } from '../../hooks/useMediaQuery'
 import { Button, DecisionCard, Modal, SectionLabel, cn, type DecisionOption } from '../ui'
 import { AskedAt } from './AskedAt'
-import { postDecision } from './DecisionBriefing'
+import { RememberToggle, postDecision, rememberDefault } from './DecisionBriefing'
 import { CardThreadLink, DecisionLinkList, LinkedText } from './DecisionLinks'
 import { DecisionQA, notifyNeedsYouChanged } from './DecisionQA'
+import { DecisionSecretSection } from './DecisionSecretForm'
 import { LoopChip } from '../loop-page/LoopChip'
+import { DecisionAccessBlock, useDecisionAccess } from './AccessConnect'
 
 /* The decision pop-up (obj 902311, Calm redesign 3/9, Figma 65:2855; phone
    sheet 67:4328). Operator, comment 1: decisions are not in chat. Each lives on its
@@ -221,6 +223,8 @@ export function DecisionPopup({
   const [selected, setSelected] = useState<string | undefined>(undefined)
   const [askOpen, setAskOpen] = useState(false)
   const [denyOpen, setDenyOpen] = useState(false)
+  const [remember, setRemember] = useState(true)
+  const [hadSecretNeeds, setHadSecretNeeds] = useState(false)
   const [help, setHelp] = useState(false)
   const noteRef = useRef<HTMLTextAreaElement | null>(null)
   const qaRef = useRef<HTMLInputElement | null>(null)
@@ -229,6 +233,8 @@ export function DecisionPopup({
   const id = item?.decision.id ?? null
   const view = item ? popupOptions(item.decision) : { options: [], recommended: undefined }
   const recommendedKey = view.recommended
+  // obj 902654: an option that needs access (Gmail read, Sheets, Slack…) shows its Connect / Grant button here.
+  const access = useDecisionAccess(item && item.decision.objective_id != null ? id : null)
 
   // A different decision: start clean, the recommendation pre-selected.
   useEffect(() => {
@@ -236,6 +242,8 @@ export function DecisionPopup({
     setError(null)
     setAskOpen(false)
     setDenyOpen(false)
+    setRemember(item ? rememberDefault(item.decision) : true)
+    setHadSecretNeeds((item?.decision.secret_needs?.length ?? 0) > 0)
     setSelected(recommendedKey)
     // A pending auto-advance belonged to the decision we just left: never let
     // it fire on the next one (or after Back took the person to the list).
@@ -274,7 +282,8 @@ export function DecisionPopup({
   const showResult = (r: DecisionResult) => {
     setResult(r)
     notifyNeedsYouChanged()
-    if (!r.canReopen) {
+    // A choice waiting on access stays on screen: its Connect button is the next step.
+    if (!r.canReopen && r.outcome !== 'waiting_access') {
       if (advanceTimer.current) clearTimeout(advanceTimer.current)
       advanceTimer.current = setTimeout(() => void advanceRef.current(), autoAdvanceMs)
     }
@@ -293,8 +302,11 @@ export function DecisionPopup({
         ...(text && !opts.answer && !opts.reopen ? { note: text } : {}),
         ...(opts.answer ? { answer: opts.answer } : {}),
         ...(opts.reopen ? { reopen: true } : {}),
+        // obj 902656: only an explicit change from the default travels (the server applies the same default).
+        ...(!opts.reopen && choice !== DENY_CHOICE && remember !== rememberDefault(d) ? { remember } : {}),
       })
       onDecisionChange(r.decision)
+      if (r.outcome === 'waiting_access') void access.reload()
       if (!opts.reopen) onDecided?.()
       showResult({
         decisionId: d.id,
@@ -428,6 +440,7 @@ export function DecisionPopup({
   const loopName = item.loop?.title ?? undefined
   const showResultHere = result && result.decisionId === d.id
   const topBar = inline && !!onBack
+  const hasSecretNeeds = (d.secret_needs?.length ?? 0) > 0 || hadSecretNeeds
 
   const stepper = (
     <span className="flex items-center gap-1">
@@ -487,11 +500,14 @@ export function DecisionPopup({
                 data-outcome={result.outcome}
                 className={cn(
                   'rounded-md px-3 py-2.5 text-body-sm text-primary',
-                  result.outcome === 'card_done' || result.outcome === 'failed' || result.outcome === 'stale' ? 'bg-sig-warn-tint' : 'bg-sig-ok-tint',
+                  result.outcome === 'card_done' || result.outcome === 'failed' || result.outcome === 'stale' || result.outcome === 'waiting_access' ? 'bg-sig-warn-tint' : 'bg-sig-ok-tint',
                 )}
               >
                 <p className="break-words"><LinkedText text={result.text} /></p>
               </div>
+              {result.outcome === 'waiting_access' && (
+                <DecisionAccessBlock view={access.view} optionKey={result.chosen} onChanged={() => void access.reload()} heading="Connect it now: the card resumes by itself" />
+              )}
               <div className="flex flex-wrap items-center gap-2">
                 {result.canReopen && result.chosen && (
                   <Button size="sm" variant="primary" loading={busy === 'reopen'} onClick={() => void decide(result.chosen as string, { reopen: true })}>
@@ -502,7 +518,7 @@ export function DecisionPopup({
                   {result.canReopen ? 'Leave it closed' : total > 1 ? 'Next decision' : 'Done'}
                   <ArrowRight className="ml-1 h-3.5 w-3.5" aria-hidden="true" />
                 </Button>
-                {!result.canReopen && !error && <span className="text-caption text-tertiary">Moving on in a moment…</span>}
+                {!result.canReopen && result.outcome !== 'waiting_access' && !error && <span className="text-caption text-tertiary">Moving on in a moment…</span>}
                 {item.card && <CardThreadLink objectiveId={item.card.id} className="ml-auto" />}
               </div>
               {error && <p role="alert" className="text-body-sm text-sig-bad-text">{error}</p>}
@@ -535,6 +551,7 @@ export function DecisionPopup({
               stickyActions
               secondaryActions={
                 <div className="-mt-2 flex flex-col gap-3">
+                  <RememberToggle decision={d} value={remember} onChange={setRemember} />
                   {denyOpen && (
                     <div data-testid="stack-deny-confirm" className="flex flex-wrap items-center gap-2 rounded-md bg-inset px-3 py-2 text-body-sm text-primary">
                       <span className="min-w-0 flex-1">Tell {who} none of these? Your note above goes with it as the reason.</span>
@@ -555,12 +572,14 @@ export function DecisionPopup({
                     >
                       Send my note as the answer
                     </button>
-                    <button type="button" aria-expanded={askOpen} className="text-secondary hover:text-primary" onClick={() => { setAskOpen(o => !o); setTimeout(() => qaRef.current?.focus(), 0) }}>
-                      Ask {who} a question
-                    </button>
+                    {!hasSecretNeeds && (
+                      <button type="button" aria-expanded={askOpen} className="text-secondary hover:text-primary" onClick={() => { setAskOpen(o => !o); setTimeout(() => qaRef.current?.focus(), 0) }}>
+                        Ask {who} a question
+                      </button>
+                    )}
                     {!topBar && <span className="ml-auto">{stepper}</span>}
                   </div>
-                  {askOpen && (
+                  {!hasSecretNeeds && askOpen && (
                     <section aria-label={`Ask ${who} about this decision`} data-testid="stack-qa" className="rounded-md border border-line-default p-3">
                       <DecisionQA key={d.id} ref={qaRef} decision={d} onChange={onDecisionChange} who={who} variant="inline" />
                     </section>
@@ -572,13 +591,30 @@ export function DecisionPopup({
                 </div>
               }
             >
-              {(item.card || item.loop || d.thread.length > 0) && (
+              <DecisionSecretSection decision={d} onDecisionChange={onDecisionChange} />
+              {hasSecretNeeds && (
+                <section aria-label={`Ask ${who} about this decision`} data-testid="stack-qa" className="rounded-md border border-line-default p-3">
+                  <DecisionQA
+                    key={d.id}
+                    ref={qaRef}
+                    decision={d}
+                    onChange={onDecisionChange}
+                    who={who}
+                    variant="inline"
+                    className="mt-0 border-t-0 pt-0"
+                    placeholder={`Ask ${who} (e.g. "how do I get this?")…`}
+                    emptyHint={`Not sure how to get this credential? Ask ${who} here — the answer lands right below without leaving this decision.`}
+                  />
+                </section>
+              )}
+              <DecisionAccessBlock view={access.view} optionKey={selected} onChanged={() => void access.reload()} />
+              {(item.card || item.loop || (!hasSecretNeeds && d.thread.length > 0)) && (
                 <section className="flex flex-col gap-1.5">
                   <SectionLabel>Where it came from</SectionLabel>
                   <div className="flex flex-wrap items-center gap-2 text-body-sm">
                     {item.loop && <LoopChip id={item.loop.id} title={item.loop.title} testId="stack-loop-chip" />}
                     {item.card && <CardThreadLink objectiveId={item.card.id} title={item.card.title} />}
-                    {!askOpen && d.thread.length > 0 && (
+                    {!hasSecretNeeds && !askOpen && d.thread.length > 0 && (
                       <button type="button" className="text-caption text-secondary hover:text-primary" onClick={() => setAskOpen(true)}>
                         {d.thread.length} question{d.thread.length === 1 ? '' : 's'} and answers
                       </button>

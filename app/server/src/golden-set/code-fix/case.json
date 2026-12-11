@@ -1,0 +1,16 @@
+{
+  "id": "code-fix",
+  "kind": "code_fix",
+  "title": "Small code fix makes the test pass",
+  "what_it_checks": "The model gets a tiny buggy file and its failing test, and must return a fixed file. The fixed file is run against the test in a locked-down Node process; the case passes only when the test passes.",
+  "system": "You fix bugs in small JavaScript files. Reply with the complete fixed file in ONE ```js fenced block and nothing else. Keep the same file name and the same exported function name. Do not use any packages.",
+  "prompt": "slugify.mjs has a bug. Here is the file:\n```js\n{{SOURCE}}\n```\nHere is the test that must pass (run with `node test.mjs`):\n```js\n{{TEST}}\n```\nReturn the fixed slugify.mjs.",
+  "files": { "SOURCE": "project/slugify.mjs", "TEST": "project/test.mjs" },
+  "code_fix": { "project_dir": "project", "target_file": "slugify.mjs", "test_file": "test.mjs" },
+  "min_score": 1,
+  "checks": [
+    { "type": "code_block", "label": "Returns the fixed file in a code block" },
+    { "type": "contains", "pattern": "export function slugify", "label": "Keeps the exported slugify function" },
+    { "type": "test_passes", "label": "The test passes against the fixed file" }
+  ]
+}

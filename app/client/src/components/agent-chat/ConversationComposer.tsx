@@ -1,12 +1,13 @@
 import { useLayoutEffect, useRef, type ClipboardEvent, type HTMLAttributes, type KeyboardEvent, type RefObject } from 'react'
-import { Mic, Paperclip, Square, X } from 'lucide-react'
+import { FileText, Mic, Paperclip, Square, X } from 'lucide-react'
 import { composerEnterKeyHint, enterSends } from '../../lib/composerKeys'
 import { fitComposerHeight } from '../../lib/composerFit'
 import { Button, IconButton, cn } from '../ui'
 import { humanSize, type PendingImage } from './attachments'
 import { STICK_TO_END_PX } from './chat-helpers'
+import { PasteSecretGuard } from './PasteSecretGuard'
 import { SEND_AGAIN_QUESTION } from './thread-merge'
-import { ACCEPTED_IMAGE_TYPES, type ChatAgentInfo } from './types'
+import { ATTACHMENT_FILE_ACCEPT, documentBadgeLabel, isImageMediaType, type ChatAgentInfo } from './types'
 
 export interface ConversationComposerProps {
   agent: ChatAgentInfo
@@ -46,6 +47,8 @@ export interface ConversationComposerProps {
   }
   voiceDraft: boolean
   onSilenceSpoken: () => void
+  /** obj 902617: the side thread this box sends into (null = the main conversation), for the paste guard's save. */
+  threadId?: number | null
 }
 
 export function ConversationComposer({
@@ -80,6 +83,7 @@ export function ConversationComposer({
   dictation,
   voiceDraft,
   onSilenceSpoken,
+  threadId = null,
 }: ConversationComposerProps) {
   const filePicker = useRef<HTMLInputElement>(null)
 
@@ -120,16 +124,23 @@ export function ConversationComposer({
 
   return (
     <form
+      data-compact={compact ? 'true' : undefined}
       className={cn(
-        'shrink-0 bg-canvas px-3 transition-colors duration-fast sm:px-6',
-        compact ? 'pb-2 pt-2' : 'pb-[max(env(safe-area-inset-bottom),12px)] pt-2',
+        'chat-composer-box chat-composer-form shrink-0 bg-canvas transition-colors duration-fast',
+        // Layout <main> already clears bottom tabs and env(safe-area-inset-bottom)
+        // across bottom-tab, edge-rail and sm:+ shells (obj 902749/902781), so keep
+        // tight form padding here instead of double-counting safe-area-inset-bottom.
+        compact ? 'py-0.5' : 'pb-2 pt-2 sm:pb-3',
       )}
       onSubmit={e => { e.preventDefault(); onSend() }}
       {...dropProps}
     >
+      <div className="chat-composer-inner px-3 sm:px-6">
       <div className="mx-auto max-w-[760px]">
         {sendError && <p role="alert" className="mb-2 text-sm text-danger">{sendError}</p>}
         {notice && <p role="status" data-testid="duplicate-note" className="mb-2 text-xs text-fg-2">{notice}</p>}
+        {/* obj 902617: a pasted key is offered a secure save instead of going out as chat text. */}
+        <PasteSecretGuard slug={agent.slug} threadId={threadId} text={text} onChangeText={onChangeText} />
         {askAgain && askAgain.key === msgKey && (
           <div role="group" aria-label="Send again?" data-testid="send-again-prompt" className="mb-2 flex flex-wrap items-center gap-2 rounded-md border border-line bg-surface-2 px-3 py-2 text-sm text-fg-1">
             <span className="mr-auto">{SEND_AGAIN_QUESTION}</span>
@@ -141,7 +152,7 @@ export function ConversationComposer({
           data-testid="chat-composer"
           data-state={isDragging ? 'drop' : images.length > 0 ? 'attached' : 'idle'}
           className={cn(
-            'relative flex flex-col gap-2 rounded-composer border bg-field p-2 transition-colors duration-fast',
+            'chat-composer-frame relative flex flex-col gap-2 rounded-composer border bg-field p-2 transition-colors duration-fast',
             isDragging
               ? 'border-dashed border-accent-solid bg-accent-tint'
               : 'border-line-strong focus-within:border-accent-focus',
@@ -154,30 +165,47 @@ export function ConversationComposer({
               className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center gap-2 rounded-composer px-3 text-center text-label text-accent-text"
             >
               <Paperclip aria-hidden="true" className="h-4 w-4 shrink-0" />
-              Drop files here to attach them to this message
+              Drop images or documents here (PNG, JPEG, GIF, WebP, PDF, CSV, TXT, MD)
             </div>
           )}
           {images.length > 0 && (
-            <ul aria-label="Attached images" className={cn('flex gap-1.5 overflow-x-auto [scrollbar-width:none] sm:flex-wrap sm:overflow-visible [&::-webkit-scrollbar]:hidden', isDragging && 'invisible')}>
-              {images.map(i => (
-                <li
-                  key={i.key}
-                  data-testid="attached-file"
-                  className={cn('flex shrink-0 items-center gap-2 rounded-md border border-line-default bg-raised pl-1 pr-1 text-label text-primary', compact ? 'h-8' : 'h-10')}
-                >
-                  <img src={i.dataUrl} alt={i.name} title={`${i.name} · ${humanSize(i.size)}`} className={cn('rounded-sm object-cover', compact ? 'h-6 w-6' : 'h-8 w-8')} />
-                  <span className="max-w-[160px] truncate">{i.name}</span>
-                  <span className="hidden shrink-0 text-caption text-tertiary sm:inline">{humanSize(i.size)}</span>
-                  <button
-                    type="button"
-                    aria-label={`Remove ${i.name}`}
-                    onClick={() => onRemoveImage(i.key)}
-                    className="grid h-6 w-6 shrink-0 place-items-center rounded-sm text-tertiary transition-colors duration-fast hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-focus"
+            <ul aria-label="Attached files" className={cn('flex gap-1.5 overflow-x-auto [scrollbar-width:none] sm:flex-wrap sm:overflow-visible [&::-webkit-scrollbar]:hidden', isDragging && 'invisible')}>
+              {images.map(i => {
+                const isImg = isImageMediaType(i.media_type)
+                return (
+                  <li
+                    key={i.key}
+                    data-testid="attached-file"
+                    data-attachment-kind={isImg ? 'image' : 'document'}
+                    className={cn(
+                      'flex shrink-0 items-center gap-2 rounded-md border border-line-default bg-raised pl-1.5 pr-1 text-label text-primary',
+                      compact ? 'min-h-[40px] sm:h-8 sm:min-h-0' : 'min-h-[44px] sm:h-10 sm:min-h-0',
+                    )}
                   >
-                    <X aria-hidden="true" className="h-3.5 w-3.5" />
-                  </button>
-                </li>
-              ))}
+                    {isImg ? (
+                      <img src={i.dataUrl} alt={i.name} title={`${i.name} · ${humanSize(i.size)}`} className={cn('rounded-sm object-cover', compact ? 'h-6 w-6' : 'h-8 w-8')} />
+                    ) : (
+                      <span
+                        aria-hidden="true"
+                        className="inline-flex h-7 shrink-0 items-center gap-1 rounded bg-surface-2 px-1.5 text-xs font-semibold uppercase tracking-eyebrow text-fg-2"
+                      >
+                        <FileText className="h-3.5 w-3.5" />
+                        {documentBadgeLabel(i.media_type, i.name)}
+                      </span>
+                    )}
+                    <span className="max-w-[160px] truncate">{i.name}</span>
+                    <span className="hidden shrink-0 text-caption text-tertiary sm:inline">{humanSize(i.size)}</span>
+                    <button
+                      type="button"
+                      aria-label={`Remove ${i.name}`}
+                      onClick={() => onRemoveImage(i.key)}
+                      className="grid h-10 w-10 shrink-0 place-items-center rounded-sm text-tertiary transition-colors duration-fast hover:bg-hover hover:text-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-accent-focus sm:h-6 sm:w-6 [@media(pointer:coarse)]:h-10 [@media(pointer:coarse)]:w-10"
+                    >
+                      <X aria-hidden="true" className="h-3.5 w-3.5" />
+                    </button>
+                  </li>
+                )
+              })}
             </ul>
           )}
           <label htmlFor="agent-chat-input" className="sr-only">Message {agent.name}</label>
@@ -192,15 +220,16 @@ export function ConversationComposer({
             enterKeyHint={composerEnterKeyHint(keyboardTouch)}
             placeholder={`Message ${agent.name}…`}
             className={cn(
-              'max-h-60 min-h-[28px] w-full min-w-0 resize-none border-0 bg-transparent px-1.5 py-1 text-lg text-primary outline-none placeholder:text-tertiary disabled:opacity-60 sm:text-body',
+              'max-h-60 w-full min-w-0 resize-none border-0 bg-transparent px-1.5 text-lg text-primary outline-none placeholder:text-tertiary disabled:opacity-60 sm:text-body',
+              compact ? 'min-h-[24px] py-0' : 'min-h-[28px] py-1',
               isDragging && 'invisible',
             )}
           />
-          <div className={cn('flex items-center gap-1', isDragging && 'invisible')}>
+          <div className={cn('chat-composer-actions flex min-w-0 items-center gap-1', isDragging && 'invisible')}>
             <input
               ref={filePicker}
               type="file"
-              accept={ACCEPTED_IMAGE_TYPES.join(',')}
+              accept={ATTACHMENT_FILE_ACCEPT}
               multiple
               className="hidden"
               data-testid="agent-chat-file-input"
@@ -210,7 +239,7 @@ export function ConversationComposer({
                 e.target.value = ''
               }}
             />
-            <IconButton type="button" label="Attach an image" onMouseDown={keepKeyboard} onClick={() => filePicker.current?.click()}>
+            <IconButton type="button" label="Attach an image or document" onMouseDown={keepKeyboard} onClick={() => filePicker.current?.click()} className="shrink-0">
               <Paperclip aria-hidden="true" className="h-5 w-5" />
             </IconButton>
             {dictation.supported && (
@@ -269,7 +298,8 @@ export function ConversationComposer({
             </button>
           </p>
         )}
-        <p className="mt-1.5 hidden px-1 text-caption text-tertiary sm:block">Enter to send · Shift+Enter for a new line · paste, drag onto the box or attach a screenshot · Email and calendar are always drafts until you press Send.</p>
+        <p className="mt-1.5 hidden px-1 text-caption text-tertiary sm:block">Enter to send · Shift+Enter for a new line · paste, drag or attach images or documents (PDF, CSV, TXT, MD) · Email and calendar are always drafts until you press Send.</p>
+      </div>
       </div>
     </form>
   )

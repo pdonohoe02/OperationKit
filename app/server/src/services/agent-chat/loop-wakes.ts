@@ -32,6 +32,8 @@ export const LOOP_WAKE_KINDS = ['decision_answered', 'sent_back', 'helper_reply'
 export type LoopWakeKind = (typeof LOOP_WAKE_KINDS)[number]
 
 export const LOOP_WAKE_PREFIX = 'loop_'
+/** obj 902669: the `need_kind` of the wake that unsticks a loop (the sweep and the Unstick button). */
+export const UNSTICK_WAKE_NEED = 'loop_stuck'
 
 export function isLoopWakeKind(needKind: string): boolean {
   return needKind.startsWith(LOOP_WAKE_PREFIX) && (LOOP_WAKE_KINDS as readonly string[]).includes(needKind.slice(LOOP_WAKE_PREFIX.length))
@@ -65,16 +67,18 @@ function lower(v: unknown): string {
  * drain. Fails closed: any refusal = no wake (the loop page and the prompt block
  * still show it).
  */
-export function resolveLoopWakeRoute(db: Database.Database, loopId: number, preferUserId: number | null = null, opts: RouteOptions = {}): LoopWakeRoute {
+export function resolveLoopWakeRoute(db: Database.Database, loopId: number, preferUserId: number | null = null, opts: RouteOptions & { asBot?: string | null } = {}): LoopWakeRoute {
   try {
     if (!loopsEnabled(db)) return { ok: false, reason: 'loops are switched off' }
     if (!cardWakesGloballyEnabled(db)) return { ok: false, reason: 'card wakes are switched off' }
     const loop = db.prepare('SELECT id, workspace, owner_bot, state, requested_by_user_id FROM loops WHERE id = ?').get(loopId) as LoopLite | undefined
     if (!loop) return { ok: false, reason: 'the loop no longer exists' }
     if (loop.state !== 'open' && loop.state !== 'review') return { ok: false, reason: `the loop is ${loop.state}` }
+    // obj 902669: `asBot` asks "could THIS bot be woken for the loop?" (the fallback bot, before the loop is handed to it).
+    const want = opts.asBot ?? loop.owner_bot
     const bots = opts.chatBots ?? installedChatBots()
-    const bot = bots.find(b => lower(b.slug) === lower(loop.owner_bot))
-    if (!bot) return { ok: false, reason: `the owner bot ${loop.owner_bot} is not an installed chat bot` }
+    const bot = bots.find(b => lower(b.slug) === lower(want))
+    if (!bot) return { ok: false, reason: opts.asBot ? `${want} is not an installed chat bot` : `the owner bot ${want} is not an installed chat bot` }
     if (!getCardWakeSwitch(bot.slug, db).enabled) return { ok: false, reason: `${bot.slug} has card wakes switched off` }
     if (!botMayUseWorkspace(bot.slug, loop.workspace)) return { ok: false, reason: `${bot.slug} may not work in ${loop.workspace}` }
     const userId = firstPersonFor(db, [preferUserId, loop.requested_by_user_id], bot.slug, loop.workspace)

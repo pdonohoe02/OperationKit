@@ -110,16 +110,32 @@ describe('parseAssistantOutput', () => {
     expect(out.toolCalls.map(c => JSON.parse(c.function.arguments).city)).toEqual(['A', 'B'])
   })
 
-  it('drops unknown functions and falls back to text on invalid JSON', () => {
+  it('drops unknown functions and never leaks the raw envelope as content (obj 902787)', () => {
     expect(parseToolCallsJson('[{"name":"rm_rf","arguments":{}}]', ['get_weather'])).toBeNull()
     const bad = parseAssistantOutput('<tool_calls>not json</tool_calls>', ['get_weather'])
     expect(bad.toolCalls).toEqual([])
-    expect(bad.content).toBe('<tool_calls>not json</tool_calls>')
+    expect(bad.content).toBeNull()
   })
 
-  it('ignores envelopes when no tools were offered', () => {
-    const out = parseAssistantOutput('<tool_calls>[{"name":"x","arguments":{}}]</tool_calls>', [])
+  it('keeps real prose before a malformed envelope, drops the envelope itself (obj 902787)', () => {
+    const bad = parseAssistantOutput('Let me check that.<tool_calls>not json</tool_calls>', ['get_weather'])
+    expect(bad.toolCalls).toEqual([])
+    expect(bad.content).toBe('Let me check that.')
+  })
+
+  it('never leaks a <tool_calls> envelope when no tools were offered this turn (obj 902787)', () => {
+    const out = parseAssistantOutput('<tool_calls>[{"name":"raise_decision","arguments":{}}]</tool_calls>', [])
     expect(out.toolCalls).toEqual([])
+    expect(out.content).toBeNull()
+  })
+
+  it('never leaks a malformed raise_decision envelope as content (obj 902787, the L-26 incident)', () => {
+    const out = parseAssistantOutput(
+      '<tool_calls>[{"name": "raise_decision", "arguments": {"question": "Deploy?", "options": [}]</tool_calls>',
+      ['raise_decision'],
+    )
+    expect(out.toolCalls).toEqual([])
+    expect(out.content).toBeNull()
   })
 })
 
@@ -190,9 +206,20 @@ describe('ToolEnvelopeStreamer', () => {
     expect(JSON.parse(tail.toolCalls[0].function.arguments)).toEqual({ city: 'Rome' })
   })
 
-  it('passes everything through untouched when tools are off', () => {
+  it('still catches and strips a hallucinated envelope when tools are off (obj 902787)', () => {
     const s = new ToolEnvelopeStreamer([])
-    expect(s.push('<tool_calls>')).toBe('<tool_calls>')
+    const emitted = feed(s, ['<tool_calls>[{"name":"raise_decision","arguments":{}}]</tool_calls>'])
+    const tail = s.finish()
+    expect(emitted).toBe('')
+    expect(emitted + tail.text).not.toContain('tool_calls')
+    expect(emitted + tail.text).not.toContain('raise_decision')
+    expect(tail.toolCalls).toEqual([])
+  })
+
+  it('still passes ordinary text through untouched when tools are off', () => {
+    const s = new ToolEnvelopeStreamer([])
+    const emitted = feed(s, ['Hello there, nothing odd here.'])
+    expect(emitted + s.finish().text).toBe('Hello there, nothing odd here.')
   })
 
   it('recovers a bare JSON tool call streamed in chunks without leaking JSON as content (thread 74e9d30e)', () => {
@@ -229,5 +256,15 @@ describe('ToolEnvelopeStreamer', () => {
         select: ['name', 'domainName', 'segment', 'firmType', 'aumBand', 'clientCampaignId'],
       },
     })
+  })
+
+  it('never leaks the raw envelope at finish() when the buffered body fails to parse (obj 902787)', () => {
+    const s = new ToolEnvelopeStreamer(['raise_decision'])
+    const emitted = feed(s, ['Here you go.', '<tool_calls>', 'not valid json at all', '</tool_calls>'])
+    const tail = s.finish()
+    expect(emitted).toBe('Here you go.')
+    expect(tail.text).not.toContain('tool_calls')
+    expect(tail.text).not.toContain('not valid json')
+    expect(tail.toolCalls).toEqual([])
   })
 })

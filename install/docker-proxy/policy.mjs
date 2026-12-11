@@ -484,6 +484,16 @@ export function checkHostRunner(body, query, cfg) {
   if (action === 'deploy') {
     const [id, health, data, ...extra] = rest
     if (extra.length || !/^[0-9]{1,12}$/.test(id ?? '') || !HTTPS_URL.test(health ?? '') || data !== hr.hostDataDir) return 'bad host runner deploy arguments'
+  } else if (action === 'loop-deploy') {
+    // obj 902598: the delivery loop's deploy. Same shape as deploy, plus the bare
+    // code store it fast-forwards, the exact target commit and the host path of the
+    // app's own project checkout it fetches that commit from.
+    const [id, health, data, bare, target, checkout, ...extra] = rest
+    if (extra.length || !/^[0-9]{1,12}$/.test(id ?? '') || !HTTPS_URL.test(health ?? '') || data !== hr.hostDataDir
+      || !/^\/[A-Za-z0-9._/-]+\.git$/.test(bare ?? '') || String(bare).includes('..') || !/^[0-9a-f]{40}$/.test(target ?? '')
+      || !/^\/[A-Za-z0-9._/-]+$/.test(checkout ?? '') || String(checkout).includes('..')) {
+      return 'bad host runner loop-deploy arguments'
+    }
   } else if (action === 'src-info' || HR_CF_OPS.has(action)) {
     if (rest.length) return 'bad host runner arguments'
   } else {

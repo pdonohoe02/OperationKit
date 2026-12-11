@@ -8,6 +8,7 @@ import fs from 'fs'
 import { easternDayKey } from '../lib/eastern-day.js'
 import { ResultCostTracker } from './result-cost.js'
 import { UnresultedUsageTracker } from './unresulted-usage.js'
+import { skillFromPath, skillFromSkillTool, skillsFromShellCommand } from '../lib/skill-load-match.js'
 import {
   AGY_QUOTA_RE,
   agyResultDedupKey,
@@ -31,6 +32,12 @@ export interface DeterministicIntel {
   endedAt: string
   durationMs: number
   skillsUsed: string[]
+  /**
+   * obj 902574 — every skill LOAD in the transcript, in order, with the event's
+   * own timestamp (skill slug + how it was seen; never a path or command).
+   * Optional so hand-built intel literals stay valid.
+   */
+  skillLoads?: SkillLoad[]
   /** Persona slugs read via `agents/<slug>.md` (routing-table persona adoption). */
   agentsInvoked: string[]
   /** Sub-agent worker types spawned via the `Agent`/`Task` tool. */
@@ -69,12 +76,21 @@ export interface DeterministicIntel {
   unreportedUsage?: { tokens: number; cost: number; messages: number }
 }
 
+/** One skill load seen in a transcript (obj 902574). */
+export interface SkillLoad {
+  skill: string
+  /** The transcript event's timestamp; '' when the event carried none. */
+  at: string
+  via: 'read' | 'skill_tool' | 'shell'
+}
+
 // ── Deterministic Parser (Phase A — $0 cost) ──
 
 export async function extractDeterministic(jsonlPath: string): Promise<DeterministicIntel> {
   const filesCreated = new Set<string>()
   const filesModified = new Set<string>()
   const skillsUsed = new Set<string>()
+  const skillLoads: SkillLoad[] = []
   const agentsInvoked = new Set<string>()
   const subagentsSpawned = new Set<string>()
   const errors: string[] = []
@@ -163,9 +179,16 @@ export async function extractDeterministic(jsonlPath: string): Promise<Determini
               case 'Edit':
                 if (input.file_path) filesModified.add(input.file_path as string)
                 break
-              case 'Bash':
+              case 'Bash': {
                 commandsRun++
+                for (const s of skillsFromShellCommand(input.command)) skillLoads.push({ skill: s, at: ts, via: 'shell' })
                 break
+              }
+              case 'Skill': {
+                const s = skillFromSkillTool(input)
+                if (s) skillLoads.push({ skill: s, at: ts, via: 'skill_tool' })
+                break
+              }
               case 'Read': {
                 // Detect skill + persona usage from Read calls. Skills are
                 // `skills/<x>/SKILL.md`; personas are adopted via the routing
@@ -174,6 +197,8 @@ export async function extractDeterministic(jsonlPath: string): Promise<Determini
                 if (fp) {
                   const skillMatch = fp.match(/skills\/([^/]+)\/SKILL\.md/)
                   if (skillMatch) skillsUsed.add(skillMatch[1])
+                  const loaded = skillFromPath(fp)
+                  if (loaded) skillLoads.push({ skill: loaded, at: ts, via: 'read' })
                   const agentMatch = fp.match(/\/agents\/([^/]+)\.md$/)
                   if (agentMatch) agentsInvoked.add(agentMatch[1])
                 }
@@ -333,6 +358,8 @@ export async function extractDeterministic(jsonlPath: string): Promise<Determini
           if (fp) {
             const skillMatch = fp.match(/skills\/([^/]+)\/SKILL\.md/)
             if (skillMatch) skillsUsed.add(skillMatch[1])
+            const loaded = skillFromPath(fp)
+            if (loaded) skillLoads.push({ skill: loaded, at: lastTs, via: 'read' })
             const agentMatch = fp.match(/\/agents\/([^/]+)\.md$/)
             if (agentMatch) agentsInvoked.add(agentMatch[1])
           }
@@ -438,6 +465,7 @@ export async function extractDeterministic(jsonlPath: string): Promise<Determini
     endedAt,
     durationMs,
     skillsUsed: Array.from(skillsUsed),
+    skillLoads,
     agentsInvoked: Array.from(agentsInvoked),
     subagentsSpawned: Array.from(subagentsSpawned),
     modelUsage,

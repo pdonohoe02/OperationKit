@@ -165,7 +165,7 @@ export const DECISION_TOOLS: McpTool[] = [
     name: 'answer_decision',
     access: 'write',
     scope: 'board:decide',
-    description: 'Relay the PERSON\'s answer to one of their decisions. Decisions belong to the person: call this only after they told you their choice in this conversation, never to guess, never to take the recommendation on their behalf. Needs a named agent key the person granted board:decide (Settings → You → Agent keys); without it the answer is refused with missing_scope board:decide. choice = an option key (A, B, …), "deny" (no to all), or "own" with their words in answer. note_for_audit is REQUIRED (1-500 characters): quote what the person said that authorises this answer. The answer is recorded as "<person> via key <label>" with your note on the card or loop timeline and in the audit log. dry_run: true runs every check and changes nothing. A key can never reopen a finished card.',
+    description: 'Relay the PERSON\'s answer to one of their decisions. Decisions belong to the person: call this only after they told you their choice in this conversation, never to guess, never to take the recommendation on their behalf. Needs a named agent key the person granted board:decide (Settings → You → Agent keys); without it the answer is refused with missing_scope board:decide. choice = an option key (A, B, …), "deny" (no to all), or "own" with their words in answer. note_for_audit is REQUIRED (1-500 characters): quote what the person said that authorises this answer. The answer is recorded as "<person> via key <label>" with your note on the card or loop timeline and in the audit log. When the key\'s person is the owner (an install admin), the card\'s worker receives it under a server stamp as the owner\'s answer to THIS decision only, which a plain send_message can never do: to relay the owner\'s answer to an open decision, always use this tool, not send_message. dry_run: true runs every check and changes nothing. A key can never reopen a finished card.',
     inputSchema: {
       type: 'object',
       required: ['id', 'choice', 'note_for_audit'],
@@ -174,12 +174,16 @@ export const DECISION_TOOLS: McpTool[] = [
         choice: { type: 'string', description: 'An option key (A, B, C, D), "deny", or "own" (then answer is required)' },
         answer: { type: 'string', maxLength: 4000, description: 'The person\'s own words: required with choice "own", optional note otherwise' },
         note_for_audit: { type: 'string', minLength: 1, maxLength: 500, description: 'REQUIRED. Quote what the person said that authorises this answer, e.g. \'Operator, 14:02: "go with B, ship it today"\'' },
+        source_ref: { type: 'string', maxLength: 300, description: 'Optional: where the person said it, e.g. \'Example Twenty Developer Grok chat, 2:59pm ET\'. Audit only; grants nothing.' },
+        owner_bot: { type: 'string', maxLength: 64, description: 'Optional: your exact bot name, recorded as the bot that relayed the answer (default: the key label). Audit only.' },
         dry_run: { type: 'boolean', description: 'Run every check and change nothing (answers allowed: true, or the refusal)' },
       },
     },
     run: async (a, rest) => {
       const id = await decisionIdArg(a)
       const body: Record<string, unknown> = { choice: a.choice, note_for_audit: a.note_for_audit }
+      if (typeof a.source_ref === 'string' && a.source_ref.trim()) body.source_ref = a.source_ref
+      if (typeof a.owner_bot === 'string' && a.owner_bot.trim()) body.owner_bot = a.owner_bot
       if (typeof a.answer === 'string' && a.answer.trim()) body.answer = a.answer
       if (a.dry_run === true) body.dry_run = true
       const r = await decisionRest(rest, 'answer_decision', id, '', body)

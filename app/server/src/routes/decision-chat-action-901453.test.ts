@@ -194,6 +194,11 @@ describe('the owner answers a chat-raised deploy decision', () => {
     expect(rows).toHaveLength(1)
     expect(rows[0]).toMatchObject({ user_id: OWNER, agent_slug: DEV_OPS_BOT_SLUG, role: 'assistant' })
     expect(rows[0].content).toMatch(/^You chose Deploy \(A: Deploy the four now\) on decision #\d+, card #\d+\. Type deploy here to run it\./)
+    // obj 902785: short one-line note only — never echo the full question / Answer / Do this next block.
+    expect(rows[0].content).not.toContain('\n')
+    expect(rows[0].content).not.toContain('When should Dev deploy?')
+    expect(rows[0].content).not.toContain('Do this next:')
+    expect(rows[0].content).not.toContain('Answer: option')
     expect(JSON.parse(rows[0].meta)).toMatchObject({ kind: 'decision_chat_action', action: 'deploy', decision_id: decisionId, objective_id: id })
 
     // The card stays where it was: no restart of a session that has no deploy tool.

@@ -7,6 +7,8 @@ import type {
   LoopStatusFilter,
 } from '@operationkit/shared'
 import { api, ApiError } from '../../lib/api'
+import { subscribeServerMessages } from '../../hooks/useWebSocket'
+import { NEEDS_YOU_CHANGED_EVENT } from '../decisions/DecisionQA'
 
 export type { BotLoopCounts, LoopFeedItem, LoopsFeedPage, LoopsSummary } from '@operationkit/shared'
 
@@ -23,12 +25,16 @@ export type { BotLoopCounts, LoopFeedItem, LoopsFeedPage, LoopsSummary } from '@
    entry, the badge and the bot Loops tab stay hidden. */
 
 /**
- * The bot list's loop label (Operator's comment 2, obj 902315): loop counts
- * instead of "Working". `tone: 'needs'` = the orange needs-you chip.
- *   1 needs you · 3 loops · All loops closed · No loops yet
+ * The bot list's loop label (Operator's comment 2, obj 902315; L-27 A5+C4(A)):
+ * loop counts instead of "Working".
+ *   - `tone: 'needs'`   = orange needs-you chip (true human blockers)
+ *   - `tone: 'review'`  = quiet violet Ready to close chip when blockers = 0
+ *   - `tone: 'neutral'` = plain loop count / All loops closed / No loops yet
  */
-export function botLoopLabel(c: BotLoopCounts | undefined): { text: string; tone: 'needs' | 'neutral' } {
+export function botLoopLabel(c: BotLoopCounts | undefined): { text: string; tone: 'needs' | 'review' | 'neutral' } {
   if (c && c.needs_you > 0) return { text: `${c.needs_you} needs you`, tone: 'needs' }
+  const ready = c ? (c.closable_review ?? c.review) : 0
+  if (ready > 0) return { text: `${ready} ready to close`, tone: 'review' }
   if (c && c.active > 0) return { text: `${c.active} ${c.active === 1 ? 'loop' : 'loops'}`, tone: 'neutral' }
   if (c && c.closed > 0) return { text: 'All loops closed', tone: 'neutral' }
   return { text: 'No loops yet', tone: 'neutral' }
@@ -196,10 +202,16 @@ export function useLoopsSummary({
     const onFocus = () => void refresh()
     window.addEventListener('focus', onFocus)
     window.addEventListener(LOOPS_CHANGED_EVENT, onFocus)
+    window.addEventListener(NEEDS_YOU_CHANGED_EVENT, onFocus)
+    const offWs = subscribeServerMessages(msg => {
+      if ((msg as { type?: string }).type === 'decisions_changed' && enabledRef.current !== false) void refresh()
+    })
     return () => {
       clearInterval(t)
       window.removeEventListener('focus', onFocus)
       window.removeEventListener(LOOPS_CHANGED_EVENT, onFocus)
+      window.removeEventListener(NEEDS_YOU_CHANGED_EVENT, onFocus)
+      offWs()
     }
   }, [refresh, pollMs])
   return { summary, enabled, refresh }
@@ -290,7 +302,15 @@ export function useLoopFeed(query: LoopFeedQuery | null): {
   useEffect(() => {
     const onChange = () => void reload()
     window.addEventListener(LOOPS_CHANGED_EVENT, onChange)
-    return () => window.removeEventListener(LOOPS_CHANGED_EVENT, onChange)
+    window.addEventListener(NEEDS_YOU_CHANGED_EVENT, onChange)
+    const offWs = subscribeServerMessages(msg => {
+      if ((msg as { type?: string }).type === 'decisions_changed') void reload()
+    })
+    return () => {
+      window.removeEventListener(LOOPS_CHANGED_EVENT, onChange)
+      window.removeEventListener(NEEDS_YOU_CHANGED_EVENT, onChange)
+      offWs()
+    }
   }, [reload])
 
   return { loops, loading, loadingMore, error, disabled, hasMore: !!next, loadMore, reload }

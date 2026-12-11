@@ -500,7 +500,7 @@ describe('answering with a named key that holds board:decide', () => {
     expect(a[0]).toMatchObject({ event_type: 'agent_action', actor: `agent_key:${decideKeyId}:Grok: Assistant`, workspace: WS })
     expect(a[0].pathway).toContain(`/api/decisions/${id}/decide`)
 
-    // The card got the choice, like a browser answer (relayed under the key's own, unverified stamp).
+    // The card got the choice, like a browser answer (an admin key's answer carries the OWNER-DECISION stamp, obj 902596).
     await new Promise(res => setTimeout(res, 20))
     expect(sendFollowUp).toHaveBeenCalledTimes(1)
 
@@ -546,5 +546,144 @@ describe('the browser path and the scope list', () => {
     const k = createAgentKey(ADMIN, { label: 'defaults' })
     if (!k.ok) throw new Error(k.error)
     expect(k.key.scopes).not.toContain('board:decide')
+  })
+})
+
+// ── obj 902596: the owner's answer relayed by an admin key reaches the worker ──
+
+describe('obj 902596 — a key-answered decision reaches the worker as the owner\'s answer for that decision only', () => {
+  const lastSender = (): Loose => {
+    const calls = sendFollowUp.mock.calls as unknown as Loose[][]
+    return calls[calls.length - 1]?.[3]?.sender
+  }
+
+  it('an admin key with board:decide: OWNER-DECISION stamp, body not framed, provenance on timeline + audit', async () => {
+    const { senderStamp } = await import('../lib/message-provenance.js')
+    const { followUpSessionText } = await import('../services/session-followup.js')
+    const cardId = card()
+    const id = raiseOnCard(cardId)
+    const SOURCE = 'Example Twenty Developer Grok chat, 2:59pm ET'
+    const r = await tool('answer_decision', { id, choice: 'A', note_for_audit: NOTE, source_ref: SOURCE, owner_bot: 'Example Twenty Developer' }, decideKey)
+    expect(r.isError).toBeUndefined()
+    expect(r.outcome).toBe('sent')
+    await new Promise(res => setTimeout(res, 20))
+    expect(sendFollowUp).toHaveBeenCalledTimes(1)
+    const sender = lastSender()
+    expect(sender).toMatchObject({
+      kind: 'owner_decision',
+      verified: false,
+      owner_decision: { decision_id: id, chosen: 'A', on_behalf_of: 'Operator', key_id: decideKeyId, key_label: 'Grok: Assistant', bot: 'Example Twenty Developer' },
+    })
+    const stamp = senderStamp(sender)
+    expect(stamp).toMatch(new RegExp(`^OWNER-DECISION: decision #${id} answered by Operator \\(owner\\) — option A — via key Grok: Assistant \\(#${decideKeyId}\\), relayed by Example Twenty Developer at .+ — counts for decision #${id} only$`))
+
+    // What the worker reads: the stamp on line 1 and the server's follow-up text, NOT in an untrusted frame.
+    const text = (sendFollowUp.mock.calls as unknown as Loose[][])[0][1] as string
+    const session = followUpSessionText(text, sender)
+    expect(session.split('\n')[0]).toBe(`[cc-sender] ${stamp}`)
+    expect(session).not.toContain('UNTRUSTED-CONTENT')
+    expect(session).toContain(`#${id}`)
+
+    // Provenance: key, bot, quote, time, source_ref on the timeline line and in the audit row.
+    const line = activity(id).find(x => JSON.parse(x.metadata).kind === 'decision_answered_by_key')
+    expect(line.detail).toContain(NOTE)
+    expect(line.detail).toContain(SOURCE)
+    expect(line.detail).toContain('for Example Twenty Developer')
+    expect(JSON.parse(line.metadata)).toMatchObject({
+      via_key: { id: decideKeyId, label: 'Grok: Assistant' },
+      note_for_audit: NOTE,
+      relayed_by_bot: 'Example Twenty Developer',
+      source_ref: SOURCE,
+      worker_stamp: 'owner_decision',
+    })
+    expect(JSON.parse(line.metadata).answered_at).toMatch(/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d/)
+    const a = audits(cardId)
+    expect(a).toHaveLength(1)
+    expect(a[0].actor).toBe(`agent_key:${decideKeyId}:Grok: Assistant`)
+    expect(a[0].pathway).toContain('bot Example Twenty Developer')
+    expect(a[0].pathway).toContain(`source ${SOURCE}`)
+    expect(a[0].pathway).toContain(NOTE)
+  })
+
+  it('dry_run shows the stamp the worker would get and changes nothing', async () => {
+    const id = raiseOnCard(card())
+    const r = await rest('POST', `/api/decisions/${id}/decide`, { token: decideKey, body: { choice: 'B', note_for_audit: NOTE, dry_run: true } })
+    expect(r.status).toBe(200)
+    expect(r.json.would_record.worker_stamp).toMatch(new RegExp(`^OWNER-DECISION: decision #${id} answered by Operator \\(owner\\) — option B`))
+    expect(getDecision(getDb(), id)!.state).toBe('open')
+    expect(sendFollowUp).not.toHaveBeenCalled()
+  })
+
+  it('source_ref is checked: over 300 characters or not a string is a 400, nothing recorded', async () => {
+    const id = raiseOnCard(card())
+    const long = await rest('POST', `/api/decisions/${id}/decide`, { token: decideKey, body: { choice: 'A', note_for_audit: NOTE, source_ref: 'x'.repeat(301) } })
+    expect(long.status).toBe(400)
+    expect(long.json.code).toBe('source_ref_too_long')
+    const bad = await rest('POST', `/api/decisions/${id}/decide`, { token: decideKey, body: { choice: 'A', note_for_audit: NOTE, source_ref: { x: 1 } } })
+    expect(bad.status).toBe(400)
+    expect(bad.json.code).toBe('source_ref_invalid')
+    expect(getDecision(getDb(), id)!.state).toBe('open')
+  })
+
+  it('a non-admin person\'s key (card owner) keeps the plain AGENT relay stamp, framed', async () => {
+    const { senderStamp } = await import('../lib/message-provenance.js')
+    const { followUpSessionText } = await import('../services/session-followup.js')
+    const id = raiseOnCard(card('review', 2)) // sam owns this card
+    const r = await rest('POST', `/api/decisions/${id}/decide`, { token: samDecideKey, body: { choice: 'A', note_for_audit: 'Sam: "send it"' } })
+    expect(r.status).toBe(200)
+    await new Promise(res => setTimeout(res, 20))
+    const sender = lastSender()
+    expect(sender.kind).toBe('agent')
+    expect(sender.owner_decision).toBeUndefined()
+    expect(senderStamp(sender)).toBe('AGENT: Sam assistant (relayed, not verified)')
+    expect(followUpSessionText('x', sender)).toContain('UNTRUSTED-CONTENT')
+  })
+
+  it('keys that fail a check stamp nothing as the owner: no board:decide, legacy key, session token', async () => {
+    const cardId = card()
+    const id = raiseOnCard(cardId)
+    const noScope = await rest('POST', `/api/decisions/${id}/decide`, { token: readKey, body: { choice: 'A', note_for_audit: NOTE } })
+    expect(noScope.status).toBe(403)
+    const legacy = await rest('POST', `/api/decisions/${id}/decide`, { token: legacyKey, body: { choice: 'A', note_for_audit: NOTE } })
+    expect(legacy.status).toBe(403)
+    const sess = await rest('POST', `/api/decisions/${id}/decide`, {
+      token: decideKey,
+      headers: { 'X-CC-Session-Token': mintSessionToken({ objectiveId: cardId, workspace: WS, actingUserId: 1 }) },
+      body: { choice: 'A', note_for_audit: NOTE },
+    })
+    expect(sess.status).toBe(403)
+    expect(getDecision(getDb(), id)!.state).toBe('open')
+    expect(sendFollowUp).not.toHaveBeenCalled()
+  })
+
+  it('the browser answer is unchanged: VERIFIED owner stamp', async () => {
+    const { senderStamp } = await import('../lib/message-provenance.js')
+    const id = raiseOnCard(card())
+    const res = await rest('POST', `/api/decisions/${id}/decide`, { cookie: adminCookie, body: { choice: 'A' } })
+    expect(res.status).toBe(200)
+    await new Promise(res2 => setTimeout(res2, 20))
+    expect(senderStamp(lastSender())).toBe('VERIFIED: Operator (owner, typed in UI)')
+  })
+
+  it('scope: the stamp for decision #A names #A only, and does not claim another decision on the same card', async () => {
+    const { senderStamp } = await import('../lib/message-provenance.js')
+    const cardId = card()
+    const a = raiseOnCard(cardId)
+    const r = await rest('POST', `/api/decisions/${a}/decide`, { token: decideKey, body: { choice: 'A', note_for_audit: NOTE } })
+    expect(r.status).toBe(200)
+    const b = raiseOnCard(cardId)
+    await new Promise(res => setTimeout(res, 20))
+    const stamp = senderStamp(lastSender())
+    expect(stamp).toContain(`decision #${a} only`)
+    expect(stamp).not.toContain(`#${b}`)
+    expect(getDecision(getDb(), b)!.state).toBe('open')
+  })
+
+  it('send_message tells the bot to use answer_decision to relay the owner\'s answer', () => {
+    const send = MCP_TOOLS.find((t: Loose) => t.name === 'send_message') as Loose
+    expect(send.description).toContain('answer_decision')
+    expect(send.description).toMatch(/can never approve anything/)
+    const ans = MCP_TOOLS.find((t: Loose) => t.name === 'answer_decision') as Loose
+    expect(Object.keys(ans.inputSchema.properties)).toEqual(expect.arrayContaining(['source_ref', 'owner_bot']))
   })
 })

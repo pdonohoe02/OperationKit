@@ -29,6 +29,7 @@ import {
   getOAuthClient,
   buildAuthUrl,
   verifyState,
+  stateReturnTo,
   exchangeCode,
   fetchUserInfo,
 } from '../services/user-google-connections.js'
@@ -47,10 +48,12 @@ function callerId(req: AuthRequest, res: Response): number | null {
 }
 
 /** Where to bounce the browser after the consent round-trip completes. */
-function settingsUrl(status: string, detail?: string): string {
+function settingsUrl(status: string, detail?: string, returnTo?: string | null): string {
   const base = process.env.APP_BASE_URL || ''
   const q = new URLSearchParams({ google: status })
   if (detail) q.set('google_error', detail)
+  // obj 902654: a Connect button on a decision / card comes back to it.
+  if (returnTo) return `${base}${returnTo}${returnTo.includes('?') ? '&' : '?'}${q.toString()}`
   return `${base}/settings/connectors?${q.toString()}`
 }
 
@@ -60,17 +63,19 @@ router.get('/callback', asyncHandler(async (req: Request, res: Response) => {
   const state = typeof req.query.state === 'string' ? req.query.state : ''
   const oauthError = typeof req.query.error === 'string' ? req.query.error : ''
 
-  if (oauthError) return res.redirect(settingsUrl('error', oauthError))
+  // The return path comes only from the signed state (never the query).
+  const rt = state ? stateReturnTo(state) : null
+  if (oauthError) return res.redirect(settingsUrl('error', oauthError, rt))
   if (!code || !state) return res.redirect(settingsUrl('error', 'missing_code'))
 
   const userId = verifyState(state)
   if (userId == null) return res.redirect(settingsUrl('error', 'invalid_state'))
 
   const client = getOAuthClient()
-  if (!client) return res.redirect(settingsUrl('error', 'not_configured'))
+  if (!client) return res.redirect(settingsUrl('error', 'not_configured', rt))
 
   const result = await exchangeCode(code, client)
-  if (!result.ok) return res.redirect(settingsUrl('error', result.error))
+  if (!result.ok) return res.redirect(settingsUrl('error', result.error, rt))
 
   const info = await fetchUserInfo(result.data.accessToken)
   upsert(userId, {
@@ -82,7 +87,10 @@ router.get('/callback', asyncHandler(async (req: Request, res: Response) => {
     scopes: result.data.scopes,
     clientId: client.clientId,
   })
-  return res.redirect(settingsUrl('connected'))
+  // obj 902654: a choice or card that waited for this access resumes now.
+  // Loaded lazily: the consent callback must not pull the session stack into this route's import graph.
+  void import('../services/decision-access-live.js').then(m => m.kickAccessSettle()).catch(() => {})
+  return res.redirect(settingsUrl('connected', undefined, rt))
 }))
 
 router.use(requireAuth)

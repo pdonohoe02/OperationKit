@@ -14,6 +14,7 @@ import { Plus } from 'lucide-react'
 import { api, ApiError } from '../../lib/api'
 import { errText } from '../../lib/format'
 import { useWorkspaces } from '../../hooks/useWorkspaces'
+import { useOptionalAuthUser } from '../../context/AuthContext'
 import { ChevronDown } from 'lucide-react'
 import { Alert, Badge, Button, Card, EmptyState, Field, IconButton, Input, SectionHeader, SettingsSection, Skeleton, cn, useConfirm } from '../../components/ui'
 import { Switch } from '../ui/Switch'
@@ -266,6 +267,42 @@ function AddClaudeForm({ onAdded, onCancel, onNotice }: {
 }
 
 // ── One seat ────────────────────────────────────────────────────────────────
+
+// ── Benched seat: Check now / Clear cooldown (obj 902607, client issue #15) ──
+/** Reply of POST /api/admin/accounts/:id/recheck (the live probe). */
+export interface SeatRecheckResult {
+  ok: boolean
+  stillLimited?: boolean
+  probed?: boolean
+  note?: string
+  resetsAt?: string | null
+  needsReconnect?: boolean
+  cleared?: boolean
+  inconclusive?: boolean
+  error?: string
+}
+
+/** A Claude seat cooling down after a usage limit (or an empty reply): the one the two buttons are for. */
+export function isBenchedSeat(seat: Pick<SeatSummary, 'kind' | 'health'>): boolean {
+  return seat.kind === 'claude' && seat.health === 'cooling_down'
+}
+
+/** Why the seat is benched and until when, in one line. */
+export function benchLine(seat: Pick<SeatSummary, 'cooldownUntil' | 'cooldownReason'>): string {
+  const why = seat.cooldownReason === 'empty_turn' ? 'A reply came back empty' : 'It hit its Claude usage limit'
+  return seat.cooldownUntil ? `${why}. Benched until ${fmtResetTime(seat.cooldownUntil)}.` : `${why}. Benched.`
+}
+
+/** What "Check now" found, as the line shown to the admin. */
+export function recheckNotice(name: string, res: SeatRecheckResult): { ok: boolean; text: string } {
+  if (res.cleared) return { ok: true, text: `${name} passed the check and is back in rotation.` }
+  if (res.needsReconnect) return { ok: false, text: `${name}'s sign-in no longer works. Press Reconnect to sign in again.` }
+  if (res.inconclusive) return { ok: false, text: `The check on ${name} was inconclusive${res.error ? ` (${res.error.slice(0, 160)})` : ''}. Try again in a minute.` }
+  if (res.stillLimited) return { ok: false, text: `${name} is still at its usage limit${res.resetsAt ? `; it resets ${fmtResetTime(res.resetsAt)}` : ''}.` }
+  if (res.probed === false) return { ok: true, text: `${name}: ${res.note || 'nothing to check'}.` }
+  return { ok: true, text: `${name} was checked.` }
+}
+
 function SeatCard({ seat, onChange, onRemoved, onNotice, confirm }: {
   seat: SeatSummary
   onChange: (seat: SeatSummary) => void
@@ -273,7 +310,8 @@ function SeatCard({ seat, onChange, onRemoved, onNotice, confirm }: {
   onNotice: (n: Notice) => void
   confirm: ReturnType<typeof useConfirm>['confirm']
 }) {
-  const [busy, setBusy] = useState<null | 'rename' | 'priority' | 'enabled' | 'test' | 'rotate' | 'remove'>(null)
+  const [busy, setBusy] = useState<null | 'rename' | 'priority' | 'enabled' | 'test' | 'rotate' | 'remove' | 'recheck' | 'clear'>(null)
+  const isAdmin = useOptionalAuthUser()?.role === 'admin'
   const [renaming, setRenaming] = useState(false)
   const [labelDraft, setLabelDraft] = useState(seat.label)
   const [priorityDraft, setPriorityDraft] = useState(String(seat.priority))
@@ -329,6 +367,51 @@ function SeatCard({ seat, onChange, onRemoved, onNotice, confirm }: {
       onNotice({ ok: copy.ok, text: `${name} ${copy.text}` })
     } catch (err) {
       setRowError(errText(err, 'The test did not finish.'))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  /** Re-read this seat after an account-router write (those replies carry no SeatSummary). */
+  const refreshSeat = async () => {
+    try {
+      const res = await api.get<{ seats: SeatSummary[] }>('/admin/seats')
+      const next = res.seats?.find(s => s.id === seat.id)
+      if (next) onChange(next)
+    } catch { /* the next poll catches up */ }
+  }
+
+  const recheck = async () => {
+    setBusy('recheck')
+    setRowError('')
+    onNotice(null)
+    try {
+      const res = await api.post<SeatRecheckResult>(`/admin/accounts/${id}/recheck`, undefined, { timeoutMs: 90_000 })
+      onNotice(recheckNotice(name, res))
+      await refreshSeat()
+    } catch (err) {
+      setRowError(errText(err, 'The check did not finish.'))
+    } finally {
+      setBusy(null)
+    }
+  }
+
+  const clearCooldown = async () => {
+    const ok = await confirm({
+      title: `Clear the cooldown on ${name}?`,
+      message: 'The seat goes back into rotation now, without a test. If it is still at its Claude usage limit, the next card on it is benched again. Check now tests it first.',
+      confirmLabel: 'Clear cooldown',
+    })
+    if (!ok) return
+    setBusy('clear')
+    setRowError('')
+    onNotice(null)
+    try {
+      await api.post(`/admin/accounts/${id}/clear-bench`)
+      onNotice({ ok: true, text: `Cooldown cleared. ${name} is back in rotation.` })
+      await refreshSeat()
+    } catch (err) {
+      setRowError(errText(err, 'Clearing the cooldown failed.'))
     } finally {
       setBusy(null)
     }
@@ -482,6 +565,25 @@ function SeatCard({ seat, onChange, onRemoved, onNotice, confirm }: {
         <p className="text-sm text-warning">
           {isClaude ? 'No usable token yet. Press Reconnect to sign in.' : 'Not signed in yet. Press Sign in again to finish the login.'}
         </p>
+      )}
+
+      {isBenchedSeat(seat) && (
+        <Alert tone="amber" title="Benched" data-testid={`seat-bench-${seat.id}`}>
+          <p className="text-fg-1">
+            {benchLine(seat)} If usage was reset on Claude's side, Check now tests the seat and puts it back.
+          </p>
+          {isAdmin && (
+            <div className="mt-2 flex flex-wrap gap-2">
+              <Button variant="secondary" onClick={() => void recheck()} loading={busy === 'recheck'} disabled={!!busy && busy !== 'recheck'} data-testid={`seat-recheck-${seat.id}`}>
+                {busy === 'recheck' ? 'Checking…' : 'Check now'}
+              </Button>
+              <Button variant="ghost" onClick={() => void clearCooldown()} loading={busy === 'clear'} disabled={!!busy && busy !== 'clear'} data-testid={`seat-clear-bench-${seat.id}`}>
+                Clear cooldown
+              </Button>
+            </div>
+          )}
+          {busy === 'recheck' && <p className="mt-1 text-xs text-fg-3" aria-live="polite">Running a small test turn. This can take up to a minute.</p>}
+        </Alert>
       )}
 
       {/* Actions */}

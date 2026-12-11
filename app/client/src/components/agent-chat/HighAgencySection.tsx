@@ -445,7 +445,7 @@ export function HighAgencySection({
                 ))}
               </div>
             ) : (
-              <p className="text-xs">Workspace access is the section above this one on this page.</p>
+              <p className="text-xs">Open the Workspace access tab in this agent’s Settings to grant workspace access.</p>
             )}
           </div>
         </Alert>

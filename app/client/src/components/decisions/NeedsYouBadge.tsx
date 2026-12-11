@@ -24,17 +24,23 @@ export function badgeText(n: number): string {
 export function NeedsYouBadge({
   className,
   pollMs,
+  workspace,
   active = false,
   onClick,
 }: {
   className?: string
   pollMs?: number
+  workspace?: string | null
   active?: boolean
   onClick?: (e: MouseEvent<HTMLAnchorElement>) => void
 }) {
-  const { count } = useNeedsYouCount(pollMs)
+  const { count, blockersCount } = useNeedsYouCount({ workspace, pollMs })
   const n = count ?? 0
-  const label = n === 0 ? 'Needs you: nothing waiting' : `Needs you: ${n} decision${n === 1 ? '' : 's'} waiting`
+  const label = n === 0
+    ? 'Needs you: nothing waiting'
+    : blockersCount > 0
+      ? `Needs you: ${n} item${n === 1 ? '' : 's'} waiting`
+      : `Needs you: ${n} decision${n === 1 ? '' : 's'} waiting`
   return (
     <a
       href={NEEDS_YOU_ROUTE}

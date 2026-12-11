@@ -210,7 +210,11 @@ describe('B. one turn builder: chat, card wake and bot-to-bot wake get the same 
     const bot: Seen[] = []
     expect((await drainBotMessages({ env: ENV, now, deps: { fetch: scripted(bot, [textReply('pong')]) } })).delivered).toBe(1)
 
-    const base = systemText(chat[0])
+    // obj 902599: every turn ENDS with its own tool list ("Your tools in this turn: …");
+    // the shared base is everything before it.
+    const toolsLine = /\n- Your tools in this turn: [^\n]*$/
+    for (const seen of [chat, wake, bot]) expect(systemText(seen[0])).toMatch(toolsLine)
+    const base = systemText(chat[0]).replace(toolsLine, '')
     expect(base).toContain('You are Dev Bot.')
     // The wakes send the SAME base prompt; only their own rules follow it.
     expect(systemText(wake[0]).startsWith(`${base}\n`)).toBe(true)

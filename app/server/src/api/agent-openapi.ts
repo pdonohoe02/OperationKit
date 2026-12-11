@@ -149,6 +149,10 @@ export const AGENT_OPENAPI = {
           status: { $ref: '#/components/schemas/ObjectiveStatus' },
           session_id: { type: ['string', 'null'] },
           progress_source: { type: 'string', enum: ['worker', 'transcript', 'none'], description: 'Which source answers "how is it going"' },
+          end_reason: {
+            type: ['object', 'null'],
+            description: 'obj 902605: why the last run stopped early (null when it did not): reason (oom | time_limit | budget | usage_limit | crash | startup_failure | no_output), sentence, session_id, at.',
+          },
           latest: { oneOf: [{ $ref: '#/components/schemas/ProgressEvent' }, { type: 'null' }] },
           events: { type: 'array', items: { $ref: '#/components/schemas/ProgressEvent' }, description: 'Newest first' },
           total_events: { type: 'integer' },
@@ -427,7 +431,7 @@ export const AGENT_OPENAPI = {
           description: { type: 'string' },
           agent_context: { $ref: '#/components/schemas/AgentContext' },
           workspace: { type: 'string', description: 'Org slug. Defaults to example.' },
-          project: { type: ['string', 'null'], description: 'Git repo folder name under /home/operator/projects (DISTINCT from project_id)' },
+          project: { type: ['string', 'null'], description: 'A board project name or a registered repo name (or owner/repo) in the card\'s workspace. For an agent key it is resolved: the repo link becomes the registered repo name, and project_id is set from a matching board project when project_id is omitted. Matching nothing is a 400 (code unknown_project) listing registered_projects and registered_repos.' },
           project_id: { type: ['integer', 'null'], description: 'Board-Project FK (projects.id). Omit to inherit from parent; null to detach.' },
           category: { type: 'string', enum: ['development', 'operations', 'marketing', 'finance', 'legal', 'general'] },
           type: { $ref: '#/components/schemas/ObjectiveType' },
@@ -552,6 +556,7 @@ export const AGENT_OPENAPI = {
         required: ['message'],
         properties: {
           message: { type: 'string' },
+          wake: { type: 'boolean', description: 'Only for a card in queue or planning: true starts it now with this message (an agent key then also needs board:start). Default: the message is stored and handed to the worker when the card next starts; the card is not started (response delivery=stored_for_next_start). Ignored for other statuses.' },
           filePaths: { type: 'array', items: { type: 'string' }, description: 'Absolute paths already on the VPS' },
           approval: {
             type: 'string',
@@ -808,14 +813,14 @@ export const AGENT_OPENAPI = {
     '/api/objectives/{id}/message': {
       post: {
         tags: ['thread'],
-        summary: 'Send a follow-up into the card thread (starts/resumes the worker)',
+        summary: 'Send a follow-up into the card thread (resumes a working/review worker; on a queued/planning card it is stored for the next start unless wake=true)',
         parameters: [
           { name: 'id', in: 'path', required: true, schema: { type: 'integer' } },
           { $ref: '#/components/parameters/IdempotencyKey' },
         ],
         requestBody: { required: true, content: { 'application/json': { schema: { $ref: '#/components/schemas/MessageRequest' } } } },
         responses: {
-          '200': { description: 'Card now working' },
+          '200': { description: 'The card with delivery: started (woken: true), queued_for_running_worker, or stored_for_next_start (woken: false, pending_notes)' },
           '403': { description: 'approval was set but no active delegation grant covers this bot, workspace and action (code no_active_grant, unknown_bot, …)' },
           '409': { description: 'Card is done/cancelled — reopen first' },
         },
@@ -829,8 +834,18 @@ export const AGENT_OPENAPI = {
           { name: 'id', in: 'path', required: true, schema: { type: 'integer' } },
           { name: 'view', in: 'query', schema: { type: 'string', enum: ['timeline'] } },
           { name: 'after', in: 'query', schema: { type: 'integer' }, description: 'Incremental: only messages after this index' },
+          { name: 'session_id', in: 'query', schema: { type: 'string' }, description: 'Read ONE run of the card (an id from /sessions). 404 when the session is not part of this card.' },
         ],
         responses: { '200': { description: '{ messages, total, status } or timeline segments' } },
+      },
+    },
+    '/api/objectives/{id}/sessions': {
+      get: {
+        tags: ['thread'],
+        summary: 'The runs of this card, oldest first, with each early stop\'s end reason',
+        description: 'One entry per worker session in the card thread: `session_id`, `started_at`, `current`, and when the run stopped early `end_reason` (oom | time_limit | budget | usage_limit | crash | startup_failure | no_output) with `end_sentence`. Read one run with /output?session_id=.',
+        parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }],
+        responses: { '200': { description: '{ objective_id, sessions: [...] }' }, '404': { description: 'Not found' } },
       },
     },
     '/api/objectives/{id}/progress': {
@@ -939,9 +954,10 @@ export const AGENT_OPENAPI = {
     '/api/objectives/{id}/stop': {
       post: {
         tags: ['thread'],
-        summary: 'Stop the live session and park the card in review',
+        summary: 'Stop the live session and park the card in review (or queue with requeue=true)',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }],
-        responses: { '200': { description: 'Parked' } },
+        requestBody: { required: false, content: { 'application/json': { schema: { type: 'object', properties: { requeue: { type: 'boolean', description: 'true = park in queue instead of review: stop and re-queue in one call (board:write)' } } } } } },
+        responses: { '200': { description: 'Parked (the card row)' } },
       },
     },
     // obj 902256: the Shared connector's request_ai_review wraps this route.
@@ -1079,7 +1095,7 @@ export const AGENT_OPENAPI = {
           { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 50, default: 20 } },
         ],
         responses: {
-          '200': { description: '{ pinned: [loop + decision{id, question, created_at}] | null (first page only), pinned_total | null, loops: [loop + group: active|review|closed], next_cursor (null = end), limit }' },
+          '200': { description: '{ pinned: [loop + decision{id, question, created_at}] | null (first page only), pinned_total | null, decisions: { total, on_loops: [decision id], outside: [decision id] } | null (first page only: the caller\'s Needs you decisions, split into the ones on a pinned loop and the rest; on_loops + outside = total), loops: [loop + group: active|review|closed], next_cursor (null = end), limit }' },
           '400': { description: 'Unknown param, bad cursor or limit outside 1-50' },
         },
       },
@@ -1175,9 +1191,10 @@ export const AGENT_OPENAPI = {
         requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['summary', 'outcomes', 'as_bot'], properties: {
           summary: { type: 'string', maxLength: 4000 },
           outcomes: { type: 'array', minItems: 1, maxItems: 20, items: { type: 'object', required: ['criterion', 'evidence'], properties: { criterion: { type: 'string' }, evidence: { type: 'string' }, card_ids: { type: 'array', items: { type: 'integer' } }, pr_urls: { type: 'array', items: { type: 'string' } } } } },
+          fyi: { type: 'boolean', description: 'true ONLY when the loop shipped no change (read-only work: no pull request, nothing written, sent or spent outside the cards). The loop is archived as Completed (FYI) and nobody has to close it. The server checks the cards and refuses (409 fyi_not_allowed) when one has a pull request, waits for a sign-off, or may have changed something.' },
           as_bot: { type: 'string' },
         } } } } },
-        responses: { '200': { description: '{ ok, loop }' }, '403': { description: 'not_owner' }, '409': { description: 'cards_running or open_decisions' } },
+        responses: { '200': { description: '{ ok, loop }' }, '403': { description: 'not_owner' }, '409': { description: 'cards_running, open_decisions or fyi_not_allowed' } },
       },
     },
     '/api/decisions/queue': {
@@ -1204,17 +1221,20 @@ export const AGENT_OPENAPI = {
         summary: 'Answer a decision. From an agent key: needs board:decide and a quoted note_for_audit',
         description:
           'The browser answers with the person\'s cookie (unchanged). An agent key takes a separate, narrower branch: a NAMED key only (the legacy key and card session tokens are refused), the board:decide scope (never in the default set), the key\'s person must be able to answer it in the browser, the decision must be open and not stale, choice must be an option key, "deny", or "own" with answer, and note_for_audit (1-500 chars) must quote what the person said. ' +
-          'The answer is recorded as "<username> via key <label>", with a timeline line on the card or loop ("Answered by an assistant key, <label>") and an audit row naming the key. reopen: true is refused for a key. dry_run: true runs every check and changes nothing. MCP tool: answer_decision.',
+          'The answer is recorded as "<username> via key <label>", with a timeline line on the card or loop ("Answered by an assistant key, <label>") and an audit row naming the key. reopen: true is refused for a key. dry_run: true runs every check and changes nothing. MCP tool: answer_decision. ' +
+          'When the key\'s person is an install admin (the owner), the card worker receives the answer under the server stamp "OWNER-DECISION: decision #N …", which counts as the owner\'s answer for that decision only; any other key person keeps the unverified AGENT relay stamp. A plain card message can never do this.',
         parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'integer' } }],
         requestBody: { required: true, content: { 'application/json': { schema: { type: 'object', required: ['choice', 'note_for_audit'], properties: {
           choice: { type: 'string', description: 'Option key (A-D), "deny", or "own"' },
           answer: { type: 'string', description: 'The person\'s own words (required with "own")' },
           note_for_audit: { type: 'string', minLength: 1, maxLength: 500, description: 'Quote of what the person said that authorises this answer' },
+          source_ref: { type: 'string', maxLength: 300, description: 'Optional: where the person said it (e.g. "Grok chat, 2:59pm ET"). Audit only; grants nothing.' },
+          owner_bot: { type: 'string', maxLength: 64, description: 'Optional: the relaying bot\'s name, recorded on the timeline and audit (default: the key label). Audit only.' },
           dry_run: { type: 'boolean' },
         } } } } },
         responses: {
           '200': { description: '{ decision, outcome, outcome_text, answered_by, can_reopen: false, objective } — or with dry_run { dry_run: true, allowed: true, would_record }' },
-          '400': { description: 'note_for_audit_required, note_for_audit_too_long, invalid_choice (valid_choices), answer_required' },
+          '400': { description: 'note_for_audit_required, note_for_audit_too_long, source_ref_invalid, source_ref_too_long, owner_bot_invalid, owner_bot_too_long, invalid_choice (valid_choices), answer_required' },
           '403': { description: 'missing_scope board:decide, legacy_key, session_token, key_workspace, person_cannot_answer, reopen_not_allowed' },
           '409': { description: 'decision_stale, decision_already_answered, decision_withdrawn' },
         },

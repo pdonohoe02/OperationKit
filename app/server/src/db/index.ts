@@ -31,7 +31,9 @@ import { initGenericConnectorsSchema } from './schema/generic-connectors.js'
 import { initContentSchema } from './schema/content.js'
 import { initPostHogHotOwnerSchema } from './schema/posthog-hot-owner.js'
 import { initAgentKeysSchema } from './schema/agent-keys.js'
+import { initMcpOAuthSchema } from './schema/mcp-oauth.js'
 import { initNeedsSecretSchema, initSecretRotationFlagsSchema, initSecretUploadTokensSchema } from './schema/needs-secret.js'
+import { initChatSecretRequestsSchema } from './schema/chat-secret-requests.js'
 import { initAgentControlSchema } from './schema/agent-control.js'
 import { initAgentChatSchema } from './schema/agent-chat.js'
 import { initBotJobsSchema } from './schema/bot-jobs.js'
@@ -41,6 +43,7 @@ import { initBotSecretAccessSchema } from './schema/bot-secret-access.js'
 import { initChatTurnJobsSchema } from './schema/chat-turn-jobs.js'
 import { initBotFollowupsSchema } from './schema/bot-followups.js'
 import { initExternalSessionsSchema } from './schema/external-sessions.js'
+import { initSessionEndReasonsSchema } from './schema/session-end-reasons.js'
 import { initSessionCommandAuditSchema } from './schema/session-command-audit.js'
 import { initHomeScreenAppSchema } from './schema/home-screen-app.js'
 import { initNativePushSchema } from './schema/native-push.js'
@@ -49,28 +52,33 @@ import { initMemoryPurgeLedgerSchema } from './schema/memory-purge-ledger.js'
 import { initMemoryCallsSchema } from './schema/memory-calls.js'
 import { initOutcomeIntakeSchema } from './schema/outcome-intake.js'
 import { initDevOpsSchema } from './schema/dev-ops.js'
+import { initOssSyncWatchSchema } from './schema/oss-sync-watch.js'
 import { initAgentWebhooksSchema } from './schema/agent-webhooks.js'
 import { initEmailSchema } from './schema/email.js'
 import { initAccountabilitySchema } from './schema/accountability.js'
 import { initSupervisorSchema } from './schema/supervisor.js'
 import { initKbFlagsSchema } from './schema/kb-flags.js'
 import { initStallWatchdogSchema } from './schema/stall-watchdog.js'
+import { initSessionFailureAlertSchema } from './schema/session-failure-alerts.js'
 import { initMcpServersSchema } from './schema/mcp-servers.js'
 import { initQueueAutostartSchema } from './schema/queue-autostart.js'
 import { initFlowSchema, enableFlowsOnce } from './schema/flow.js'
 import { retireLoopCloserRoutineOnce } from './retire-loop-closer.js'
 import { initRoutineRunsSchema } from './schema/routine-runs.js'
+import { initAutomationFoldersSchema } from './schema/automation-folders.js'
+import { initSkillUsage } from '../services/skill-usage-record.js'
 import { initKbEmbeddingsSchema } from './schema/kb-embeddings.js'
 import { initDelegationGrantsSchema } from './schema/delegation-grants.js'
 import { initFullAutoSchema } from './schema/full-auto.js'
 import { initChatDeploysSchema } from './schema/chat-deploys.js'
+import { initDeliveryLoopSchema } from './schema/delivery-loop.js'
 import { initMemoryIngestSchema } from './schema/memory-ingest.js'
 import { initMemorySyncSchema } from './schema/memory-sync.js'
+import { initGoldenSchema } from './schema/golden.js'
 import { initBotAttentionSchema } from './schema/bot-attention.js'
 import { initDecisionSchema } from './schema/decisions.js'
 import { initBoardTriageSchema } from './schema/board-triage.js'
 import { initProductionIntakeSchema } from './schema/production-intake.js'
-import { initLinearIntakeSchema } from './schema/linear-intake.js'
 import { initLoopsSchema } from './schema/loops.js'
 import { initLoopImportSchema } from './schema/loops-import.js'
 import { installWriteScrubber } from './write-scrubber.js'
@@ -964,11 +972,15 @@ export function initDb(): Database.Database {
   // Agent API keys (obj 714090): named/scoped per-bot keys + the
   // objectives.agent_key_id / agent_key_label attribution columns. Additive.
   initAgentKeysSchema(db)
+  // obj 900912: OAuth 2.1 for /api/mcp (hosted agents). Additive, hashes only.
+  initMcpOAuthSchema(db)
 
   // obj 718944: objectives.needs_secret (names + reasons the worker is blocked on). Additive.
   initNeedsSecretSchema(db)
   initSecretRotationFlagsSchema(db)
   initSecretUploadTokensSchema(db)
+  // obj 902617: bot chat request_secret forms (names only, never a value).
+  initChatSecretRequestsSchema(db)
 
   // ── Universal Development — Phase 0 (obj-704214) ─────────────────────────
   // The canonical, cross-platform store for development items (bugs / features
@@ -1056,6 +1068,8 @@ export function initDb(): Database.Database {
   // Stall watchdog columns + the objective_events 'stalled' trigger (obj 900372).
   // After initAgentControlSchema: the trigger inserts into objective_events.
   initStallWatchdogSchema(db)
+  // One owner-bot alert per card per session-failure type (obj 902840).
+  initSessionFailureAlertSchema(db)
   // Queue auto-start columns + the queued_at / request-clearing trigger (obj 900625).
   initQueueAutostartSchema(db)
 
@@ -1079,6 +1093,8 @@ export function initDb(): Database.Database {
   initBotFollowupsSchema(db)
   // Other-machine / terminal session registry (obj 901867). Additive only; nothing writes it yet.
   initExternalSessionsSchema(db)
+  // Why a card's session stopped early (obj 902605): one row per session + objectives.last_end_*. Additive only.
+  initSessionEndReasonsSchema(db)
   // Commands typed into a session from Running work (obj 901868): one audit row each. Additive only.
   initSessionCommandAuditSchema(db)
   // Home Screen app passes + pairing codes (obj 902333). Additive tables only.
@@ -1094,6 +1110,8 @@ export function initDb(): Database.Database {
   initOutcomeIntakeSchema(db)
   // Operation Kit Dev operator tools (obj 901424): switch, audit, pending merges, deploys.
   initDevOpsSchema(db)
+  // OSS sync watcher (obj 902568): watch state, blocker-card dedupe keys, thread-resolution log.
+  initOssSyncWatchSchema(db)
   // One-time email sign-in links (obj 900497). Additive CREATE TABLE only.
   initEmailSchema(db)
   // Accountability record + the one decision queue (obj 900367, Stage 1).
@@ -1136,6 +1154,12 @@ export function initDb(): Database.Database {
   })
   // Per-run routine history (obj 900676): one row per routine fire. Additive table only.
   initRoutineRunsSchema(db)
+  // Workflows page folders (obj 902559): two additive tables, organization only.
+  initAutomationFoldersSchema(db)
+  // Skill usage events (obj 902574): one row per skill load, ids only. Additive
+  // table; the one-time backfill from session_intel.skills_used runs under
+  // runOnce (marker skill_usage_backfill_v1) and labels its rows session_end.
+  initSkillUsage(db)
   // Knowledge-base semantic index (obj 900816): chunk + doc + job tables. The
   // sqlite-vec `kb_vec` table is created lazily by services/kb-semantic/store.ts.
   initKbEmbeddingsSchema(db)
@@ -1146,6 +1170,8 @@ export function initDb(): Database.Database {
   initFullAutoSchema(db)
   // obj 901393: audit of the chat deploy tool ("deploy on your word").
   initChatDeploysSchema(db)
+  // obj 902598: delivery loop (independent review, guarded merge, serial host deploy). Seeded OFF.
+  initDeliveryLoopSchema(db)
   // Needs You bulk triage audit (obj 900869): one batch row + one row per card.
   initBoardTriageSchema(db)
   // Bot visibility (obj 900947): one row per (card, reason) a bot told a person
@@ -1155,8 +1181,6 @@ export function initDb(): Database.Database {
   initDecisionSchema(db)
   // Production issue intake (obj 901771): webhook sources + received signals. Additive tables only.
   initProductionIntakeSchema(db)
-  // Linear intake (issue 21): routes, last-seen issues and delivery ids. Additive tables only.
-  initLinearIntakeSchema(db)
   // Event-log ingest (obj 902181): cursors, the not-stored log and setting_changes. Additive tables only.
   initMemoryIngestSchema(db)
   // Nightly pointer pass over the event log (obj 902188): per-bot sync cursors + run log. Additive tables only.
@@ -1166,6 +1190,8 @@ export function initDb(): Database.Database {
   initLoopsSchema(db)
   // Loop import (obj 902225, LOOPS.md §12.2): one row per dry-run proposal Operator decides on. Additive.
   initLoopImportSchema(db)
+  // Golden tests (obj 902573): runs, case results, model fingerprints, regression dedupe. Additive tables only.
+  initGoldenSchema(db)
   // ── Secret scrubbing on persistence (obj 715532) ──────────────────────────
   // Installed LAST so migrations above run unwrapped. From here on, writes to
   // activity_log / objectives / session_events / … have known secret values and

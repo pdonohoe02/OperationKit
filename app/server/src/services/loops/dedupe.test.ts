@@ -28,6 +28,14 @@ describe('loopKeyFingerprint', () => {
     expect(loopKeyFingerprint({ userId: 3, keyId: 9, bot: 'dev' }, 'acme', 'k2')).not.toBe(base)
   })
 
+  it('takes an MCP OAuth connection (negative grant id) without throwing, distinct from the key with that number', () => {
+    const oauth = loopKeyFingerprint({ userId: 3, keyId: -9 }, 'acme', 'k')
+    expect(oauth).toMatch(/^[0-9a-f]{40}$/)
+    expect(loopKeyFingerprint({ userId: 3, keyId: -9 }, 'acme', 'k')).toBe(oauth)
+    expect(loopKeyFingerprint({ userId: 3, keyId: 9 }, 'acme', 'k')).not.toBe(oauth)
+    expect(loopKeyFingerprint({ userId: 3, keyId: -10 }, 'acme', 'k')).not.toBe(oauth)
+  })
+
   it('refuses a principal that is not a plain id or bot slug', () => {
     expect(() => loopKeyFingerprint({ userId: Number.NaN }, 'acme', 'k')).toThrow(/invalid id/)
     expect(() => loopKeyFingerprint({ userId: -1 }, 'acme', 'k')).toThrow(/invalid id/)

@@ -41,10 +41,11 @@ export function lastWorkedAt(l: Pick<PagedFeedItem, 'last_activity_at' | 'create
 }
 
 /** What happened last, in a few words: "marked it complete", "waiting on you", "last: opened PR #998". */
-export function lastActionText(l: Pick<PagedFeedItem, 'display_status' | 'latest_update' | 'stuck_reason'>): string | null {
+export function lastActionText(l: Pick<PagedFeedItem, 'display_status' | 'latest_update' | 'stuck_reason'> & Partial<Pick<PagedFeedItem, 'needs_person_reason'>>): string | null {
   switch (l.display_status) {
     case 'review': return 'marked it complete'
-    case 'needs_you': return 'waiting on you'
+    // obj 902669: no bot could get it moving, so it waits on a person.
+    case 'needs_you': return l.needs_person_reason ? 'the bots could not unstick it' : 'waiting on you'
     case 'stuck': return l.stuck_reason ? `stuck: ${firstLine(l.stuck_reason, 50)}` : 'stuck'
     case 'closed': return 'closed'
     case 'dropped': return 'dropped'
@@ -80,4 +81,37 @@ export function pinnedAsk(l: Pick<PinnedFeedItem, 'decision' | 'open_decisions'>
 /** The pinned section's heading count text: "3 loops need a decision". */
 export function pinnedSummary(total: number): string {
   return total === 1 ? '1 loop needs a decision' : `${total} loops need a decision`
+}
+
+/**
+ * obj 902669: the line under a Feed row that can be unstuck, beside its Unstick
+ * button. A Stuck loop says why it is stuck (and that its bot was already
+ * woken, when it was); a loop no bot could take says why it needs a person.
+ * Null = the row gets no Unstick strip.
+ */
+export function unstickNote(l: Pick<PagedFeedItem, 'state' | 'display_status' | 'stuck_reason'> & Partial<Pick<PagedFeedItem, 'can_unstick' | 'needs_person_reason' | 'unstick_stage'>>, botName: string): string | null {
+  if (!l.can_unstick || l.state !== 'open') return null
+  if (l.needs_person_reason) return `Needs you: ${l.needs_person_reason}`
+  if (l.display_status !== 'stuck') return null
+  const why = l.stuck_reason ? `Stuck: ${l.stuck_reason}.` : 'Stuck.'
+  return l.unstick_stage === 'owner' || l.unstick_stage === 'fallback' ? `${why} ${botName} was woken to unstick it.` : why
+}
+
+/**
+ * obj 902670: the line over the Feed for decisions on the Needs you badge that
+ * no loop row shows: "1 decision is not on an open loop". Null at zero (no line).
+ */
+export function outsideDecisionsText(count: number): string | null {
+  if (!(count > 0)) return null
+  return count === 1 ? '1 decision is not on an open loop' : `${count} decisions are not on an open loop`
+}
+
+/**
+ * obj 902670: a pinned row shows its newest decision; when the loop holds more
+ * that this person can answer, the meta line says how many ("3 decisions"), so
+ * the rows plus the "not on an open loop" line add up to the Needs you badge.
+ * Null at one or none.
+ */
+export function rowDecisionsText(openDecisions: number): string | null {
+  return openDecisions > 1 ? `${openDecisions} decisions` : null
 }

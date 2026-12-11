@@ -60,6 +60,11 @@ export interface CardWakeScope {
    * about the loop as a whole has `objectiveId = 0` and no cards.
    */
   loopId?: number | null
+  /**
+   * obj 902669: this turn is an UNSTICK wake (a `loop_stuck` wake is in the batch).
+   * `runChatTool` then refuses the merge / deploy tools (lib/unstick-wake.ts).
+   */
+  unstick?: boolean
   host?: CardWakeHost
 }
 

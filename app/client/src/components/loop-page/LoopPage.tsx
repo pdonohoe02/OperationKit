@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
-import { Link, useParams } from 'react-router-dom'
-import { ArrowRightLeft, ChevronLeft, MessageSquareQuote, RotateCcw, Users, XCircle } from 'lucide-react'
+import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { ArrowLeft, ArrowRightLeft, ChevronLeft, MessageSquareQuote, RotateCcw, Users, XCircle } from 'lucide-react'
 import { NEEDS_YOU_LABELS, isNeedsYouReason, type DecisionView } from '@operationkit/shared'
 import { Button, EmptyState, Field, Modal, PageContainer, Select, Skeleton, StatusChip, Textarea, cn } from '../ui'
 import { toast } from '../ui/Toaster'
@@ -12,14 +12,16 @@ import { InlineDecision, useOpenDecisions } from '../decisions/InlineDecision'
 import { useWebSocket } from '../../hooks/useWebSocket'
 import { api, ApiError } from '../../lib/api'
 import { avatarKey, useBotAvatars, type BotAvatarInfo } from '../../lib/botAvatars'
-import { LOOPS_ROUTE } from '../../lib/routes'
+import { LOOPS_ROUTE, feedBackRoute } from '../../lib/routes'
 import { notifyLoopsChanged } from '../loops/loops-api'
-import { formatLoopId, parseLoopId } from '../../../../shared/loops'
+import { LOOP_FYI_LABEL, formatLoopId, parseLoopId } from '../../../../shared/loops'
+import { closeLoop } from '../loops/closeLoops'
 import { forgetCardLoops } from './cardLoops'
 import { LoopCardsSection } from './LoopCardsSection'
 import { LoopReviewActions, LoopReviewPanel } from './LoopReviewPanel'
 import { LoopStatusPill } from './LoopStatusPill'
 import { LoopTimeline } from './LoopTimeline'
+import { UnstickButton } from './UnstickButton'
 import { dayAndTime, loopSummaryLine, originLink, type LoopDetail, type LoopEventView } from './loopView'
 
 /* The loop page, /loops/:id (obj 902223, card 7 of docs/design/LOOPS.md §9.3;
@@ -76,6 +78,8 @@ export function LoopPage({ id, pane = false, onBack, onMissing }: {
   onMissing?: () => void
 } = {}) {
   const params = useParams<{ id: string }>()
+  const navigate = useNavigate()
+  const location = useLocation()
   const loopId = id ?? parseLoopId(params.id ?? '')
   const [detail, setDetail] = useState<LoopDetail | null>(null)
   const [error, setError] = useState<{ status: number; message: string } | null>(null)
@@ -193,6 +197,13 @@ export function LoopPage({ id, pane = false, onBack, onMissing }: {
       Back
     </Button>
   ) : null
+  // A closed or dropped loop (obj 902675): the way back to the Feed, beside Reopen. In the Feed's
+  // drill-in it is the same Back as the header's; on the loop's own page it opens the Feed with
+  // the filters it had when this loop was opened from it.
+  const backToFeed = () => {
+    if (onBack) onBack()
+    else navigate(feedBackRoute((location.state as { feedSearch?: unknown } | null)?.feedSearch))
+  }
   const lead = (title: string) => backButton ?? (!pane && crumbs(title))
   const header = (title: string) => (
     <header className="mb-6 flex flex-col gap-3">
@@ -237,6 +248,7 @@ export function LoopPage({ id, pane = false, onBack, onMissing }: {
   const owner = botInfo(d.owner_bot)
   const canEdit = !!d.viewer?.can_edit && (d.state === 'open' || d.state === 'review')
   const canClose = !!d.viewer?.can_close
+  const canUnstick = !!d.can_unstick && !!d.viewer?.can_edit && d.state === 'open'
   const origin = originLink(d.origin_ref, d.owner_bot)
   const lastGoalChange = (d.goal_changes ?? []).at(-1)
   // A card in Needs you for a reason that is not a decision (its decision is answered above).
@@ -254,6 +266,7 @@ export function LoopPage({ id, pane = false, onBack, onMissing }: {
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
           <h1 className={cn('min-w-0 break-words text-title text-primary', !pane && 'sm:text-page-title')}>{d.title}</h1>
           <LoopStatusPill status={d.display_status} label={d.status_label} />
+          {d.completion_kind === 'fyi' && <span data-testid="loop-fyi" className="text-caption text-secondary">{LOOP_FYI_LABEL}</span>}
         </div>
         <p className="text-body-sm text-secondary" data-testid="loop-summary-line">{loopSummaryLine(d, botName(d.owner_bot))}</p>
         <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-caption text-secondary">
@@ -275,11 +288,28 @@ export function LoopPage({ id, pane = false, onBack, onMissing }: {
             </span>
           )}
           <span className="text-tertiary">{d.workspace}</span>
-          {d.health === 'stuck' && d.stuck_reason && d.state === 'open' && <span className="text-sig-bad-text">Stuck: {d.stuck_reason}</span>}
+          {d.health === 'stuck' && d.stuck_reason && d.state === 'open' && <span className="text-sig-bad-text" data-testid="loop-stuck-reason">Stuck: {d.stuck_reason}</span>}
+          {/* obj 902669: the same wake the sweep queues, right away. Shown on a Stuck loop; a loop that needs a person has it in the note below. */}
+          {canUnstick && !d.needs_person_reason && (
+            <UnstickButton loopId={d.id} loopRef={d.ref} onDone={() => { void load() }} />
+          )}
           {canClose && (d.state === 'open' || d.state === 'review') && (
             <Button size="xs" variant="ghost" leftIcon={<XCircle className="h-3 w-3" />} onClick={() => setAction('drop')} className="ml-auto" data-testid="loop-drop-open">Drop</Button>
           )}
         </div>
+        {d.state === 'open' && d.unstick_stage && d.unstick_stage !== 'person' && d.unstick_stage !== 'handled' && (
+          <p className="text-caption text-secondary" data-testid="loop-unstick-waking">
+            {botName(d.owner_bot)} was woken to unstick this loop{d.unstick_stage === 'fallback' ? ' (the fallback bot)' : ''}. Its answer will show on the timeline.
+          </p>
+        )}
+        {d.state === 'open' && d.needs_person_reason && (
+          <div className="flex flex-wrap items-center gap-2 rounded-lg bg-sig-needs-tint px-3 py-2 text-body-sm text-primary" data-testid="loop-needs-person">
+            <span className="min-w-0 flex-1">
+              <span className="font-medium text-sig-needs-text">This loop needs you.</span> The bots could not get it moving: {d.needs_person_reason}
+            </span>
+            {canUnstick && <UnstickButton loopId={d.id} loopRef={d.ref} label="Try Unstick again" size="sm" onDone={() => { void load() }} />}
+          </div>
+        )}
         {(d.state === 'closed' || d.state === 'dropped') && (
           <div className="flex flex-wrap items-center gap-2 rounded-lg bg-inset px-3 py-2 text-body-sm text-primary" data-testid="loop-ended">
             <span>
@@ -288,8 +318,16 @@ export function LoopPage({ id, pane = false, onBack, onMissing }: {
               {d.closed_at ? ` ${ago(d.closed_at)}` : ''}
               {d.close_note ? `: ${d.close_note}` : '.'}
             </span>
-            {canClose && (
-              <Button size="sm" leftIcon={<RotateCcw className="h-3.5 w-3.5" />} onClick={() => setAction('reopen')} className="ml-auto" data-testid="loop-reopen-open">Reopen</Button>
+            {/* In the Feed's side pane the list is already beside the loop: no button there. */}
+            {(canClose || !pane) && (
+              <div className="ml-auto flex flex-wrap items-center gap-2">
+                {canClose && (
+                  <Button size="sm" leftIcon={<RotateCcw className="h-3.5 w-3.5" />} onClick={() => setAction('reopen')} data-testid="loop-reopen-open">Reopen</Button>
+                )}
+                {!pane && (
+                  <Button size="sm" variant="primary" leftIcon={<ArrowLeft className="h-3.5 w-3.5" />} onClick={backToFeed} data-testid="loop-back-to-feed">Back to Loops</Button>
+                )}
+              </div>
             )}
           </div>
         )}
@@ -414,7 +452,7 @@ export function LoopPage({ id, pane = false, onBack, onMissing }: {
 
       {reviewing && (
         <Modal open onClose={() => setReviewDecision(null)} labelledBy="loop-decision-title" size="lg">
-          <div className="max-h-[80vh] overflow-y-auto p-5" data-testid="loop-decision-dialog">
+          <div className="max-h-[80dvh] overflow-y-auto p-5" data-testid="loop-decision-dialog">
             <p className="text-caption text-secondary">Loop: {d.title} · from {botName(reviewing.agent_slug ?? d.owner_bot)}</p>
             <h2 id="loop-decision-title" className="mb-3 mt-1 text-heading text-primary">{reviewing.briefing.question || 'A decision is waiting'}</h2>
             <DecisionBriefing
@@ -486,12 +524,21 @@ function PersonActionModal({ loop, action, onCancel, onDone }: {
   const [note, setNote] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
+  // obj 902832: Close also marks the loop's safe review cards done, unless the box is unticked.
+  const eligible = action === 'close' ? loop.close_cards?.eligible ?? [] : []
+  const held = action === 'close' ? loop.close_cards?.held ?? [] : []
+  const [alsoCards, setAlsoCards] = useState(true)
   async function submit(e: FormEvent) {
     e.preventDefault()
     if (t.noteRequired && !note.trim()) { setError('A note is required, so the bot knows what to do next.'); return }
     setBusy(true)
     setError(null)
     try {
+      if (action === 'close') {
+        const r = await closeLoop(loop, { closeReviewCards: alsoCards && eligible.length > 0, note: note.trim(), notify: false, after: () => onDone(null) })
+        onDone((r.loop as Partial<LoopDetail> | undefined) ?? null)
+        return
+      }
       const r = await api.post<{ loop?: Partial<LoopDetail> }>(`/loops/${loop.id}/${action}`, { note: note.trim() || undefined })
       toast.success(`${t.done}: ${loop.ref}`)
       onDone(r?.loop ?? null)
@@ -511,6 +558,28 @@ function PersonActionModal({ loop, action, onCancel, onDone }: {
             <Textarea rows={3} value={note} onChange={e => setNote(e.target.value)} autoFocus data-testid="loop-action-note" />
           </Field>
         </div>
+        {eligible.length > 0 && (
+          <label className="mt-3 flex items-start gap-2 text-body-sm text-primary" data-testid="loop-close-cards-option">
+            <input
+              type="checkbox"
+              className="mt-0.5 h-4 w-4 accent-[color:var(--accent-solid)]"
+              checked={alsoCards}
+              onChange={e => setAlsoCards(e.target.checked)}
+              data-testid="loop-close-cards-checkbox"
+            />
+            <span>Also mark {eligible.length} review {eligible.length === 1 ? 'card' : 'cards'} done</span>
+          </label>
+        )}
+        {held.length > 0 && (
+          <div className="mt-3 text-body-sm text-secondary" data-testid="loop-close-held">
+            <p>{held.length === 1 ? 'This card stays open:' : 'These cards stay open:'}</p>
+            <ul className="mt-1 list-disc pl-5">
+              {held.map(h => (
+                <li key={h.id} className="[overflow-wrap:anywhere]">#{h.id} {h.title}: {h.reasons.join(', ')}</li>
+              ))}
+            </ul>
+          </div>
+        )}
         {error && <p role="alert" className="mt-2 text-body-sm text-sig-bad-text">{error}</p>}
         <div className="mt-4 flex justify-end gap-2">
           <Button type="button" variant="ghost" onClick={onCancel}>Cancel</Button>

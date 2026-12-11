@@ -39,7 +39,7 @@ export function parseLoopIdempotencyKey(raw: unknown): string | null {
  * workspace + key. A hash, so the raw key is never stored.
  */
 export function loopKeyFingerprint(who: { userId: number; keyId?: number | null; bot?: string | null }, workspace: string, key: string): string {
-  const principal = `user:${idPart(who.userId)}|key:${who.keyId == null ? '-' : idPart(who.keyId)}|bot:${who.bot == null ? '-' : botPart(who.bot)}`
+  const principal = `user:${idPart(who.userId)}|key:${keyPart(who.keyId)}|bot:${who.bot == null ? '-' : botPart(who.bot)}`
   return crypto.createHash('sha256').update(`${principal}\u0000${workspace}\u0000${key}`).digest('hex').slice(0, 40)
 }
 
@@ -53,6 +53,19 @@ function idPart(v: unknown): number {
   const n = Number(v)
   if (!Number.isSafeInteger(n) || n < 0) throw new Error(`loop fingerprint: invalid id ${JSON.stringify(v)}`)
   return n
+}
+
+/**
+ * A named key is its row id (unchanged, so stored fingerprints still match). An
+ * MCP OAuth connection carries the NEGATIVE grant id (obj 902610); it gets its
+ * own `oauth-<grant>` form so it can neither crash the fingerprint nor collide
+ * with a key row of the same number.
+ */
+function keyPart(v: number | null | undefined): string | number {
+  if (v == null) return '-'
+  const n = Number(v)
+  if (Number.isSafeInteger(n) && n < 0) return `oauth-${idPart(-n)}`
+  return idPart(v)
 }
 
 const BOT_SLUG_RE = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$/

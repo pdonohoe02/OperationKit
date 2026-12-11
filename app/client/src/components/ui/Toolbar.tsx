@@ -39,7 +39,7 @@ export function SearchInput({ wrapClassName, className, ...rest }: SearchInputPr
       <input
         type="search"
         className={cn(
-          'min-h-[44px] w-full rounded-md border border-line bg-surface-2 pl-8 pr-3 text-sm text-fg-0 placeholder:text-fg-3 sm:min-h-[36px]',
+          'min-h-[44px] w-full rounded-md border border-line bg-surface-2 pl-8 pr-3 text-lg text-fg-0 placeholder:text-fg-3 sm:min-h-[36px] sm:text-sm',
           'transition-colors duration-fast ease-out hover:border-line-strong focus:border-accent focus:outline-none focus:ring-1 focus:ring-inset focus:ring-accent',
           className,
         )}

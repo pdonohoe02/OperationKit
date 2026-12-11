@@ -86,10 +86,16 @@ export const BOT_REPLY_POLL_MS = 5000
 export const TURN_POLL_MS = 2000
 /** obj 901392: how often a lane with a follow-up waiting is re-read. */
 export const FOLLOWUP_POLL_MS = 10_000
+/** obj 902646: after the server says a bot message landed, wait this long (several land together) before re-reading the main chat for thread activity. */
+export const THREAD_ACTIVITY_PUSH_DEBOUNCE_MS = 400
+/** obj 902646: the backstop for that push while the chat is open and visible. */
+export const THREAD_ACTIVITY_POLL_MS = 30_000
 export const BOT_REPLY_MAX_POLLS = 60
 export const BOT_REPLY_WINDOW_MS = 15 * 60_000
-/** How long a touch is held on a message before its thread opens. */
-export const LONG_PRESS_MS = 550
+/** How long a touch is held on a message before its action menu opens (shorter than OS ~500ms callout). */
+export const LONG_PRESS_MS = 450
+/** Maximum finger drift (px) allowed during a long-press before cancelling as a scroll. */
+export const LONG_PRESS_MOVE_PX = 10
 
 /** A server timestamp (SQLite 'YYYY-MM-DD HH:MM:SS' UTC or ISO) as epoch ms; 0 if unreadable. */
 export function sentAt(iso: string): number {

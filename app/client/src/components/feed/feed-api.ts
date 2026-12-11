@@ -6,6 +6,7 @@ import type {
 } from '@operationkit/shared'
 import { api } from '../../lib/api'
 import { NEEDS_YOU_CHANGED_EVENT } from '../decisions/DecisionQA'
+import { subscribeServerMessages } from '../../hooks/useWebSocket'
 import {
   LOOPS_CHANGED_EVENT,
   fetchLoopsEnabled,
@@ -27,6 +28,8 @@ export type {
 
      pinned        loops that need a decision (first page only)
      pinned_total  how many need one, even past the pinned cap
+     decisions     obj 902670: the Needs you badge's decisions, split into the
+                   ones on those loops and the ones on no open loop (first page only)
      loops         every other loop: open, then ready for review, then closed,
                    each by last worked on, one page at a time
      next_cursor   the next page; null = the end
@@ -82,9 +85,21 @@ export function useLoopsEnabled(): boolean | null {
   return enabled
 }
 
+/** The first page's `decisions.outside`, as ids; [] from an older server or on anything malformed. */
+export function outsideIdsOf(page: Pick<LoopFeedPageResponse, 'decisions'>): number[] {
+  const ids = page.decisions?.outside
+  return Array.isArray(ids) ? ids.filter((x): x is number => Number.isSafeInteger(x)) : []
+}
+
 export interface LoopFeedPages {
   pinned: PinnedFeedItem[]
   pinnedTotal: number
+  /**
+   * obj 902670: ids of the decisions on the Needs you badge that no loop row
+   * here shows (a card in no loop, or in a closed or dropped loop). Empty when
+   * there are none or the server did not say.
+   */
+  outsideDecisionIds: number[]
   loops: PagedFeedItem[]
   /** The first page is on its way (nothing to show yet). */
   loading: boolean
@@ -112,6 +127,7 @@ function message(e: unknown, fallback: string): string {
 export function useLoopFeedPages(query: FeedQuery | null, pageSize: number = FEED_PAGE_SIZE): LoopFeedPages {
   const [pinned, setPinned] = useState<PinnedFeedItem[]>([])
   const [pinnedTotal, setPinnedTotal] = useState(0)
+  const [outsideDecisionIds, setOutsideDecisionIds] = useState<number[]>([])
   const [loops, setLoops] = useState<PagedFeedItem[]>([])
   const [next, setNext] = useState<string | null>(null)
   const [loading, setLoading] = useState(query !== null)
@@ -150,6 +166,7 @@ export function useLoopFeedPages(query: FeedQuery | null, pageSize: number = FEE
         nextRef.current = page.next_cursor
         setPinned(pins)
         setPinnedTotal(page.pinned_total ?? pins.length)
+        setOutsideDecisionIds(outsideIdsOf(page))
         setLoops(appendPage([], page.loops, pins))
         setNext(page.next_cursor)
         setDisabled(false)
@@ -195,6 +212,7 @@ export function useLoopFeedPages(query: FeedQuery | null, pageSize: number = FEE
     nextRef.current = null
     setPinned([])
     setPinnedTotal(0)
+    setOutsideDecisionIds([])
     setLoops([])
     setNext(null)
     reload()
@@ -207,13 +225,17 @@ export function useLoopFeedPages(query: FeedQuery | null, pageSize: number = FEE
     const onChange = () => reload()
     window.addEventListener(LOOPS_CHANGED_EVENT, onChange)
     window.addEventListener(NEEDS_YOU_CHANGED_EVENT, onChange)
+    const offWs = subscribeServerMessages(msg => {
+      if ((msg as { type?: string }).type === 'decisions_changed') reload()
+    })
     return () => {
       window.removeEventListener(LOOPS_CHANGED_EVENT, onChange)
       window.removeEventListener(NEEDS_YOU_CHANGED_EVENT, onChange)
+      offWs()
     }
   }, [reload])
 
-  return { pinned, pinnedTotal, loops, loading, error, disabled, hasMore: !!next, loadingMore, moreError, loadMore, reload }
+  return { pinned, pinnedTotal, outsideDecisionIds, loops, loading, error, disabled, hasMore: !!next, loadingMore, moreError, loadMore, reload }
 }
 
 /** Whether this browser can watch the end of the list (jsdom and very old browsers cannot). */

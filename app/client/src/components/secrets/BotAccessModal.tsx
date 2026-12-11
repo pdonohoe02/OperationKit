@@ -14,16 +14,20 @@ import { X } from 'lucide-react'
 import { Alert, Button, Checkbox, Field, IconButton, Modal, Textarea } from '../ui'
 import type { SecretSummary } from '@operationkit/shared'
 import { BOT_METHODS, clearBotAccess, saveBotAccess, type BotAccessEntry } from './botAccess'
+import { BrokerOffNotice } from './BrokerOffNotice'
 
 interface Props {
   secret: SecretSummary
   entry: BotAccessEntry | null
   organizations: { slug: string; name: string }[]
+  /** session_secret_access (obj 902603): false shows the amber "broker is off" notice. */
+  brokerEnabled?: boolean | null
+  onTurnOnBroker?: () => Promise<void>
   onClose: () => void
   onSaved: () => void | Promise<void>
 }
 
-export function BotAccessModal({ secret, entry, organizations, onClose, onSaved }: Props) {
+export function BotAccessModal({ secret, entry, organizations, brokerEnabled = null, onTurnOnBroker, onClose, onSaved }: Props) {
   const isGlobal = secret.scopeType === 'global'
   const [hosts, setHosts] = useState((entry?.hosts ?? []).join('\n'))
   const [methods, setMethods] = useState<string[]>(entry?.methods?.length ? entry.methods : [...BOT_METHODS])
@@ -86,6 +90,8 @@ export function BotAccessModal({ secret, entry, organizations, onClose, onSaved 
           </IconButton>
         </div>
         <p className="mb-4 font-mono text-xs text-fg-1">{secret.key}</p>
+
+        {brokerEnabled === false && <BrokerOffNotice onTurnOn={onTurnOnBroker} className="mb-4" />}
 
         <p className="mb-4 rounded-md border border-line bg-surface px-3 py-2 text-xs leading-relaxed text-fg-2">
           Bots never see this value. A bot writes <span className="font-mono text-fg-1">{`{{secret:${secret.key}}}`}</span> in a request;

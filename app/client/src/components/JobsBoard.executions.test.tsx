@@ -135,7 +135,7 @@ let container: HTMLDivElement
 let root: Root
 beforeEach(() => {
   sessionOpened.mockClear()
-  // The lanes live on the Runs tab since obj 900675 (bare /jobs opens the flow charts).
+  // The lanes live on the Scheduled tasks tab since obj 900675 (bare /jobs opens the flow charts).
   window.history.replaceState(null, '', '/jobs?view=runs')
   routinesFixture = [routine({ id: 5, title: 'Nightly agent job', kind: 'ai' }), routine({ id: 6, title: 'Disk check', kind: 'script' })]
   vi.spyOn(globalThis, 'fetch').mockImplementation(async (input: RequestInfo | URL) => {

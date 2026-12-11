@@ -69,6 +69,8 @@ export function timelineTime(iso: string, now: Date = new Date()): string {
 /** What the person has to do for a card in the orange lane, in plain words. */
 export function needsYouReasonText(o: Objective): string[] {
   const out: string[] = []
+  // obj 902605: the last run stopped early — say exactly why ("Stopped: ran out of memory (cap 12g).").
+  if (o.status !== 'working' && o.last_end_sentence) out.push(o.last_end_sentence)
   if (o.ai_review_verdict === 'fail') out.push('The AI review failed. Read its findings, then send it back or mark it done.')
   if (o.ai_review_verdict === 'blocked') out.push('The AI review could not check the work. Look at it yourself.')
   if (o.has_blockers === true || Number(o.has_blockers) > 0) out.push('The bot is blocked and waiting on you.')

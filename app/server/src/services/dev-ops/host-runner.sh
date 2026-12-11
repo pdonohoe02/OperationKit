@@ -10,13 +10,16 @@
 # shipped with, never a file a deploy is rewriting mid-run.
 #
 #   host-runner.sh deploy <SRC> <CONF> <ID> <HEALTH_URL> <HOST_DATA_DIR>
+#   host-runner.sh loop-deploy <SRC> <CONF> <ID> <HEALTH_URL> <HOST_DATA_DIR> <BARE> <TARGET> <CHECKOUT>
+#                                                (the delivery loop, obj 902598)
 #   host-runner.sh src-info <SRC> <CONF>         (read-only, obj 901495)
 #   host-runner.sh <cf-op> <SRC> <CONF>          (request JSON on stdin)
 #        cf-op: access-list | access-add | access-remove
 #               dns-list | dns-upsert | dns-delete | cf-run
 #
 # deploy runs exactly:
-#   sudo bash <SRC>/install/update.sh --config <CONF>
+#   sudo env OK_DEPLOY_LOCK_HELD=1 bash <SRC>/install/update.sh --config <CONF>
+#   (OK_DEPLOY_LOCK_HELD: this runner already holds the deploy lock update.sh takes)
 # (no --skip-cloudflare, no --skip-backup, no force flag — none exists and none
 # is ever added), then waits for the app, runs install/verify.sh and checks
 # HEALTH_URL. If verify or health fails it rolls back with update.sh's own
@@ -28,8 +31,10 @@
 # moves aside).
 #
 # src-info is READ-ONLY: the source folder's HEAD, the `owner/repo` its origin
-# points at (never the URL itself, which could hold a credential) and the head
-# of origin's main (`git ls-remote`, nothing is fetched or changed). It is how
+# points at (never the URL itself, which could hold a credential), the head
+# of origin's main (`git ls-remote`, nothing is fetched or changed) and
+# `update_running` (an update.sh process or an ok-update-* unit is running now; a finished
+# oneshot unit left "active exited" does not count). It is how
 # the app tells "deployed" from "merged, not deployed" (services/dev-ops/end-state.ts).
 #
 # Cloudflare ops read the installer's token from <INSTALL_DIR>/secrets/
@@ -78,17 +83,91 @@ ok_paths
 
 stack_env() { sed -n "s/^$1=//p" "$OK_SECRETS_ENV" 2>/dev/null | tail -1 | sed -e 's/^"//' -e 's/"$//' -e "s/^'//" -e "s/'$//"; }
 
-# ── deploy ───────────────────────────────────────────────────────────────────
-if [ "$ACTION" = deploy ]; then
+# Is an update.sh already running on this server (a person's manual update, Dev's
+# deploy, another install run)? Read-only. Matches a shell running a path ending in
+# install/update.sh; this runner's own text (passed as `bash -c`) names it only as
+# "$SRC/…" or <SRC>/…, which the pattern skips, and our own pids are skipped too.
+# OK_DEVOPS_UPDATE_RE exists only so the runner's tests do not see each other's
+# fake update.sh (the docker proxy gives the host runner no Env at all).
+UPDATE_RE=${OK_DEVOPS_UPDATE_RE:-'(^|[ /])(ba)?sh [^ "$<]*install/update\.sh( |$)'}
+update_running() {
+  local p me=$$ anc=" $$ " q=$PPID
+  while [ -n "$q" ] && [ "$q" -gt 1 ] 2>/dev/null; do anc="$anc$q "; q=$(ps -o ppid= -p "$q" 2>/dev/null | tr -d ' '); done
+  if command -v pgrep >/dev/null 2>&1; then
+    while IFS= read -r p; do
+      [ -z "$p" ] && continue
+      [[ "$anc" == *" $p "* ]] && continue
+      [ "$p" = "$me" ] && continue
+      return 0
+    done < <(pgrep -f -- "$UPDATE_RE" 2>/dev/null)
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    # Columns: UNIT LOAD ACTIVE SUB. A finished oneshot with RemainAfterExit stays
+    # "active exited" forever, so ACTIVE=active alone is not "running": count a unit
+    # only while it is starting/reloading/stopping or its SUB state is a live one.
+    systemctl list-units --all --no-legend --plain 'ok-update-*' 2>/dev/null \
+      | awk '$3 ~ /^(activating|reloading|deactivating)$/ || $4 ~ /^(running|start|start-pre|start-post|reload|stop|stop-post)$/ { f=1 } END { exit !f }' \
+      && return 0
+  fi
+  return 1
+}
+
+# ── deploy / loop-deploy ─────────────────────────────────────────────────────
+# loop-deploy (obj 902598, the delivery loop) is deploy with a pinned target:
+#   host-runner.sh loop-deploy <SRC> <CONF> <ID> <HEALTH_URL> <HOST_DATA_DIR> <BARE> <TARGET_SHA> <CHECKOUT>
+# CHECKOUT is the HOST path of the app's own project checkout (the app fetched the
+# target into it server-side with its own credential; nothing here holds a token).
+# Before the lock: an update.sh already running on this server (a manual update) →
+# failed, step lock (the app retries later). It reads <HOST_DATA_DIR>/dev-ops/loop-deploy-<ID>.request.json (no secret in it:
+# the commits that may ride along and the known foreign-key misses). In order, and
+# a failed PREFLIGHT changes nothing (state failed, step preflight):
+#   1. best-effort `git fetch origin main` into the bare store BARE (FETCH_HEAD only;
+#      a private origin with no credential on the host just fails), then a fetch
+#      from CHECKOUT's origin/main (else its main) into BARE's refs/ok-incoming/main
+#      when origin's main did not already hold TARGET; TARGET must then be in BARE
+#      and an ancestor of (or equal to) that main tip (`not_on_main`, obj 902638);
+#   2. TARGET must descend from BARE's main (non-force fast-forward) and from the
+#      live commit; every first-parent commit live..TARGET must be in the request's
+#      allowed list (ride-along check);
+#   3. the app's read-only foreign-key check: no miss beyond the known list; the
+#      phone Access service token flag and sha256 of client.conf are recorded;
+#   4. `git update-ref refs/heads/main TARGET <old main>` (old-value check), then
+#      sudo bash <SRC>/install/update.sh --config <CONF> --remote <BARE> --ref main
+#      (never --skip-cloudflare, --skip-backup or a force flag);
+#   5. verify.sh + public health as deploy, then the post-checks: /api/health commit
+#      is TARGET, source HEAD is TARGET, an unsigned POST /api/webhooks/github is 401
+#      (local and public), integrity_check ok, no new foreign-key miss, the boot log
+#      says "[startup] Running commit: <TARGET>" and the app is not restarting, the
+#      service token is still configured, client.conf unchanged.
+#   update.sh itself first checks the free disk space (obj 902829): with too little
+#   it changes nothing and this reports state failed, step preflight, code low_disk
+#   with how much is free and how much is needed.
+#   Any failure after step 4 → the deploy rollback (old commit, pre-update images,
+#   backup restore, stack up) plus BARE's main put back; then health again.
+if [ "$ACTION" = deploy ] || [ "$ACTION" = loop-deploy ]; then
   ID=${4:-}; HEALTH=${5:-}; HOSTDATA=${6:-}
   [[ "$ID" =~ ^[0-9]{1,12}$ ]] || { fail_json bad_args "deploy id must be a number"; exit 2; }
   [[ "$HEALTH" =~ ^https://[A-Za-z0-9.-]+(:[0-9]+)?/[A-Za-z0-9._/-]*$ ]] || { fail_json bad_args "health URL must be https"; exit 2; }
   safe_path "$HOSTDATA" || { fail_json bad_args "host data dir is not a plain absolute path"; exit 2; }
+  LOOP=0; BARE=""; TARGET=""; CHECKOUT=""
+  if [ "$ACTION" = loop-deploy ]; then
+    LOOP=1; BARE=${7:-}; TARGET=${8:-}; CHECKOUT=${9:-}
+    { safe_path "$BARE" && [[ "$BARE" == *.git ]]; } || { fail_json bad_args "the bare store is not a plain absolute path ending in .git"; exit 2; }
+    [[ "$TARGET" =~ ^[0-9a-f]{40}$ ]] || { fail_json bad_args "the target must be a full commit sha"; exit 2; }
+    safe_path "$CHECKOUT" || { fail_json bad_args "the app checkout is not a plain absolute path"; exit 2; }
+  fi
   STATUS_DIR=$HOSTDATA/dev-ops
   STATUS=$STATUS_DIR/deploy-$ID.json
+  REQ_FILE=$STATUS_DIR/loop-deploy-$ID.request.json
   LOG_DIR=$OK_DIR/dev-ops
   LOG=$LOG_DIR/deploy-$ID.log
   install -d -m 755 "$STATUS_DIR" "$LOG_DIR"
+  if [ "$LOOP" -eq 1 ] && update_running; then
+    jq -nc --arg id "$ID" '{id:($id|tonumber), state:"failed", step:"lock", message:"an update.sh is already running on this server (a manual or other deploy); nothing was changed"}' > "$STATUS"
+    exit 1
+  fi
+  # The same lock update.sh takes for a manual run (install/lib.sh ok_deploy_lock,
+  # obj 902638); update.sh is told it is held (OK_DEPLOY_LOCK_HELD) when run from here.
   exec 9>"$LOG_DIR/deploy.lock"
   if ! flock -n 9; then
     jq -nc --arg id "$ID" '{id:($id|tonumber), state:"failed", step:"lock", message:"another deploy is already running on this server"}' > "$STATUS"
@@ -98,11 +177,15 @@ if [ "$ACTION" = deploy ]; then
 
   OLD_SHA=$(git -c safe.directory='*' -C "$SRC" rev-parse HEAD 2>/dev/null || echo unknown)
   START_TS=$(date -u +%Y%m%dT%H%M%SZ)
+  START_ISO=$(date -u +%FT%TZ)
   BACKUP=""; NEW_SHA=""
   # Where update.sh fetches from (origin of the code folder), without any login in the URL.
   SOURCE=$(git -c safe.directory='*' -C "$SRC" remote get-url origin 2>/dev/null | sed -E 's#(://)[^/@]*@#\1#' || true)
+  [ "$LOOP" -eq 1 ] && SOURCE=$BARE
   status() { # state step message
-    local tail_txt; tail_txt=$(tail -c 6000 "$LOG" 2>/dev/null || true)
+    local tail_txt=""
+    # The host deploy watcher (obj 902638) asks for no log tail: its result files hold codes, shas and paths only.
+    [ "${OK_DEVOPS_NO_LOG_TAIL:-0}" = 1 ] || tail_txt=$(tail -c 6000 "$LOG" 2>/dev/null || true)
     install -d -m 755 "$STATUS_DIR"
     jq -nc --arg id "$ID" --arg s "$1" --arg step "$2" --arg m "$3" --arg from "$OLD_SHA" --arg to "$NEW_SHA" \
       --arg b "$BACKUP" --arg t "$tail_txt" --arg at "$(date -u +%FT%TZ)" --arg src "$SOURCE" \
@@ -134,15 +217,107 @@ if [ "$ACTION" = deploy ]; then
     printf '%s' "$best"
   }
 
-  echo "== Operation Kit Dev deploy #$ID at $START_TS: $OLD_SHA → origin main"
+  # ── loop-deploy: preflight (refusals change nothing) ──
+  PRE_MAIN=""; MOVED_MAIN=0; CONF_SHA=""; TOKEN_BEFORE=false; FK_KNOWN=""
+  if [ "$LOOP" -eq 1 ]; then
+    refuse() { # code message — nothing was changed
+      status failed preflight "refused before any change ($1): $2"
+      exit 1
+    }
+    BG=(git -c safe.directory='*' --git-dir="$BARE")
+    BARE_OWNER=$(stat -c %U "$BARE" 2>/dev/null || echo root)
+    if [ "$BARE_OWNER" != root ] && [ "$(id -u)" -eq 0 ] && command -v sudo >/dev/null 2>&1; then BG=(sudo -u "$BARE_OWNER" -H "${BG[@]}"); fi
+    [ -f "$REQ_FILE" ] || refuse no_request "the deploy request file is missing"
+    jq -e --arg t "$TARGET" '.target == $t and (.allowed | type == "array")' "$REQ_FILE" >/dev/null 2>&1 || refuse bad_request "the deploy request file does not match this target"
+    FK_KNOWN=$(jq -r '.fk_known // ""' "$REQ_FILE")
+    [ "$("${BG[@]}" rev-parse --is-bare-repository 2>/dev/null </dev/null)" = true ] || refuse no_bare_store "$BARE is not a bare git repository"
+    # obj 902638: TARGET must be ON the private repo's main (an ancestor of, or equal
+    # to, its tip): GitHub's main when the bare store's origin answers (FETCH_HEAD),
+    # else the main the app fetched server-side into its own checkout.
+    ON_MAIN=0
+    if timeout 90 "${BG[@]}" fetch --quiet origin main </dev/null; then
+      "${BG[@]}" cat-file -e "$TARGET^{commit}" </dev/null 2>/dev/null \
+        && "${BG[@]}" merge-base --is-ancestor "$TARGET" FETCH_HEAD </dev/null 2>/dev/null && ON_MAIN=1
+    else
+      echo "WARN: could not fetch origin main into $BARE; trying the app checkout"
+    fi
+    if [ "$ON_MAIN" -eq 0 ]; then
+      timeout 90 "${BG[@]}" fetch --quiet --no-tags "$CHECKOUT" "+refs/remotes/origin/main:refs/ok-incoming/main" </dev/null \
+        || timeout 90 "${BG[@]}" fetch --quiet --no-tags "$CHECKOUT" "+refs/heads/main:refs/ok-incoming/main" </dev/null \
+        || echo "WARN: could not fetch main from the app checkout $CHECKOUT into $BARE"
+      "${BG[@]}" cat-file -e "$TARGET^{commit}" </dev/null 2>/dev/null || refuse target_missing "$TARGET is not in $BARE"
+      "${BG[@]}" merge-base --is-ancestor "$TARGET" refs/ok-incoming/main </dev/null 2>/dev/null && ON_MAIN=1
+    fi
+    [ "$ON_MAIN" -eq 1 ] || refuse not_on_main "$TARGET is not on the private repo's main (it must be an ancestor of, or equal to, main)"
+    PRE_MAIN=$("${BG[@]}" rev-parse refs/heads/main 2>/dev/null </dev/null || true)
+    [[ "$PRE_MAIN" =~ ^[0-9a-f]{40}$ ]] || refuse no_main "$BARE has no main branch"
+    "${BG[@]}" merge-base --is-ancestor "$PRE_MAIN" "$TARGET" </dev/null || refuse not_fast_forward "$TARGET does not descend from main ($PRE_MAIN) in $BARE"
+    [[ "$OLD_SHA" =~ ^[0-9a-f]{40}$ ]] || refuse live_unknown "the live commit could not be read"
+    "${BG[@]}" merge-base --is-ancestor "$OLD_SHA" "$TARGET" </dev/null || refuse live_not_ancestor "the live commit $OLD_SHA is not an ancestor of $TARGET"
+    UNREVIEWED=""
+    while IFS= read -r c; do
+      [ -z "$c" ] && continue
+      jq -e --arg c "$c" '.allowed | index($c) != null' "$REQ_FILE" >/dev/null 2>&1 || UNREVIEWED="$UNREVIEWED ${c:0:12}"
+    done < <("${BG[@]}" rev-list --first-parent "$OLD_SHA..$TARGET" </dev/null)
+    [ -z "$UNREVIEWED" ] || refuse ride_along "commit(s) not from a PR this loop merged or independently passed:$UNREVIEWED"
+    HS=$(app_internal GET /api/internal/delivery-loop/host-status 2>/dev/null </dev/null || true)
+    jq -e '.ok == true and (.fk | type == "object")' >/dev/null 2>&1 <<<"$HS" || refuse host_status "the app's read-only status (foreign keys, service token) could not be read"
+    fk_new() { # host-status JSON → new foreign-key misses beyond FK_KNOWN ("" = none)
+      jq -r --arg known "$FK_KNOWN" '
+        ($known | split(",") | map(gsub("^\\s+|\\s+$"; "") | select(test("^[A-Za-z0-9_]+:[0-9]+$")) | split(":") | {(.[0]): (.[1] | tonumber)}) | add // {}) as $k
+        | [.fk | to_entries[] | select(.value > ($k[.key] // 0)) | "\(.key):\(.value)"] | join(" ")' <<<"$1"
+    }
+    FKN=$(fk_new "$HS")
+    [ -z "$FKN" ] || refuse fk_preflight "new foreign-key misses before the update: $FKN"
+    TOKEN_BEFORE=$(jq -r '.service_token == true' <<<"$HS")
+    CONF_SHA=$(sha256sum "$CONFIG_FILE" | cut -d' ' -f1)
+    if [ "$PRE_MAIN" != "$TARGET" ]; then
+      "${BG[@]}" update-ref refs/heads/main "$TARGET" "$PRE_MAIN" </dev/null || refuse ff_failed "could not fast-forward main in $BARE"
+      MOVED_MAIN=1
+    fi
+  fi
+
+  echo "== Operation Kit $([ "$LOOP" -eq 1 ] && echo 'delivery loop' || echo Dev) deploy #$ID at $START_TS: $OLD_SHA → $([ "$LOOP" -eq 1 ] && echo "$TARGET" || echo 'origin main')"
   status running update "running update.sh"
   # The standard live flow, exactly. update.sh takes the pre-update backup itself.
-  sudo bash "$SRC/install/update.sh" --config "$CONFIG_FILE"
+  if [ "$LOOP" -eq 1 ]; then
+    sudo env OK_DEPLOY_LOCK_HELD=1 bash "$SRC/install/update.sh" --config "$CONFIG_FILE" --remote "$BARE" --ref main
+  else
+    sudo env OK_DEPLOY_LOCK_HELD=1 bash "$SRC/install/update.sh" --config "$CONFIG_FILE"
+  fi
   UPDATE_RC=$?
   NEW_SHA=$(git -c safe.directory='*' -C "$SRC" rev-parse HEAD 2>/dev/null || echo unknown)
   BACKUP=$(find "$OK_DIR/backups" -mindepth 1 -maxdepth 1 -type d -name 'pre-update-*' 2>/dev/null | complete_backups | newest_since)
 
-  FAILED_STEP=""
+  # The delivery loop's post-checks. Prints the first failed check; returns 1 on any.
+  loop_post_checks() {
+    local h c base code hs fkn boot rc run
+    h=$(curl -fsS --max-time 10 http://127.0.0.1:3002/api/health 2>/dev/null || true)
+    c=$(jq -r '.commit // ""' <<<"$h" 2>/dev/null || true)
+    { [[ "$c" =~ ^[0-9a-f]{7,40}$ ]] && [[ "$TARGET" == "$c"* ]]; } || { echo "health-commit: /api/health says ${c:-nothing}, not $TARGET"; return 1; }
+    [ "$NEW_SHA" = "$TARGET" ] || { echo "src-head: the code folder is at $NEW_SHA, not $TARGET"; return 1; }
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-time 10 -X POST -H 'Content-Type: application/json' --data '{}' http://127.0.0.1:3002/api/webhooks/github 2>/dev/null || true)
+    [ "$code" = 401 ] || { echo "webhook-local: an unsigned POST /api/webhooks/github answered $code, not 401"; return 1; }
+    base=${HEALTH%/api/health}
+    code=$(curl -sS -o /dev/null -w '%{http_code}' --max-redirs 0 --max-time 10 -X POST -H 'Content-Type: application/json' --data '{}' "$base/api/webhooks/github" 2>/dev/null || true)
+    [ "$code" = 401 ] || { echo "webhook-public: an unsigned POST $base/api/webhooks/github answered $code, not 401"; return 1; }
+    hs=$(app_internal GET /api/internal/delivery-loop/host-status 2>/dev/null </dev/null || true)
+    jq -e '.ok == true' >/dev/null 2>&1 <<<"$hs" || { echo "host-status: the app's status could not be read after the update"; return 1; }
+    [ "$(jq -r '.integrity // ""' <<<"$hs")" = ok ] || { echo "integrity: PRAGMA integrity_check is not ok"; return 1; }
+    fkn=$(fk_new "$hs")
+    [ -z "$fkn" ] || { echo "foreign-keys: new misses after the update: $fkn"; return 1; }
+    if [ "$TOKEN_BEFORE" = true ] && [ "$(jq -r '.service_token == true' <<<"$hs")" != true ]; then
+      echo "service-token: the phone Access service token is no longer configured"; return 1
+    fi
+    boot=$(docker logs --since "$START_ISO" command-center 2>&1 | grep -o '\[startup\] Running commit: [0-9a-f]*' | tail -1 | awk '{print $NF}')
+    { [ -n "$boot" ] && [[ "$TARGET" == "$boot"* ]]; } || { echo "boot-log: no '[startup] Running commit: ${TARGET:0:12}' since the update (saw ${boot:-none})"; return 1; }
+    read -r rc run < <(docker inspect -f '{{.RestartCount}} {{.State.Running}}' command-center 2>/dev/null || echo "x false")
+    { [ "$rc" = 0 ] && [ "$run" = true ]; } || { echo "crash-loop: the app container restarted $rc time(s) (running: $run)"; return 1; }
+    [ "$(sha256sum "$CONFIG_FILE" | cut -d' ' -f1)" = "$CONF_SHA" ] || { echo "client-conf: client.conf changed during the update"; return 1; }
+    return 0
+  }
+
+  FAILED_STEP=""; POST_MSG=""
   if [ "$UPDATE_RC" -ne 0 ]; then
     FAILED_STEP=update
   else
@@ -152,8 +327,19 @@ if [ "$ACTION" = deploy ]; then
       FAILED_STEP=verify
     else
       status running health "checking $HEALTH"
-      check_health || FAILED_STEP=health
+      if ! check_health; then
+        FAILED_STEP=health
+      elif [ "$LOOP" -eq 1 ]; then
+        status running post-checks "post-checks"
+        sleep "$PAUSE"
+        POST_MSG=$(loop_post_checks) || FAILED_STEP=post-checks
+        echo "post-checks: ${POST_MSG:-all passed}"
+      fi
     fi
+  fi
+  # client.conf must be untouched even when the update itself failed.
+  if [ "$LOOP" -eq 1 ] && [ -n "$CONF_SHA" ] && [ "$(sha256sum "$CONFIG_FILE" | cut -d' ' -f1)" != "$CONF_SHA" ] && [ -z "$FAILED_STEP" ]; then
+    FAILED_STEP=post-checks; POST_MSG="client-conf: client.conf changed during the update"
   fi
 
   if [ -z "$FAILED_STEP" ]; then
@@ -163,18 +349,32 @@ if [ "$ACTION" = deploy ]; then
       status unchanged done "nothing new to deploy: main at ${SOURCE:-the code source} is still $NEW_SHA, the commit this server was already on. No new code went live. The install was re-run on the same commit; verify.sh passed and $HEALTH answers"
       exit 0
     fi
-    status deployed done "deployed $NEW_SHA (was $OLD_SHA); verify.sh passed and $HEALTH answers"
+    status deployed done "deployed $NEW_SHA (was $OLD_SHA); verify.sh passed and $HEALTH answers$([ "$LOOP" -eq 1 ] && echo '; every post-check passed')"
     exit 0
   fi
 
+  put_back_main() { # loop only: BARE's main back where it was, only if it is still at TARGET
+    [ "$LOOP" -eq 1 ] && [ "$MOVED_MAIN" -eq 1 ] || return 0
+    "${BG[@]}" update-ref refs/heads/main "$PRE_MAIN" "$TARGET" </dev/null || echo "WARN: could not put main in $BARE back to $PRE_MAIN"
+  }
+  WHY=$FAILED_STEP; [ -n "$POST_MSG" ] && WHY="$FAILED_STEP ($POST_MSG)"
+
   if [ -z "$BACKUP" ]; then
     # update.sh stops before changing anything when its backup step fails.
-    status failed "$FAILED_STEP" "$FAILED_STEP failed before a pre-update backup existed: nothing was changed, so nothing was rolled back"
+    put_back_main
+    # obj 902829: too little free disk space. update.sh checks it first, exits 28 and
+    # prints one "LOW-DISK:" line (free, needed, the biggest folders: sizes and names
+    # only). Report it as a preflight refusal with that line, not as a failed update.
+    if [ "$UPDATE_RC" -eq 28 ] && LOW=$(grep -a 'LOW-DISK: ' "$LOG" 2>/dev/null | tail -1) && [ -n "$LOW" ]; then
+      status failed preflight "refused before any change (low_disk): ${LOW#*LOW-DISK: }"
+      exit 1
+    fi
+    status failed "$FAILED_STEP" "$WHY failed before a pre-update backup existed: nothing was changed, so nothing was rolled back"
     exit 1
   fi
 
-  echo "== $FAILED_STEP failed — rolling back to $OLD_SHA with $BACKUP"
-  status running rollback "$FAILED_STEP failed; rolling back"
+  echo "== $WHY failed — rolling back to $OLD_SHA with $BACKUP"
+  status running rollback "$WHY failed; rolling back"
   RB_OK=1
   REPO_OWNER=$(stat -c %U "$SRC")
   if [ "$REPO_OWNER" != root ] && command -v sudo >/dev/null 2>&1; then
@@ -191,13 +391,14 @@ if [ "$ACTION" = deploy ]; then
   status running rollback "restored $BACKUP; starting the previous version"
   docker compose --project-name operationkit --env-file "$OK_SETTINGS_ENV" --env-file "$OK_SECRETS_ENV" \
     -f "$SRC/install/docker-compose.yml" up -d || RB_OK=0
+  put_back_main
   NEW_SHA=$(git -c safe.directory='*' -C "$SRC" rev-parse HEAD 2>/dev/null || echo unknown)
   wait_local || true
   if [ "$RB_OK" -eq 1 ] && check_health; then
-    status rolled_back "$FAILED_STEP" "$FAILED_STEP failed after the update; rolled back to $OLD_SHA and restored $BACKUP; $HEALTH answers again"
+    status rolled_back "$FAILED_STEP" "$WHY failed after the update; rolled back to $OLD_SHA and restored $BACKUP; $HEALTH answers again"
     exit 1
   fi
-  status rollback_failed "$FAILED_STEP" "$FAILED_STEP failed and the rollback did not bring $HEALTH back — the site needs a person (log: $LOG)"
+  status rollback_failed "$FAILED_STEP" "$WHY failed and the rollback did not bring $HEALTH back — the site needs a person (log: $LOG)"
   exit 1
 fi
 
@@ -216,10 +417,13 @@ if [ "$ACTION" = src-info ]; then
   if [[ "$SI_URL" =~ github\.com[:/]+([A-Za-z0-9_.-]+)/([A-Za-z0-9_.-]+)/?$ ]]; then
     SI_REPO="${BASH_REMATCH[1]}/${BASH_REMATCH[2]%.git}"
   fi
-  SI_MAIN=$(timeout 25 "${G[@]}" ls-remote origin refs/heads/main 2>/dev/null </dev/null | awk 'NR==1{print $1}' || true)
+  SI_MAIN=""
+  # The host deploy watcher's heartbeat (obj 902638) needs only HEAD + update_running.
+  [ "${OK_DEVOPS_SRC_INFO_NO_REMOTE:-0}" = 1 ] || SI_MAIN=$(timeout 25 "${G[@]}" ls-remote origin refs/heads/main 2>/dev/null </dev/null | awk 'NR==1{print $1}' || true)
   [[ "$SI_HEAD" =~ ^[0-9a-f]{7,64}$ ]] || SI_HEAD=""
   [[ "$SI_MAIN" =~ ^[0-9a-f]{7,64}$ ]] || SI_MAIN=""
-  jq -nc --arg h "$SI_HEAD" --arg r "$SI_REPO" --arg m "$SI_MAIN" '{ok:true, code:"ok", head:$h, origin_repo:$r, origin_main:$m}'
+  SI_UPD=false; update_running && SI_UPD=true
+  jq -nc --arg h "$SI_HEAD" --arg r "$SI_REPO" --arg m "$SI_MAIN" --argjson u "$SI_UPD" '{ok:true, code:"ok", head:$h, origin_repo:$r, origin_main:$m, update_running:$u}'
   exit 0
 fi
 

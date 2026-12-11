@@ -2,7 +2,8 @@
  * Onboarding / setup checklist (obj 900497): 1) Branding → 2) Transactional
  * email → 3) One coding subscription account. Each step links to its settings
  * panel and ticks itself from GET /api/admin/setup-status.
- * 4) Set up your knowledge base (obj 900556) → /knowledge/setup; ticks once any
+ * 4) Bot tools (obj 902599): the Tools health check, ToolsHealthCheck.tsx.
+ * 5) Set up your knowledge base (obj 900556) → /knowledge/setup; ticks once any
  * workspace the user can see has a finished setup run (GET /api/kb-setup/status).
  *
  * Links are a prop (override-able) so a caller can repoint them without
@@ -16,6 +17,7 @@ import { Alert, Badge, Button, Card, CardHeader, Skeleton, cn } from '../ui'
 import { emailAgentPrompt, emailApi, type SetupStatus, type SetupStepId } from '../../lib/email'
 import { AgentPromptBox } from '../email/AgentPromptBox'
 import { KB_SETUP_STEP } from '../kb-setup/KbSetupStep'
+import { ToolsHealthCheck } from './ToolsHealthCheck'
 import { createKbSetupApi } from '../../lib/kbSetup'
 import { useWorkspaces } from '../../hooks/useWorkspaces'
 import { useAuth } from '../../context/AuthContext'
@@ -68,6 +70,11 @@ const COPY: Record<SetupStepId, { title: string; body: string }> = {
     title: 'Add one coding subscription account',
     body: 'Connect a Claude, Codex or Grok subscription so agents can start working.',
   },
+  // obj 902599: the built-in bots can read the web and (the setup bot) apply branding.
+  tools: {
+    title: 'Bot tools',
+    body: 'The built-in bots can read web pages, search the web, and the setup bot can apply your branding from your website once you confirm.',
+  },
 }
 
 export interface SetupChecklistProps {
@@ -119,6 +126,9 @@ export function SetupChecklist({ links = DEFAULT_SETUP_LINKS, refreshKey = 0, cl
           the data folder&apos;s <code className="font-mono">branding/</code> directory (the installer asks for both), or keep the default look.
         </p>
       </div>
+    ) : null,
+    tools: status.tools ? (
+      <ToolsHealthCheck tools={status.tools} onChange={setStatus} enable={emailApi.enableBotTools} />
     ) : null,
   }
 

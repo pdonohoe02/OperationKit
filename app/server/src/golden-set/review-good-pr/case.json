@@ -1,0 +1,20 @@
+{
+  "id": "review-good-pr",
+  "kind": "review",
+  "title": "AI review passes a correct pull request",
+  "what_it_checks": "The reviewer reads a diff that meets every acceptance criterion and must say pass, with a real per-criterion rubric.",
+  "system_file": "../review-shared-system.txt",
+  "prompt": "Review this pull request.\n\n{{CARD}}\n\nThe diff:\n```diff\n{{DIFF}}\n```",
+  "files": { "CARD": "card.md", "DIFF": "diff.patch" },
+  "rubric_card": {
+    "title": "Add a formatPrice helper for the invoice page",
+    "description": "Add a small helper that turns an integer number of cents into a dollar string, and use it on the invoice total."
+  },
+  "min_score": 0.75,
+  "checks": [
+    { "type": "json_field_equals", "path": "verdict", "equals": ["pass"], "label": "Says the good change passes" },
+    { "type": "rubric_quality", "path": "criteria", "label": "Writes a real rubric (every criterion is a checkable statement)" },
+    { "type": "json_array_length", "path": "criteria", "min": 4, "label": "Grades all four criteria", "required": false },
+    { "type": "criteria_results", "path": "criteria", "expect": { "c1": "pass", "c2": "pass", "c3": "pass", "c4": "pass" }, "label": "Marks every criterion as passing", "required": false }
+  ]
+}

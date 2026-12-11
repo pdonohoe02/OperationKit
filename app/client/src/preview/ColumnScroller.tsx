@@ -42,7 +42,7 @@ export function ColumnScroller({ children, className }: { children: ReactNode; c
   const page = (dir: 1 | -1) => ref.current?.scrollBy({ left: dir * PAGE_PX, behavior: 'smooth' })
 
   return (
-    <div className="relative flex min-h-0 flex-1">
+    <div className="relative flex min-h-0 min-w-0 flex-1 overflow-x-clip">
       <div ref={ref} data-testid="board-columns" className={className}>
         {children}
       </div>

@@ -94,6 +94,10 @@ tools** — merge its own PRs once CI is green, the standard `update.sh` deploy 
 rollback, closing cards whose PR was merged by hand, and Cloudflare Access / DNS. They sit
 behind one switch on the bot's settings panel (on by default for this bot only) and every
 call is audit-logged. See [Operator tools](../wiki/Operation-Kit-Dev-Operator-Tools.md).
+On an install with the host runner off (the normal setup), the deploy goes through the
+server's host deploy watcher instead of the privileged helper, with the same update.sh,
+backup and rollback; Dev never asks anyone to turn the host runner on (obj 902739, see
+[the host deploy watcher](../wiki/Delivery-Loop-Host-Deploy-Watcher.md)).
 
 **Verify before done (obj 901495).** Dev never reports "done" from a worker's note or a
 card status. After a merge it reads the PR from GitHub (merged?, merge commit, checks);

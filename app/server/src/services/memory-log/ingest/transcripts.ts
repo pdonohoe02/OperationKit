@@ -57,10 +57,10 @@ function senderActor(sender: unknown): { actor: string; type: MemoryActorType; s
   const label = typeof s.label === 'string' ? s.label : 'unknown'
   const verified = s.verified === true
   // obj 902190: who typed it, ranked like a rule (only a VERIFIED owner stamp is the owner, rank 1).
-  const author: RuleAuthor = kind === 'owner' && verified ? 'owner' : kind === 'member' && verified ? 'member' : kind === 'agent' || kind === 'delegated' || kind === 'api' ? 'bot' : 'system'
+  const author: RuleAuthor = kind === 'owner' && verified ? 'owner' : kind === 'member' && verified ? 'member' : kind === 'agent' || kind === 'delegated' || kind === 'owner_decision' || kind === 'api' ? 'bot' : 'system'
   const stamp = { sender_kind: kind, verified, sender_label: label, author, rank: RULE_RANK[author], ...(author === 'owner' ? { author_basis: 'verified_owner_message' } : {}) }
   if (kind === 'owner' || kind === 'member') return { actor: `user:${username ?? label}`, type: 'person', stamp }
-  if (kind === 'agent' || kind === 'delegated') return { actor: `agent:${label}`, type: 'bot', stamp }
+  if (kind === 'agent' || kind === 'delegated' || kind === 'owner_decision') return { actor: `agent:${label}`, type: 'bot', stamp }
   if (kind === 'api') return { actor: `api:${label}`, type: 'external', stamp }
   return { actor: `system:${label}`, type: 'system', stamp }
 }

@@ -224,6 +224,10 @@ export function SenderTag({ sender }: { sender: MessageSender }) {
     : sender.kind === 'delegated' && sender.delegation
       ? `Approved by ${sender.delegation.bot} on behalf of ${sender.delegation.on_behalf_of} under grant #${sender.delegation.grant_id} (${DELEGATION_ACTION_LABELS[sender.delegation.action] ?? sender.delegation.action})`
     : sender.kind === 'delegated' ? `Agent · ${sender.label} · not verified`
+    // obj 902596: the owner's answer to ONE decision, relayed by an admin key with board:decide.
+    : sender.kind === 'owner_decision' && sender.owner_decision
+      ? `Owner's answer to decision #${sender.owner_decision.decision_id} (option ${sender.owner_decision.chosen}) · ${sender.owner_decision.on_behalf_of} via key ${sender.owner_decision.key_label}`
+    : sender.kind === 'owner_decision' ? `Agent · ${sender.label} · not verified`
     : `System · ${sender.label}`
   return (
     <span

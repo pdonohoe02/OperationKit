@@ -13,6 +13,11 @@
  *     Can a new session start right now? install/verify.sh asks before it
  *     creates its test card, so an install whose only seat the sandbox refuses
  *     fails fast instead of waiting out the card timeout.
+ *
+ *   POST /api/internal/install/browser-smoke (obj 902618)
+ *     The card browser's real smoke test: open a page in the card-browser
+ *     container and read its title. install/verify.sh prints PASS/FAIL from it;
+ *     the result is also what Settings → Browser shows as "last check".
  */
 import { Router } from 'express'
 import { isLocalhost } from '../lib/is-localhost.js'
@@ -24,6 +29,8 @@ import { resolveBrowserPolicy } from '../lib/browser-policy.js'
 import { sharedBrowserEgressProxy } from '../services/browser-egress-proxy.js'
 import { cardBrowserServiceUrl } from '../lib/card-browser-service.js'
 import { PLAYWRIGHT_VERSION, PLAYWRIGHT_MCP_VERSION, CHROMIUM_VERSION } from '../lib/browser-pins.js'
+import { runCardBrowserSmoke } from '../services/card-browser-health.js'
+import { syncSavedLogins } from '../services/card-browser-saved-logins.js'
 
 const router = Router()
 router.use((req, res, next) => {
@@ -98,6 +105,14 @@ router.get('/browser-status', (_req, res) => {
       !policy.allowMetadata &&
       !policy.allowedOrigins.includes('*'),
   })
+})
+
+router.post('/browser-smoke', async (_req, res) => {
+  // Hand the saved logins over first (obj 902618), so verify.sh / update.sh can
+  // say whether the browser has them (counts only, never a cookie).
+  const saved_logins = await syncSavedLogins().catch(() => [])
+  const check = await runCardBrowserSmoke()
+  res.json({ ...check, saved_logins })
 })
 
 export default router

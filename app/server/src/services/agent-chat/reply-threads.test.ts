@@ -12,7 +12,8 @@ import path from 'path'
  *   2. the bot's answer to a thread reply lands IN the thread and the parent's lane is unchanged;
  *   3. the model is handed the parent message, then the thread's earlier replies
  *      (read from the captured request body), and nothing else from the parent's lane;
- *   4. unread thread replies count toward the bot's unread badge;
+ *   4. unread thread replies count toward the bot's unread badge, and clear when the THREAD is read (obj 902646);
+ *   6. the main chat's recent-activity rows: one per thread, ordered by newest reply, never part of Main's history or model context (obj 902646);
  *   5. clearing the parent's lane removes its reply threads; clearing a thread leaves the parent alone.
  */
 process.env.JWT_SECRET = 'test-secret-reply-threads-xxxx'
@@ -24,9 +25,10 @@ process.env.AGENT_FILES_DIR = TMP_AGENTS
 process.env.KNOWLEDGE_BASE_DIR = TMP_KB
 
 const { initDb, getDb } = await import('../../db/index.js')
-const { findAgent, listMessages, clearChat, runTurn, addMessage } = await import('./engine.js')
-const { createThread, listThreads, countOpenThreads, openReplyThread, replyThreadsForLane, replyParentOf, updateThread, ThreadRejected, MAIN_LANE } = await import('./threads.js')
-const { unreadCounts, markRead } = await import('./sidebar.js')
+const { findAgent, listMessages, clearChat, runTurn, submitMessage, addMessage, ChatUnavailableError } = await import('./engine.js')
+const { ProviderUnavailableError } = await import('./providers.js')
+const { createThread, listThreads, countOpenThreads, openReplyThread, replyThreadsForLane, replyThreadActivityForLane, markReplyThreadRead, replyParentOf, updateThread, ThreadRejected, MAIN_LANE } = await import('./threads.js')
+const { unreadCounts, unreadBreakdown, sidebarState, markRead } = await import('./sidebar.js')
 
 const OWNER = 2
 const OTHER = 3
@@ -203,18 +205,139 @@ describe('the parent’s "N replies"', () => {
   })
 })
 
+const botSays = (threadId: number, content: string) =>
+  addMessage(OWNER, 'helper', { role: 'assistant', content, provider: null, model: null, tool_name: null, meta: null }, [], lane(threadId))
+
 describe('unread', () => {
-  it('a bot reply in a thread counts toward the bot’s unread badge until the bot is read', async () => {
+  it('a bot reply in a thread counts toward the bot’s unread badge until the THREAD is read; opening the bot does not read it', async () => {
     await say(MAIN_LANE, 'item')
     const parent = main().find(m => m.role === 'assistant')!
     markRead(OWNER, 'helper')
     expect(unreadCounts(OWNER).get('helper') ?? 0).toBe(0)
     const t = openReplyThread(OWNER, 'helper', parent.id)
     // A reply the bot posts into the thread on its own (after the person's last message there).
-    addMessage(OWNER, 'helper', { role: 'assistant', content: 'late answer', provider: null, model: null, tool_name: null, meta: null }, [], lane(t.thread.id))
+    botSays(t.thread.id, 'late answer')
     expect(unreadCounts(OWNER).get('helper')).toBe(1)
+    expect(unreadBreakdown(OWNER).get('helper')).toEqual({ total: 1, threads: 1 })
+    // Opening the bot reads the main conversation, not the thread nobody opened.
     markRead(OWNER, 'helper')
+    expect(unreadCounts(OWNER).get('helper')).toBe(1)
+    expect(replyThreadsForLane(OWNER, 'helper', MAIN_LANE)[parent.id].unread_count).toBe(1)
+    // Opening the thread reads it, for this person only.
+    expect(markReplyThreadRead(OTHER, 'helper', t.thread.id)).toBe(false)
+    expect(markReplyThreadRead(OWNER, 'second-bot', t.thread.id)).toBe(false)
+    expect(unreadCounts(OWNER).get('helper')).toBe(1)
+    expect(markReplyThreadRead(OWNER, 'helper', t.thread.id)).toBe(true)
     expect(unreadCounts(OWNER).get('helper') ?? 0).toBe(0)
+    expect(replyThreadsForLane(OWNER, 'helper', MAIN_LANE)[parent.id].unread_count).toBe(0)
+    // A later reply is unread again; "Mark as read" on the bot reads every thread.
+    botSays(t.thread.id, 'one more')
+    expect(unreadCounts(OWNER).get('helper')).toBe(1)
+    markRead(OWNER, 'helper', { all: true })
+    expect(unreadCounts(OWNER).get('helper') ?? 0).toBe(0)
+  })
+
+  it('no double count: a thread reply is one unread, beside (not inside) the main and side-thread counts, which are measured as before', async () => {
+    await say(MAIN_LANE, 'item')
+    const parent = main().find(m => m.role === 'assistant')!
+    const side = createThread(OWNER, 'helper', 'Numbers')
+    markRead(OWNER, 'helper')
+    const t = openReplyThread(OWNER, 'helper', parent.id)
+    botSays(t.thread.id, 'thread reply')
+    addMessage(OWNER, 'helper', { role: 'assistant', content: 'main reply', provider: null, model: null, tool_name: null, meta: null }, [], MAIN_LANE)
+    botSays(side.id, 'side reply')
+    expect(unreadBreakdown(OWNER).get('helper')).toEqual({ total: 3, threads: 1 })
+    expect(sidebarState(OWNER, ['helper']).bots.helper).toMatchObject({ unread: true, unread_count: 3, thread_unread_count: 1 })
+    // Reading the thread takes exactly its one reply away.
+    markReplyThreadRead(OWNER, 'helper', t.thread.id)
+    expect(unreadBreakdown(OWNER).get('helper')).toEqual({ total: 2, threads: 0 })
+    // Opening the bot reads main and the named side thread, exactly as before this change.
+    botSays(t.thread.id, 'thread reply two')
+    markRead(OWNER, 'helper')
+    expect(unreadBreakdown(OWNER).get('helper')).toEqual({ total: 1, threads: 1 })
+    // A named side thread has no marker of its own: the thread-read call refuses it.
+    expect(markReplyThreadRead(OWNER, 'helper', side.id)).toBe(false)
+  })
+
+  it('answering in the thread reads it (replying is reading)', async () => {
+    await say(MAIN_LANE, 'item')
+    const parent = main().find(m => m.role === 'assistant')!
+    const t = openReplyThread(OWNER, 'helper', parent.id)
+    botSays(t.thread.id, 'bot first')
+    expect(replyThreadActivityForLane(OWNER, 'helper', MAIN_LANE)[0].unread_count).toBe(1)
+    addMessage(OWNER, 'helper', { role: 'user', content: 'thanks', provider: null, model: null, tool_name: null, meta: null }, [], lane(t.thread.id))
+    expect(replyThreadActivityForLane(OWNER, 'helper', MAIN_LANE)[0].unread_count).toBe(0)
+  })
+})
+
+describe('recent thread activity for the main chat (obj 902646)', () => {
+  const threadOn = (id: number) => openReplyThread(OWNER, 'helper', id).thread.id
+
+  it('is one row per thread, ordered by newest reply; a newer reply moves the row, it does not add one', async () => {
+    await say(MAIN_LANE, 'first question')
+    await say(MAIN_LANE, 'second question')
+    const [p1, p2] = main().filter(m => m.role === 'assistant')
+    const t1 = threadOn(p1.id)
+    const t2 = threadOn(p2.id)
+    // An empty thread is not activity.
+    expect(replyThreadActivityForLane(OWNER, 'helper', MAIN_LANE)).toEqual([])
+
+    botSays(t1, 'reply in **one**')
+    botSays(t2, 'reply in two')
+    let rows = replyThreadActivityForLane(OWNER, 'helper', MAIN_LANE)
+    expect(rows.map(r => r.thread_id)).toEqual([t1, t2])
+    expect(rows[0]).toMatchObject({
+      parent_message_id: p1.id,
+      parent_role: 'assistant',
+      parent_preview: 'ack: first question',
+      reply_count: 1,
+      unread_count: 1,
+      last_reply: { role: 'assistant', preview: 'reply in one' },
+    })
+
+    // Thread one gets another reply: still two rows, thread one is now the latest.
+    const newest = botSays(t1, 'newest reply in one')
+    rows = replyThreadActivityForLane(OWNER, 'helper', MAIN_LANE)
+    expect(rows.map(r => r.thread_id)).toEqual([t2, t1])
+    expect(rows[1]).toMatchObject({ reply_count: 2, unread_count: 2, last_reply: { id: newest.id, preview: 'newest reply in one' } })
+    // The newest reply's id is past every main message, so the row sorts to the bottom of the chat.
+    expect(rows[1].last_reply.id).toBeGreaterThan(Math.max(...main().map(m => m.id)))
+  })
+
+  it('belongs to the parent’s lane and person only', async () => {
+    await say(MAIN_LANE, 'item')
+    const parent = main().find(m => m.role === 'assistant')!
+    const t = threadOn(parent.id)
+    botSays(t, 'a reply')
+    const side = createThread(OWNER, 'helper', 'Side')
+    expect(replyThreadActivityForLane(OWNER, 'helper', lane(side.id))).toEqual([])
+    expect(replyThreadActivityForLane(OWNER, 'helper', lane(t))).toEqual([])
+    expect(replyThreadActivityForLane(OTHER, 'helper', MAIN_LANE)).toEqual([])
+    expect(replyThreadActivityForLane(OWNER, 'second-bot', MAIN_LANE)).toEqual([])
+  })
+
+  it('is a view: Main’s history and Main’s model context hold no thread message', async () => {
+    await say(MAIN_LANE, 'main question')
+    const parent = main().find(m => m.role === 'assistant')!
+    const before = main().map(m => [m.id, m.content])
+    const t = threadOn(parent.id)
+    await say(lane(t), 'THREAD-ONLY person words')
+    botSays(t, 'THREAD-ONLY bot words')
+    expect(replyThreadActivityForLane(OWNER, 'helper', MAIN_LANE)).toHaveLength(1)
+
+    // No row was added to (or changed in) the main lane.
+    expect(main().map(m => [m.id, m.content])).toEqual(before)
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_chat_messages WHERE thread_id IS NULL').get()).toEqual({ n: before.length })
+
+    // The next main turn: the request the model gets has main's messages and nothing from the thread.
+    const seen: Seen[] = []
+    await say(MAIN_LANE, 'next main question', seen)
+    const sent = JSON.stringify(seen[0].body)
+    expect(sent).toContain('main question')
+    expect(sent).toContain('next main question')
+    expect(sent).not.toContain('THREAD-ONLY')
+    expect(sent).not.toContain('Thread context')
+    expect(modelMessages(seen[0]).map(m => m.role)).toEqual(['user', 'assistant', 'user'])
   })
 })
 
@@ -256,5 +379,123 @@ describe('clearing', () => {
     clearChat(OWNER, 'helper', lane(t.thread.id))
     expect(JSON.stringify(main())).toBe(before)
     expect(replyThreadsForLane(OWNER, 'helper', MAIN_LANE)).toEqual({})
+  })
+})
+
+describe('auto-threaded top-level questions (obj 902772)', () => {
+  function askAuto(text: string, seen: Seen[] = [], opts: { clientMsgId?: string; sendAgain?: boolean } = {}) {
+    return submitMessage({
+      userId: OWNER,
+      username: `user${OWNER}`,
+      agent: agent(),
+      text,
+      lane: MAIN_LANE,
+      autoThread: true,
+      clientMsgId: opts.clientMsgId,
+      sendAgain: opts.sendAgain,
+      env: ENV,
+      deps: { fetch: captureFetch(seen, `auto-ack: ${text}`) },
+    })
+  }
+
+  it('stores the question in Main, opens a reply thread automatically, and posts the bot answer inside that thread', async () => {
+    const seen: Seen[] = []
+    const r = await askAuto('What is our Q3 pipeline?', seen)
+    expect(r.queued).toBe(false)
+    expect(r.autoThread).toBeDefined()
+    expect(r.messages).toHaveLength(1)
+    expect(r.messages[0].role).toBe('user')
+    expect(r.messages[0].content).toBe('What is our Q3 pipeline?')
+
+    const threadId = r.autoThread!.thread_id
+    const parentId = r.autoThread!.parent_message_id
+    expect(parentId).toBe(r.messages[0].id)
+
+    // Main contains ONLY the user's question (not the bot's answer).
+    expect(main().map(m => [m.role, m.content])).toEqual([['user', 'What is our Q3 pipeline?']])
+    // The thread contains ONLY the bot's answer (no duplicate user row).
+    expect(listMessages(OWNER, 'helper', { lane: lane(threadId) }).map(m => [m.role, m.content])).toEqual([
+      ['assistant', 'auto-ack: What is our Q3 pipeline?'],
+    ])
+    // Model saw the question directly as a normal user turn (no "[Thread context]" wrapper).
+    const initialFlat = JSON.stringify(modelMessages(seen[0]))
+    expect(initialFlat).toContain('What is our Q3 pipeline?')
+    expect(initialFlat).not.toContain('Thread context')
+    // Never appears in named side threads strip.
+    expect(listThreads(OWNER, 'helper', { includeArchived: true })).toEqual([])
+  })
+
+  it('starts unread in Main and in sidebar until opened; opening the bot does not clear it, opening the thread does', async () => {
+    const r = await askAuto('How many deals closed this week?')
+    const { thread_id: threadId, parent_message_id: parentId } = r.autoThread!
+
+    // Unread in thread_activity, reply_threads, and sidebar breakdown.
+    const act = replyThreadActivityForLane(OWNER, 'helper', MAIN_LANE)
+    expect(act).toHaveLength(1)
+    expect(act[0]).toMatchObject({
+      thread_id: threadId,
+      parent_message_id: parentId,
+      parent_role: 'user',
+      parent_preview: 'How many deals closed this week?',
+      reply_count: 1,
+      unread_count: 1,
+      last_reply: { role: 'assistant', preview: 'auto-ack: How many deals closed this week?' },
+    })
+    expect(replyThreadsForLane(OWNER, 'helper', MAIN_LANE)[parentId]).toMatchObject({ thread_id: threadId, reply_count: 1, unread_count: 1 })
+    expect(unreadBreakdown(OWNER).get('helper')).toEqual({ total: 1, threads: 1 })
+
+    // Opening the bot reads Main only; the auto-thread stays unread.
+    markRead(OWNER, 'helper')
+    expect(unreadBreakdown(OWNER).get('helper')).toEqual({ total: 1, threads: 1 })
+    expect(replyThreadActivityForLane(OWNER, 'helper', MAIN_LANE)[0].unread_count).toBe(1)
+
+    // Opening the thread clears its unread mark.
+    expect(markReplyThreadRead(OWNER, 'helper', threadId)).toBe(true)
+    expect(unreadBreakdown(OWNER).get('helper')).toBeUndefined()
+    expect(replyThreadActivityForLane(OWNER, 'helper', MAIN_LANE)[0].unread_count).toBe(0)
+  })
+
+  it('follow-up replies inside an auto-created thread include the parent question + prior answer in model context', async () => {
+    const r = await askAuto('What is our Q3 pipeline?')
+    const threadId = r.autoThread!.thread_id
+    const seen: Seen[] = []
+    await say(lane(threadId), 'Break that down by rep', seen)
+    const flat = JSON.stringify(modelMessages(seen[0]))
+    const idx = ['What is our Q3 pipeline?', 'auto-ack: What is our Q3 pipeline?', 'Break that down by rep'].map(s => flat.indexOf(s))
+    expect(idx.every(i => i >= 0)).toBe(true)
+    expect([...idx].sort((a, b) => a - b)).toEqual(idx)
+  })
+
+  it('deduplicates retries by client_msg_id and same-text repeats without creating a second thread', async () => {
+    const first = await askAuto('Summarize our open enterprise deals for Q3', [], { clientMsgId: 'auto-dedupe-1234' })
+    const retry = await askAuto('Summarize our open enterprise deals for Q3', [], { clientMsgId: 'auto-dedupe-1234' })
+    expect(retry.duplicate).toBe(true)
+    expect(retry.duplicateBy).toBe('id')
+    expect(retry.autoThread?.thread_id).toBe(first.autoThread?.thread_id)
+    expect(main()).toHaveLength(1)
+
+    const sameText = await askAuto('Summarize our open enterprise deals for Q3', [], { clientMsgId: 'auto-dedupe-9999' })
+    expect(sameText.duplicate).toBe(true)
+    expect(sameText.duplicateBy).toBe('text')
+    expect(sameText.autoThread?.thread_id).toBe(first.autoThread?.thread_id)
+    expect(main()).toHaveLength(1)
+  })
+
+  it('rolls back both the parent question and empty auto-thread if no AI seat can take the turn', async () => {
+    const failingFetch = (async () => { throw new ProviderUnavailableError('No seat free', 'no_seat') }) as unknown as typeof fetch
+    await expect(
+      submitMessage({
+        userId: OWNER,
+        username: `user${OWNER}`,
+        agent: agent(),
+        text: 'Will this fail cleanly?',
+        lane: MAIN_LANE,
+        autoThread: true,
+        env: ENV,
+        deps: { fetch: failingFetch },
+      }),
+    ).rejects.toThrow(ChatUnavailableError)
+    expect(main()).toEqual([])
+    expect(getDb().prepare('SELECT COUNT(*) AS n FROM agent_chat_threads').get()).toEqual({ n: 0 })
   })
 })

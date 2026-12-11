@@ -79,6 +79,7 @@ describe('buildSpawnEnv — USE_SCOPED_SECRETS OFF: zero new keys', () => {
       // no connection seeded it is the only Google key ('absent'); the token keys
       // appear only on the connected branch (session-google-credential.test.ts).
       'GOOGLE_WORKSPACE_CONNECTION',
+      'GOOGLE_WORKSPACE_ABSENT_REASON', // obj 902591
       'WORKSPACE_MCP_CREDENTIALS_DIR',
       'CC_ACTING_USER_ID',
     ])
@@ -269,6 +270,7 @@ describe('buildSpawnEnv — USE_SCOPED_SECRETS ON: scoped set merged', () => {
       // no connection seeded it is the only Google key ('absent'); the token keys
       // appear only on the connected branch (session-google-credential.test.ts).
       'GOOGLE_WORKSPACE_CONNECTION',
+      'GOOGLE_WORKSPACE_ABSENT_REASON', // obj 902591
       'WORKSPACE_MCP_CREDENTIALS_DIR',
       'CC_ACTING_USER_ID',
     ])

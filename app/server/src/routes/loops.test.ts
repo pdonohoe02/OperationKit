@@ -667,3 +667,78 @@ describe('a key with no workspace list acts as its person (obj 902335)', () => {
     expect((await call('GET', `/api/loops?workspace=${B}`, bearer(keyA))).status).toBe(403)
   })
 })
+
+describe('Unstick: a person asks the owner bot to pick a stuck loop up now (obj 902669)', () => {
+  let stuckLoop: number
+  const timeline = (id: number) => getDb().prepare('SELECT kind, actor_type, actor, body, meta FROM loop_events WHERE loop_id = ? ORDER BY id').all(id) as Array<{ kind: string; actor_type: string; actor: string; body: string | null; meta: string | null }>
+  const stuckWakes = (id: number) => getDb().prepare("SELECT slug, need_kind, status, user_id FROM bot_card_wakes WHERE loop_id = ? AND objective_id = 0").all(id)
+
+  beforeAll(async () => {
+    // A real, installed chat bot that may work in workspace A, so the wake can be routed.
+    fs.mkdirSync(path.join(TMP_AGENTS, 'dev-bot'), { recursive: true })
+    fs.writeFileSync(path.join(TMP_AGENTS, 'dev-bot', 'agent.yaml'), 'name: Dev Bot\nsystem_prompt: You are Dev Bot.\nknowledge_folders: []\ntools: [create_objective]\nversion: 1.0.0\nauthor: Test\n')
+    const { clearInstalledChatBotCache } = await import('../services/bots/card-owner.js')
+    const { setBotWorkspaces } = await import('../services/agent-chat/bot-workspaces.js')
+    clearInstalledChatBotCache()
+    setBotWorkspaces('dev-bot', [A], 'test')
+    const made = await startLoop(asUser(MEMBER), { title: 'Stuck loop for the Unstick button' })
+    expect(made.status).toBe(201)
+    stuckLoop = made.json.loop.id
+    getDb().prepare("UPDATE loops SET health = 'stuck', stuck_reason = 'no card is open and dev-bot has done nothing on it for 67 hours', stuck_since = ? WHERE id = ?").run(new Date().toISOString(), stuckLoop)
+  })
+
+  it('the loop reads Stuck and says Unstick can be pressed', async () => {
+    const r = await call('GET', `/api/loops/${stuckLoop}`, asUser(MEMBER))
+    expect(r.json).toMatchObject({ display_status: 'stuck', can_unstick: true, needs_person_reason: null })
+  })
+
+  it('never a bot, an agent key or a bearer token; a loop outside your view is a 404', async () => {
+    expect((await call('POST', `/api/loops/${stuckLoop}/unstick`, bearer(keyA), {})).status).toBe(403)
+    expect((await call('POST', `/api/loops/${stuckLoop}/unstick`, bearer(keyAll), { as_bot: 'dev-bot' })).status).toBe(403)
+    const viaBearer = await call('POST', `/api/loops/${stuckLoop}/unstick`, asBearer(MEMBER), {})
+    expect(viaBearer.status).toBe(403)
+    expect(viaBearer.json.code).toBe('browser_only')
+    expect((await call('POST', `/api/loops/${stuckLoop}/unstick`, asUser(ONLY_B), {})).status).toBe(404)
+    expect(stuckWakes(stuckLoop)).toEqual([])
+    expect(timeline(stuckLoop).some(e => e.kind === 'unstick_wake')).toBe(false)
+  })
+
+  it('a person in the browser: the owner bot is woken and the timeline records who pressed', async () => {
+    const r = await call('POST', `/api/loops/${stuckLoop}/unstick`, asUser(MEMBER), {})
+    expect(r.status).toBe(200)
+    expect(r.json.unstick).toMatchObject({ stage: 'owner', bot: 'dev-bot', woken: true, message: 'dev-bot was woken to unstick it.' })
+    expect(stuckWakes(stuckLoop)).toEqual([{ slug: 'dev-bot', need_kind: 'loop_stuck', status: 'pending', user_id: MEMBER }])
+    const pressed = timeline(stuckLoop).filter(e => e.kind === 'unstick_wake')
+    expect(pressed).toHaveLength(1)
+    expect(pressed[0]).toMatchObject({ actor_type: 'person', actor: String(MEMBER) })
+    expect(pressed[0].body).toMatch(/^Woken to unstick: dev-bot was asked to get this loop moving \(Unstick was pressed\)\./)
+    expect(JSON.parse(pressed[0].meta as string)).toMatchObject({ trigger: 'button', requested_by_user_id: MEMBER })
+    // The response carries the fresh loop page, timeline included.
+    expect((r.json.loop.timeline.events as Array<{ kind: string }>).some(e => e.kind === 'unstick_wake')).toBe(true)
+    // Pressing approves nothing and moves nothing: still open, same owner.
+    expect(r.json.loop).toMatchObject({ state: 'open', owner_bot: 'dev-bot' })
+  })
+
+  it('no bot can take it → 200 with the reason, and the loop reads Needs you', async () => {
+    const made = await startLoop(asUser(MEMBER), { title: 'Stuck loop nobody can take', owner_bot: 'legal-bot' })
+    const id = made.json.loop.id
+    getDb().prepare("UPDATE loops SET health = 'stuck', stuck_reason = 'no update for 60 hours' WHERE id = ?").run(id)
+    const r = await call('POST', `/api/loops/${id}/unstick`, asUser(MEMBER), {})
+    expect(r.status).toBe(200)
+    expect(r.json.unstick.stage).toBe('person')
+    expect(r.json.unstick.reason).toContain('its owner bot legal-bot could not be woken (legal-bot is not an installed chat bot)')
+    expect(r.json.loop).toMatchObject({ display_status: 'needs_you', can_unstick: true })
+    expect(r.json.loop.needs_person_reason).toContain('no bot could take this loop')
+    const kinds = timeline(id).map(e => e.kind)
+    expect(kinds).toEqual(expect.arrayContaining(['unstick_failed', 'needs_person']))
+    // The first line of the attempt carries the person who pressed.
+    expect(timeline(id).find(e => e.kind === 'unstick_failed')).toMatchObject({ actor_type: 'person', actor: String(MEMBER) })
+  })
+
+  it('a loop that is not stuck is a 409', async () => {
+    const made = await startLoop(asUser(MEMBER), { title: 'Healthy loop, nothing to unstick' })
+    const r = await call('POST', `/api/loops/${made.json.loop.id}/unstick`, asUser(MEMBER), {})
+    expect(r.status).toBe(409)
+    expect(r.json.code).toBe('not_stuck')
+  })
+})

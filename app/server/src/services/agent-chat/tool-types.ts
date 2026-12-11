@@ -99,6 +99,12 @@ export interface ToolOutcome {
   followup_id?: number
   /** obj 901764: a breakdown this call proposed — the chat renders it, editable, with Approve and start. */
   outcome_proposal_id?: number
+  /** obj 902671: an existing breakdown this call revised in place — the chat updates that card, it never adds a second one. */
+  outcome_proposal_revised_id?: number
+  /** obj 902599: a branding preview this call made (or applied) — the chat renders it with swatches, logos and Apply. */
+  branding_proposal_id?: string
+  /** obj 902617: a request_secret form this call opened — the chat renders the masked form. */
+  secret_request_id?: number
   /** obj 901028: an image this tool call attaches to the reply — rendered inline, same as a pasted screenshot. */
   images?: IncomingImage[]
 }

@@ -10,16 +10,34 @@ process.env.DB_PATH = TMP_DB
 const { initDb, getDb } = await import('../../db/index.js')
 const {
   ALLOWED_IMAGE_TYPES,
+  MAX_ATTACHMENTS_PER_MESSAGE,
   MAX_IMAGES_PER_MESSAGE,
   deleteAttachmentsForChat,
+  extractAttachmentText,
+  formatDocumentsForModel,
   getAttachment,
   imageDataForMessage,
   ImageRejected,
   imagesForMessages,
+  parseIncomingAttachments,
   parseIncomingImages,
   saveImages,
   sniffImageType,
 } = await import('./attachments.js')
+
+/** Minimal valid text PDF that the built-in pure-JS extractor reads cleanly. */
+function makeMinimalPdf(text: string): Buffer {
+  const safe = text.replace(/\\/g, '\\\\').replace(/\(/g, '\\(').replace(/\)/g, '\\)')
+  const stream = `BT /F1 12 Tf 72 720 Td (${safe}) Tj ET`
+  const body =
+    '%PDF-1.4\n' +
+    '1 0 obj << /Type /Catalog /Pages 2 0 R >> endobj\n' +
+    '2 0 obj << /Type /Pages /Kids [3 0 R] /Count 1 >> endobj\n' +
+    '3 0 obj << /Type /Page /Parent 2 0 R /Contents 4 0 R >> endobj\n' +
+    `4 0 obj << /Length ${Buffer.byteLength(stream, 'latin1')} >> stream\n${stream}\nendstream endobj\n` +
+    '%%EOF\n'
+  return Buffer.from(body, 'latin1')
+}
 
 /** Smallest real PNG: 1×1 transparent. */
 const PNG_B64 =
@@ -120,5 +138,100 @@ describe('storage', () => {
 
     expect(deleteAttachmentsForChat(2, 'pa')).toBe(1)
     expect(getAttachment(stored[0].id)).toBeNull()
+  })
+})
+
+describe('parseIncomingAttachments (PDF, CSV, TXT, MD — obj 902815)', () => {
+  it('accepts images alongside PDF, CSV, TXT, and Markdown documents', () => {
+    const pdfBuf = makeMinimalPdf('Pricing tier Enterprise costs 999 USD per month')
+    const csvBuf = Buffer.from('tier,price\nStarter,49\nPro,199\n', 'utf8')
+    const txtBuf = Buffer.from('Quarterly goals: ship L-27 Phase A4.', 'utf8')
+    const mdBuf = Buffer.from('# Launch Plan\n- Ship document attachments\n', 'utf8')
+
+    const parsed = parseIncomingAttachments([
+      { name: 'pricing-v2.pdf', media_type: 'application/pdf', data: pdfBuf.toString('base64') },
+      { name: 'tiers.csv', media_type: 'application/vnd.ms-excel', data: csvBuf.toString('base64') },
+      { name: 'notes.txt', media_type: 'text/plain', data: txtBuf.toString('base64') },
+      { name: 'plan.md', data: mdBuf.toString('base64') },
+    ])
+    expect(parsed.map(p => p.media_type)).toEqual(['application/pdf', 'text/csv', 'text/plain', 'text/markdown'])
+    expect(parsed.map(p => p.name)).toEqual(['pricing-v2.pdf', 'tiers.csv', 'notes.txt', 'plan.md'])
+  })
+
+  it('rejects fake PDFs, binary payloads disguised as text, unsupported types, and over-limit attachments', () => {
+    expect(() => parseIncomingAttachments([
+      { name: 'fake.pdf', media_type: 'application/pdf', data: Buffer.from('not a pdf').toString('base64') },
+    ])).toThrow(/not a valid PDF/)
+
+    expect(() => parseIncomingAttachments([
+      { name: 'bin.txt', media_type: 'text/plain', data: Buffer.from([0x00, 0x01, 0x02, 0x03]).toString('base64') },
+    ])).toThrow(/not appear to be a readable text file/)
+
+    expect(() => parseIncomingAttachments([
+      { name: 'evil.svg', media_type: 'image/svg+xml', data: Buffer.from('<svg/>').toString('base64') },
+    ])).toThrow(/PDF, CSV, TXT, MD/)
+
+    const hugePdf = Buffer.concat([Buffer.from('%PDF-1.4\n'), Buffer.alloc(6 * 1024 * 1024)]).toString('base64')
+    expect(() => parseIncomingAttachments([
+      { name: 'huge.pdf', media_type: 'application/pdf', data: hugePdf },
+    ])).toThrow(/too big/)
+
+    const one = { name: 'a.txt', media_type: 'text/plain', data: Buffer.from('hi').toString('base64') }
+    expect(() => parseIncomingAttachments(Array.from({ length: MAX_ATTACHMENTS_PER_MESSAGE + 1 }, () => one)))
+      .toThrow(/up to 4 files/)
+  })
+})
+
+describe('extractAttachmentText & formatDocumentsForModel (obj 902815)', () => {
+  it('extracts PDF, CSV, TXT, and MD text safely', () => {
+    const pdf = extractAttachmentText({
+      name: 'pricing-v2.pdf',
+      media_type: 'application/pdf',
+      bytes: makeMinimalPdf('Enterprise Plan Pricing Summary'),
+    })
+    expect(pdf.text).toContain('Enterprise Plan Pricing Summary')
+    expect(pdf.truncated).toBe(false)
+
+    const csv = extractAttachmentText({
+      name: 'leads.csv',
+      media_type: 'text/csv',
+      bytes: Buffer.from('company,owner\nAcme,Operator\n', 'utf8'),
+    })
+    expect(csv.text).toContain('Acme')
+    expect(csv.text).toContain('Operator')
+
+    const md = extractAttachmentText({
+      name: 'spec.md',
+      media_type: 'text/markdown',
+      bytes: Buffer.from('# Spec\nShip PDF support.', 'utf8'),
+    })
+    expect(md.text).toContain('Ship PDF support.')
+  })
+
+  it('redacts secret-shaped values and truncates long documents with a clear notice', () => {
+    const secret = 'sk-ant-api03-' + 'A'.repeat(40)
+    const body = `Header line\nAPI key: ${secret}\n` + 'x'.repeat(500)
+    const out = extractAttachmentText(
+      { name: 'config.txt', media_type: 'text/plain', bytes: Buffer.from(body, 'utf8') },
+      { maxChars: 120 },
+    )
+    expect(out.text).not.toContain(secret)
+    expect(out.text).toContain('[REDACTED:')
+    expect(out.redactedCount).toBeGreaterThan(0)
+    expect(out.truncated).toBe(true)
+    expect(out.text).toContain('[Truncated: showing the first 120')
+  })
+
+  it('handles encrypted or unreadable PDFs gracefully without throwing', () => {
+    const encryptedPdf = Buffer.from(
+      '%PDF-1.4\n1 0 obj << /Type /Catalog >> endobj\ntrailer << /Root 1 0 R /Encrypt 2 0 R >>\n%%EOF\n',
+      'latin1',
+    )
+    const out = extractAttachmentText({ name: 'locked.pdf', media_type: 'application/pdf', bytes: encryptedPdf })
+    expect(out.text).toMatch(/encrypted or password-protected/i)
+
+    const formatted = formatDocumentsForModel([{ name: 'locked.pdf', media_type: 'application/pdf', bytes: encryptedPdf }])
+    expect(formatted).toContain('[Attached document: locked.pdf')
+    expect(formatted).toContain('[/Attached document]')
   })
 })

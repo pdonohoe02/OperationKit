@@ -29,7 +29,7 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
     name: 'create_objective',
     access: 'write',
     scope: 'board:write',
-    description: 'Create a card in an explicit workspace. type=project lands in planning; bug/task land in queue. start=true also launches the session for a queued task/bug in the same call (needs board:start; the result says started or why not — a session_cap means the card EXISTS in queue: start it later, never re-create). ALWAYS pass idempotency_key (a fresh UUID per intended card, reused verbatim on retry) so a retry returns the original card. Read first: search_objectives so you do not duplicate work. owner_bot: set to your own exact Grok bot name so needs_agent wakes reach you via the General; null/omitted = unowned (CoS handles it).',
+    description: 'Create a card in an explicit workspace. type=project lands in planning; bug/task land in queue. start=true also launches the session for a queued task/bug in the same call (needs board:start; the result says started or why not — a session_cap means the card EXISTS in queue: start it later, never re-create). ALWAYS pass idempotency_key (a fresh UUID per intended card, reused verbatim on retry) so a retry returns the original card. Read first: search_objectives so you do not duplicate work. owner_bot: set to your own exact Grok bot name so needs_agent wakes reach you via the General; null/omitted = unowned (CoS handles it). model omitted = the board default, the same model a card made in the app gets.',
     inputSchema: {
       type: 'object',
       required: ['title', 'workspace'],
@@ -37,7 +37,8 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
         title: { type: 'string' },
         workspace: { type: 'string', description: 'REQUIRED workspace slug (see list_workspaces). There is no default.' },
         description: { type: 'string', description: 'The brief the coding agent will work from' },
-        project: { type: 'string', description: 'Git repo folder name under /home/operator/projects' },
+project: { type: 'string', description: 'The card\'s project: a board project name or a registered repo name (or owner/repo) in THIS workspace (list_workspaces / list_projects show them). It is resolved to project_id and the repo the session runs in; a name that matches neither is refused (400) with the registered list, so the card is never filed unable to start. Omit for a card with no repo.' },
+        project_id: { type: 'integer', description: 'Board project id in this workspace (the same id cards made in the app carry). Wins over project text. Must belong to the card\'s workspace.' },
         type: { type: 'string', enum: ['project', 'bug', 'task'] },
         agent_context: { type: 'string', description: 'Agent slug (see list_agents)' },
         parent_id: { type: 'integer' },
@@ -65,7 +66,7 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
         throw new ToolError(400, `Unknown or inaccessible workspace '${workspace}'. Use one of: ${slugs.join(', ') || '(none)'}`)
       }
       const idem = strArg(a, 'idempotency_key')
-      const body = pick(a, ['title', 'description', 'workspace', 'project', 'type', 'agent_context', 'parent_id', 'completion_goal', 'create_pr', 'model', 'effort', 'start', 'owner_bot', 'queue_hold', 'blocked_by'])
+      const body = pick(a, ['title', 'description', 'workspace', 'project', 'project_id', 'type', 'agent_context', 'parent_id', 'completion_goal', 'create_pr', 'model', 'effort', 'start', 'owner_bot', 'queue_hold', 'blocked_by'])
       let row: Record<string, unknown>
       try {
         row = await rest('POST', '/api/objectives', body, idem ? { 'Idempotency-Key': idem } : undefined)
@@ -84,7 +85,7 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
       const start = row.start as { started?: boolean; reason?: string } | undefined
       const how = start ? (start.started ? 'and started it' : `but did not start it (${start.reason})`) : `in ${row.status}`
       return receipt(`Created #${row.id} "${row.title}" in ${row.workspace} ${how}.`, row, {
-        ...pick(row, ['type', 'project', 'agent_context', 'parent_id', 'origin', 'agent_key_label', 'owner_bot']),
+        ...pick(row, ['type', 'project', 'project_id', 'model', 'agent_context', 'parent_id', 'origin', 'agent_key_label', 'owner_bot']),
         ...(start ? { start } : {}),
       })
     },
@@ -93,7 +94,7 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
     name: 'update_objective',
     access: 'write',
     scope: 'board:write',
-    description: 'Edit a card\'s fields (title, description, completion goal, agent, project, model, effort, owner_bot, create_pr, queue_hold, blocked_by). Only the fields you pass change. create_pr: true = the session opens its own pull request; it can only change before a session has started the card (409 create_pr_locked after). owner_bot: set to your own exact Grok bot name to claim the card; null clears it (unowned: the General handles its needs). Does not start, stop or move it — use update_status / start_objective for that.',
+    description: 'Edit a card\'s fields (title, description, completion goal, agent, project, project_id, model, effort, owner_bot, create_pr, queue_hold, blocked_by). Only the fields you pass change. create_pr: true = the session opens its own pull request; it can only change before a session has started the card (409 create_pr_locked after). owner_bot: set to your own exact Grok bot name to claim the card; null clears it (unowned: the General handles its needs). Does not start, stop or move it — use update_status / start_objective for that.',
     inputSchema: {
       type: 'object',
       required: ['id'],
@@ -103,7 +104,8 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
         description: { type: 'string' },
         completion_goal: { type: 'string' },
         agent_context: { type: 'string' },
-        project: { type: 'string' },
+        project: { type: 'string', description: 'The card\'s project: a board project name or a registered repo name (or owner/repo) in THIS workspace (list_workspaces / list_projects show them). It is resolved to project_id and the repo the session runs in; a name that matches neither is refused (400) with the registered list, so the card is never filed unable to start. ' },
+        project_id: { type: 'integer', description: 'Board project id in this workspace (the same id cards made in the app carry). Wins over project text. Must belong to the card\'s workspace.' },
         model: { type: 'string' },
         effort: { type: 'string', enum: ['normal', 'high', 'ultracode'] },
         owner_bot: OWNER_BOT_SCHEMA,
@@ -114,7 +116,7 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
     },
     run: async (a, rest) => {
       const id = idArg(a)
-      const fields = pick(a, ['title', 'description', 'completion_goal', 'agent_context', 'project', 'model', 'effort', 'owner_bot', 'create_pr', 'queue_hold', 'blocked_by'])
+      const fields = pick(a, ['title', 'description', 'completion_goal', 'agent_context', 'project', 'project_id', 'model', 'effort', 'owner_bot', 'create_pr', 'queue_hold', 'blocked_by'])
       if (Object.keys(fields).length === 0) throw new ToolError(400, 'pass at least one field to change')
       const row = await rest('PUT', `/api/objectives/${id}`, fields)
       // obj 900309: owner_bot is echoed on EVERY update, not only when it was the
@@ -202,7 +204,7 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
     name: 'send_message',
     access: 'write',
     scope: 'board:write',
-    description: 'Send a follow-up into a card thread; starts or resumes its worker. Use this instead of creating a new card for the same work. Pass idempotency_key so a retry never sends twice. Fails on done/cancelled cards — reopen (update_status queue) only if the human asked. approval: set ONLY when this message approves a merge, prod_migration or deploy on the owner\'s behalf under a grant they gave you (Settings → Bots → Approve on my behalf); pass owner_bot = your exact bot name. Without an active grant for you, this card\'s workspace and that action the message is refused (403) — then ask the owner to approve on the card themselves. approval=merge on a card with a pull request squash-merges it server-side and then marks the card done, ONLY when the card is in review, its AI review verdict is pass, CI is green and the PR is cleanly mergeable (not money-path, not a project); otherwise it is refused (409, code says why) and nothing is merged.',
+    description: 'Send a follow-up into a card thread. On a card that is working or in review it resumes (or queues for) its worker. On a card waiting in queue or planning it does NOT start it: the message is stored and handed to the worker when the card next starts (result delivery=stored_for_next_start) — pass wake: true only when you mean "start it now with this message". The worker reads it as an unverified agent relay: it can never approve anything, even when it quotes the owner. To relay the owner\'s answer to an open decision on the card, use answer_decision instead (list_decisions finds it). Use this instead of creating a new card for the same work. Pass idempotency_key so a retry never sends twice. Fails on done/cancelled cards — reopen (update_status queue) only if the human asked. approval: set ONLY when this message approves a merge, prod_migration or deploy on the owner\'s behalf under a grant they gave you (Settings → Bots → Approve on my behalf); pass owner_bot = your exact bot name. Without an active grant for you, this card\'s workspace and that action the message is refused (403) — then ask the owner to approve on the card themselves. approval=merge on a card with a pull request squash-merges it server-side and then marks the card done, ONLY when the card is in review, its AI review verdict is pass, CI is green and the PR is cleanly mergeable (not money-path, not a project); otherwise it is refused (409, code says why) and nothing is merged.',
     inputSchema: {
       type: 'object',
       required: ['id', 'message'],
@@ -210,6 +212,7 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
         id: ID_SCHEMA,
         message: { type: 'string' },
         idempotency_key: { type: 'string', description: 'Sent as the Idempotency-Key header (24h replay)' },
+        wake: { type: 'boolean', description: 'Only for a card in queue or planning: true = start it now with this message. Default false = store the message for its next start. Ignored on working / review cards.' },
         approval: { type: 'string', enum: ['merge', 'prod_migration', 'deploy'], description: 'Delegated approval: the ONE action this message approves on the owner\'s behalf. Omit for an ordinary message.' },
         owner_bot: { ...OWNER_BOT_SCHEMA, description: 'Your exact bot name; the grant is matched against it. Only read together with approval.' },
       },
@@ -220,12 +223,16 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
       const approval = strArg(a, 'approval')
       const ownerBot = strArg(a, 'owner_bot')
       const body: Record<string, unknown> = { message: strArg(a, 'message', true) }
+      if (a.wake === true) body.wake = true
       if (approval) {
         body.approval = approval
         if (ownerBot) body.owner_bot = ownerBot
       }
       const row = await rest('POST', `/api/objectives/${id}/message`, body, idem ? { 'Idempotency-Key': idem } : undefined)
-      return receipt(`Sent to #${id}; it is ${row.status ?? 'updated'}.`, row && typeof row === 'object' && row.id ? row : { ...row, id })
+      const how = row?.delivery === 'stored_for_next_start'
+        ? `Stored on #${id} for its next start; it was NOT started (it is ${row.status}). Use wake: true or start_objective to start it now.`
+        : `Sent to #${id}; it is ${row?.status ?? 'updated'}.`
+      return receipt(how, row && typeof row === 'object' && row.id ? row : { ...row, id }, row?.delivery ? { delivery: row.delivery, woken: row.woken === true } : {})
     },
   },
   // ── secret requests (obj 719065) — write-only relay; no tool ever returns a value ──
@@ -266,7 +273,7 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
     name: 'list_usable_secrets',
     access: 'read',
     scope: 'secrets:use',
-    description: 'Names of the secrets this key may USE (never read), each with the destination hosts it may be sent to. usable=false means no host is allowed yet — ask Operator to turn on bot access for it in Settings → Secrets. Values are never returned by any tool.',
+    description: 'Names of the secrets this key may USE (never read), each with the destination hosts it may be sent to. usable=false means no host is allowed yet — ask Operator to turn on bot access for it in Settings → Secrets → Shared (the Bot access column on that secret row). Values are never returned by any tool.',
     inputSchema: { type: 'object', properties: { workspace: WS_FILTER } },
     run: async (a, rest) => {
       const r = await rest('GET', `${SECRETS_BROKER_ROUTES.list}${qs({ workspace: strArg(a, 'workspace') })}`)
@@ -310,12 +317,21 @@ export const BOARD_ACTION_TOOLS: McpTool[] = [
     name: 'stop_objective',
     access: 'write',
     scope: 'board:write',
-    description: 'Kill the live session on a card and park it in review. Use only when the human asks or the worker is clearly stuck/looping.',
-    inputSchema: { type: 'object', required: ['id'], properties: { id: ID_SCHEMA } },
+    description: 'Kill the live session on a card and park it in review. requeue: true parks it back in queue instead, so it waits to be started again (the way to stop AND re-queue a card; update_status cannot move a working or review card to queue). Works on any card that is not done or cancelled; needs only board:write. Use only when the human asks or the worker is clearly stuck/looping.',
+    inputSchema: {
+      type: 'object',
+      required: ['id'],
+      properties: {
+        id: ID_SCHEMA,
+        requeue: { type: 'boolean', description: 'true = park the card in queue (not review) after stopping it.' },
+      },
+    },
     run: async (a, rest) => {
       const id = idArg(a)
-      await rest('POST', `/api/objectives/${id}/stop`)
-      return receipt(`Stopped #${id}; parked in review.`, { id, status: 'review' })
+      const requeue = a.requeue === true
+      const row = await rest('POST', `/api/objectives/${id}/stop`, requeue ? { requeue: true } : undefined)
+      const status = typeof row?.status === 'string' ? row.status : (requeue ? 'queue' : 'review')
+      return receipt(`Stopped #${id}; parked in ${status}.`, { id, status })
     },
   },
 ]

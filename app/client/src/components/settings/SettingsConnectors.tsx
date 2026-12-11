@@ -177,8 +177,8 @@ export function SettingsConnectors() {
     async saveAccess(id, access: ConnectorAccess) {
       setNotice(null)
       try {
-        const res = await api.put<{ access: ConnectorAccess }>(`/connectors/${id}/access`, access)
-        patch(id, { access: res.access })
+        const res = await api.put<{ access: ConnectorAccess; access_exceptions?: ConnectorSummary['access_exceptions'] }>(`/connectors/${id}/access`, access)
+        patch(id, { access: res.access, access_exceptions: res.access_exceptions ?? [] })
         setNotice({ ok: true, text: 'Access saved.' })
       } catch (err) {
         setNotice({ ok: false, text: errText(err, 'Saving access failed.') })

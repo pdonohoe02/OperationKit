@@ -37,20 +37,27 @@ import {
   OWN_ANSWER_CHOICE,
   chosenLabel,
   optionFor,
+  secretEntryStoreNames,
   validateDecisionBriefing,
+  validateDecisionSecretRequest,
   type DecisionBriefing,
   type DecisionBriefingInput,
   type DecisionOption,
   type DecisionOutcome,
+  type DecisionSecretNeed,
+  type DecisionSecretNeedView,
   type DecisionSource,
   type DecisionState,
   type DecisionThreadMessage,
   type DecisionView,
+  type NeedsSecretItem,
   classifyPersonAsk,
   isAnswerableDecision,
   type BotsHandlingKind,
   type PersonAskText,
   type PersonAskVerdict,
+  type RaisePolicyAction,
+  type RealDecisionKind,
 } from '@operationkit/shared'
 import { initDecisionSchema } from '../db/schema/decisions.js'
 import { initLoopsSchema } from '../db/schema/loops.js'
@@ -59,6 +66,7 @@ import type { LoopActor } from './loops/core.js'
 import { redactForStorage } from './secret-redaction.js'
 import { kickDecisionPush } from './native-push.js'
 import { noteDecisionsChanged } from './decision-live.js'
+import { decisionRulesEnabled, logPolicyCardLine, noteRuleUsed, planRaise, type RaisePlan } from './decision-raise-policy.js'
 
 /**
  * Secret redaction for text that leaves the decision tables: the KB summary,
@@ -115,8 +123,17 @@ interface DecisionRow {
   outcome_text: string | null
   withdrawn_reason: string | null
   delivered_to?: string | null
+  secret_request?: string | null
   created_at: string
   updated_at: string
+}
+
+/** Stored JSON shape of `decisions.secret_request` (obj 902688). Never holds a value. */
+interface StoredDecisionSecretRequest extends DecisionSecretNeed {
+  saved_at?: string | null
+  tail?: string | null
+  saved_scope?: string | null
+  saved_names?: string[] | null
 }
 
 const ready = new WeakSet<object>()
@@ -209,7 +226,101 @@ function threadOf(db: Database.Database, decisionId: number): DecisionThreadMess
     .all(decisionId) as DecisionThreadMessage[]
 }
 
+/** Check which store names already exist in the suggested scope (metadata only, never decrypts). */
+function existingSecretNames(db: Database.Database, workspace: string, scope: DecisionSecretNeed['scope'], storeNames: string[]): string[] {
+  if (!storeNames.length || scope === 'workspace_user') return []
+  const scopeType = scope === 'global' ? 'global' : 'workspace'
+  const ws = scopeType === 'global' ? '' : workspace
+  if (scopeType === 'workspace' && !ws) return []
+  try {
+    const stmt = db.prepare('SELECT 1 FROM secrets WHERE scope_type = ? AND workspace = ? AND user_id = 0 AND key = ?')
+    return storeNames.filter(k => !!stmt.get(scopeType, ws, k))
+  } catch {
+    return []
+  }
+}
+
+/** Parse pending `objectives.needs_secret` for one card without pulling in objectives-helpers. */
+function cardPendingSecrets(db: Database.Database, objectiveId: number): { items: NeedsSecretItem[]; workspace: string } {
+  try {
+    const row = db.prepare('SELECT needs_secret, workspace FROM objectives WHERE id = ?').get(objectiveId) as { needs_secret?: string | null; workspace?: string | null } | undefined
+    if (!row?.needs_secret) return { items: [], workspace: row?.workspace ?? '' }
+    const parsed = JSON.parse(row.needs_secret)
+    if (!Array.isArray(parsed)) return { items: [], workspace: row.workspace ?? '' }
+    const items = parsed.filter((x): x is NeedsSecretItem => !!x && typeof x === 'object' && typeof (x as NeedsSecretItem).name === 'string' && typeof (x as NeedsSecretItem).reason === 'string')
+    return { items, workspace: row.workspace ?? '' }
+  } catch {
+    return { items: [], workspace: '' }
+  }
+}
+
+/**
+ * Resolve required secrets for a decision (obj 902688): combines the decision's
+ * own `secret_request` (if any) with the card's pending `objectives.needs_secret`.
+ * Never reads or returns a secret value.
+ */
+function secretNeedsForDecision(db: Database.Database, row: DecisionRow): DecisionSecretNeedView[] {
+  const out: DecisionSecretNeedView[] = []
+  const seen = new Set<string>()
+  const card = row.objective_id != null ? cardPendingSecrets(db, row.objective_id) : { items: [], workspace: '' }
+  const workspace = row.workspace || card.workspace || ''
+  const pendingOnCard = new Set(card.items.map(i => i.name))
+
+  const stored = parseJson<StoredDecisionSecretRequest | null>(row.secret_request ?? null, null)
+  if (stored && typeof stored.name === 'string' && stored.name) {
+    const kind = stored.kind === 'login' ? 'login' : 'token'
+    const fields = Array.isArray(stored.fields) && stored.fields.length
+      ? stored.fields
+      : [{ key: '', label: 'Value', sensitive: true, optional: false }]
+    const scope = stored.scope ?? 'workspace'
+    const storeNames = secretEntryStoreNames({ name: stored.name, kind, fields })
+    out.push({
+      source: 'decision',
+      name: stored.name,
+      label: stored.label || stored.name,
+      instructions: stored.instructions || '',
+      scope,
+      kind,
+      fields,
+      store_names: storeNames,
+      existing: existingSecretNames(db, workspace, scope, storeNames),
+      saved: !!stored.saved_at && !pendingOnCard.has(stored.name),
+      tail: stored.tail ?? null,
+      saved_scope: stored.saved_scope ?? null,
+    })
+    seen.add(stored.name)
+  }
+
+  for (const item of card.items) {
+    if (seen.has(item.name)) continue
+    seen.add(item.name)
+    const kind = item.kind === 'login' ? 'login' : 'token'
+    const fields = kind === 'login' && Array.isArray(item.fields) && item.fields.length
+      ? item.fields
+      : [{ key: '', label: 'Value', sensitive: true, optional: false }]
+    const scope = item.scope ?? 'workspace'
+    const storeNames = secretEntryStoreNames({ name: item.name, kind, fields })
+    out.push({
+      source: 'card',
+      name: item.name,
+      label: item.label || item.name,
+      instructions: item.instructions?.trim() || item.reason || '',
+      scope,
+      kind,
+      fields,
+      store_names: storeNames,
+      existing: existingSecretNames(db, workspace, scope, storeNames),
+      saved: false,
+      tail: null,
+      saved_scope: null,
+    })
+  }
+
+  return out
+}
+
 function toView(db: Database.Database, row: DecisionRow): DecisionView {
+  const secretNeeds = secretNeedsForDecision(db, row)
   return {
     id: row.id,
     objective_id: row.objective_id ?? null,
@@ -230,6 +341,7 @@ function toView(db: Database.Database, row: DecisionRow): DecisionView {
     outcome_text: row.outcome_text,
     withdrawn_reason: row.withdrawn_reason,
     delivered_to: row.delivered_to ?? null,
+    ...(secretNeeds.length ? { secret_needs: secretNeeds } : {}),
     thread: threadOf(db, row.id),
     created_at: row.created_at,
     updated_at: row.updated_at,
@@ -287,22 +399,91 @@ export function openAnswerableDecisionIdsByCard(db: Database.Database, objective
   return out
 }
 
+function objColumns(db: Database.Database): Set<string> {
+  try {
+    return new Set((db.prepare('PRAGMA table_info(objectives)').all() as Array<{ name: string }>).map(c => c.name))
+  } catch {
+    return new Set()
+  }
+}
+
+/**
+ * obj 902783: SQL predicate for a card whose open decision is still LIVE (the
+ * same rule as `STACK_SQL` in `decision-queue.ts`: not deleted, not cancelled,
+ * and not `done` unless a job ended by asking and was not closed by a person).
+ * Adapts to minimal test schemas that omit optional columns. Expects `o` =
+ * `objectives` joined on `d.objective_id`.
+ */
+export function liveCardDecisionSql(db: Database.Database, alias = 'o'): string {
+  const cols = objColumns(db)
+  if (!cols.has('status')) return `${alias}.id IS NOT NULL`
+  const notDeleted = cols.has('deleted_at') ? ` AND ${alias}.deleted_at IS NULL` : ''
+  const doneAsking = cols.has('job_disposition')
+    ? ` OR (${alias}.status = 'done' AND ${alias}.job_disposition = 'needs_review'${cols.has('terminal_by_human') ? ` AND COALESCE(${alias}.terminal_by_human, 0) = 0` : ''})`
+    : ''
+  return `(${alias}.id IS NOT NULL${notDeleted} AND (${alias}.status NOT IN ('done', 'cancelled')${doneAsking}))`
+}
+
+/**
+ * True when a `done` job card that ended by asking (`job_disposition = 'needs_review'`)
+ * has been superseded by a newer `needs_review` run of the same routine that
+ * raised its own decision (same rule as `newerRunOf` in `decision-queue.ts`).
+ */
+export function hasNewerAskingRun(db: Database.Database, objectiveId: number, routineId: number | null): boolean {
+  if (routineId == null) return false
+  try {
+    const cols = objColumns(db)
+    if (!cols.has('routine_id') || !cols.has('job_disposition')) return false
+    const human = cols.has('terminal_by_human') ? ' AND NOT COALESCE(o.terminal_by_human, 0)' : ''
+    const del = cols.has('deleted_at') ? ' AND o.deleted_at IS NULL' : ''
+    const r = db
+      .prepare(
+        `SELECT o.id FROM objectives o
+          WHERE o.routine_id = ? AND o.id > ?
+            AND o.status = 'done'${human}${del}
+            AND o.job_disposition = 'needs_review'
+            AND EXISTS (SELECT 1 FROM decisions d WHERE d.objective_id = o.id)
+          ORDER BY o.id LIMIT 1`,
+      )
+      .get(routineId, objectiveId) as { id: number } | undefined
+    return r != null
+  } catch {
+    return false
+  }
+}
+
 /**
  * A card's open asks. `real` = a real decision the person can answer
- * (`classifyPersonAsk` + `isAnswerableDecision`). A real ask with no question
- * or options (a flagged bare note) is the owner bot's to brief first
- * (`briefing_pending`, obj 902452), never a Needs-you row with nothing to answer.
+ * (`classifyPersonAsk` + `isAnswerableDecision`) on a card that is still live
+ * (obj 902783: excludes stale asks on done/cancelled/deleted or superseded
+ * routine cards so card counts and loop counts never disagree with Needs you).
+ * A real ask with no question or options (a flagged bare note) is the owner
+ * bot's to brief first (`briefing_pending`, obj 902452), never a Needs-you row
+ * with nothing to answer.
  */
 function openAsksByCard(db: Database.Database, objectiveIds: number[]): Map<number, { real: boolean; ids: number[]; bots: BotsHandlingKind | null }> {
   ensure(db)
   const out = new Map<number, { real: boolean; ids: number[]; bots: BotsHandlingKind | null }>()
   const ids = objectiveIds.filter(n => Number.isInteger(n))
+  if (ids.length === 0) return out
+  const cols = objColumns(db)
+  const hasObjectives = cols.size > 0
+  const joinSql = hasObjectives ? 'JOIN objectives o ON o.id = d.objective_id' : ''
+  const liveSql = hasObjectives ? ` AND ${liveCardDecisionSql(db, 'o')}` : ''
+  const statusCol = cols.has('status') ? ', o.status AS card_status' : ''
+  const routineCol = cols.has('routine_id') ? ', o.routine_id AS card_routine_id' : ''
   for (let i = 0; i < ids.length; i += 500) {
     const chunk = ids.slice(i, i + 500)
     const rows = db
-      .prepare(`SELECT id, objective_id, incomplete, context, question, options, recommended_why, raw_note FROM decisions WHERE state = 'open' AND objective_id IN (${chunk.map(() => '?').join(',')}) ORDER BY id`)
-      .all(...chunk) as Array<AskRow & { id: number; objective_id: number; incomplete: number | null }>
+      .prepare(
+        `SELECT d.id, d.objective_id, d.incomplete, d.context, d.question, d.options, d.recommended_why, d.raw_note${statusCol}${routineCol}
+           FROM decisions d ${joinSql}
+          WHERE d.state = 'open' AND d.objective_id IN (${chunk.map(() => '?').join(',')})${liveSql}
+          ORDER BY d.id`,
+      )
+      .all(...chunk) as Array<AskRow & { id: number; objective_id: number; incomplete: number | null; card_status?: string; card_routine_id?: number | null }>
     for (const r of rows) {
+      if (r.card_status === 'done' && hasNewerAskingRun(db, r.objective_id, r.card_routine_id ?? null)) continue
       const v = decisionAskVerdict(r)
       const cur = out.get(r.objective_id) ?? { real: false, ids: [], bots: null }
       if (v.person && isAnswerableDecision({ incomplete: r.incomplete, question: r.question, options: r.options })) {
@@ -331,6 +512,8 @@ export interface RaiseDecisionInput {
   source: DecisionSource
   agent_slug?: string | null
   briefing?: DecisionBriefingInput | null
+  /** obj 902688: optional required-secret metadata supplied by the raising bot/worker. Never a value. */
+  secret_request?: unknown
   /**
    * The free-text note of a legacy raise (job disposition needs_review with no
    * briefing). Only with `allowIncomplete`: the decision is recorded but flagged,
@@ -338,13 +521,35 @@ export interface RaiseDecisionInput {
    */
   raw_note?: string | null
   allowIncomplete?: boolean
+  /**
+   * obj 902656: skip the raise gate (merge / saved answer / not a person call /
+   * per-bot cap). Only for server-built asks that ARE the person's call by
+   * construction (the loop-import approval).
+   */
+  skipPolicy?: boolean
+}
+
+/** obj 902656: what the raise gate did instead of putting a new ask in front of the person. */
+export interface RaisePolicyOutcome {
+  action: RaisePolicyAction
+  /** One line: what was done instead of asking, and the default the worker takes. */
+  text: string
+  kind: RealDecisionKind | null
+  /** The option key the worker goes with, when there is one. */
+  chosen: string | null
+  /** `merged`: the decision already waiting. */
+  existing_id?: number
+  /** `remembered`: the saved answer that covered it. */
+  rule_id?: number
+  /** `answered_before`: the earlier answered decision. */
+  previous_id?: number
 }
 
 /** Why a raise was refused before its briefing was read (obj 902219). */
 export type RaiseTargetError = 'no_target' | 'loop_not_found' | 'loop_not_active' | 'card_not_in_loop' | 'loop_workspace'
 
 export type RaiseDecisionResult =
-  | { ok: true; decision: DecisionView; superseded: number[] }
+  | { ok: true; decision: DecisionView; superseded: number[]; policy?: RaisePolicyOutcome }
   | { ok: false; errors: string[]; code?: RaiseTargetError }
 
 interface LoopLite {
@@ -439,6 +644,33 @@ export function raiseDecision(db: Database.Database, input: RaiseDecisionInput):
     return { ok: false, errors: v.errors }
   }
 
+  let secretRequestJson: string | null = null
+  if (input.secret_request !== undefined && input.secret_request !== null) {
+    const sv = validateDecisionSecretRequest(input.secret_request)
+    if (!sv.ok) return { ok: false, errors: [sv.error] }
+    const cleaned: StoredDecisionSecretRequest = {
+      ...sv.need,
+      label: redactDecisionText(sv.need.label),
+      instructions: redactDecisionText(sv.need.instructions),
+    }
+    secretRequestJson = JSON.stringify(cleaned)
+  }
+
+  // obj 902656: the gate. A full briefing from a worker or bot reaches the
+  // person only when it is a real call, not already asked or answered, and the
+  // bot is under its cap. A person raising one themselves is never gated.
+  if (!incomplete && !input.skipPolicy && input.source !== 'owner' && decisionRulesEnabled(db)) {
+    const plan = planRaise(db, {
+      objectiveId: target.objectiveId,
+      loopId: target.loop?.id ?? null,
+      workspace: target.workspace,
+      agentSlug: input.agent_slug?.trim() || null,
+      briefing,
+      secretRequest: secretRequestJson != null,
+    })
+    if (plan.action !== 'raise') return settleByPolicy(db, input, target, briefing, flags, plan)
+  }
+
   const tx = db.transaction((): RaiseDecisionResult => {
     // One live question per CARD. A loop-only decision supersedes nothing: a loop
     // may carry several open questions at once (the loop page lists them all).
@@ -447,8 +679,8 @@ export function raiseDecision(db: Database.Database, input: RaiseDecisionInput):
       : []
     const info = db
       .prepare(
-        `INSERT INTO decisions (objective_id, loop_id, workspace, agent_slug, source, incomplete, flags, context, question, options, recommended, recommended_why, raw_note)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        `INSERT INTO decisions (objective_id, loop_id, workspace, agent_slug, source, incomplete, flags, context, question, options, recommended, recommended_why, raw_note, secret_request)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         target.objectiveId,
@@ -464,6 +696,7 @@ export function raiseDecision(db: Database.Database, input: RaiseDecisionInput):
         briefing.recommended || null,
         briefing.recommended_why || null,
         input.raw_note?.trim() ? input.raw_note.trim().slice(0, 1000) : null,
+        secretRequestJson,
       )
     const id = Number(info.lastInsertRowid)
     const superseded = open.map(o => o.id)
@@ -496,12 +729,114 @@ export function raiseDecision(db: Database.Database, input: RaiseDecisionInput):
   return result
 }
 
+/**
+ * obj 902656 — store a raise the gate settled without asking. `merged` writes
+ * nothing new (a thread line on the waiting decision); every other action
+ * stores the ask WITHDRAWN with the reason and the default, so the decision log
+ * and the card keep it. Never `decided`: the person did not answer it.
+ */
+function settleByPolicy(
+  db: Database.Database,
+  input: RaiseDecisionInput,
+  target: { objectiveId: number | null; loop: LoopLite | null; workspace: string },
+  briefing: DecisionBriefing,
+  flags: string[],
+  plan: Exclude<RaisePlan, { action: 'raise' }>,
+): RaiseDecisionResult {
+  const slug = input.agent_slug?.trim() || null
+  if (plan.action === 'merged') {
+    const where = target.objectiveId != null ? `card #${target.objectiveId}` : target.loop ? `loop L-${target.loop.id}` : 'another card'
+    db.prepare("INSERT INTO decision_messages (decision_id, role, author, body, status) VALUES (?, 'system', NULL, ?, NULL)")
+      .run(plan.existingId, `The same question was asked again${slug ? ` by ${slug}` : ''} from ${where}; it was merged here instead of asked twice.`)
+    const existing = getDecision(db, plan.existingId) as DecisionView
+    if (target.objectiveId != null && existing.objective_id !== target.objectiveId) {
+      logPolicyCardLine(db, { objectiveId: target.objectiveId, loopId: target.loop?.id ?? null, workspace: target.workspace, decisionId: plan.existingId, action: 'merged', text: plan.text, agentSlug: slug, question: briefing.question })
+    }
+    return { ok: true, decision: existing, superseded: [], policy: { action: 'merged', text: plan.text, kind: plan.kind, chosen: null, existing_id: plan.existingId } }
+  }
+  const reason = plan.text.slice(0, 200)
+  const id = Number(
+    db
+      .prepare(
+        `INSERT INTO decisions (objective_id, loop_id, workspace, agent_slug, source, state, incomplete, flags, context, question, options, recommended, recommended_why, raw_note, withdrawn_reason)
+         VALUES (?, ?, ?, ?, ?, 'withdrawn', 0, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        target.objectiveId,
+        target.loop?.id ?? null,
+        target.workspace,
+        slug,
+        input.source,
+        JSON.stringify([...flags, AUTO_DEFAULT_FLAG, `policy:${plan.action}`]),
+        briefing.context,
+        briefing.question,
+        JSON.stringify(redactOptions(briefing.options)),
+        briefing.recommended || null,
+        briefing.recommended_why || null,
+        input.raw_note?.trim() ? input.raw_note.trim().slice(0, 1000) : null,
+        reason,
+      ).lastInsertRowid,
+  )
+  db.prepare("INSERT INTO decision_messages (decision_id, role, author, body, status) VALUES (?, 'system', NULL, ?, NULL)").run(id, plan.text)
+  if (plan.action === 'remembered' && plan.ruleId) noteRuleUsed(db, plan.ruleId)
+  logPolicyCardLine(db, { objectiveId: target.objectiveId, loopId: target.loop?.id ?? null, workspace: target.workspace, decisionId: id, action: plan.action, text: plan.text, agentSlug: slug, question: briefing.question })
+  if (target.loop) {
+    try {
+      appendLoopEvent(db, { loopId: target.loop.id, actor: raiseActor(input), kind: 'update', body: plan.text, objectiveId: target.objectiveId, decisionId: id, meta: { decision_policy: plan.action } })
+    } catch (err) {
+      console.warn(`[decisions] could not note decision ${id} on loop ${target.loop.id}:`, err instanceof Error ? err.message : String(err))
+    }
+  }
+  return {
+    ok: true,
+    decision: getDecision(db, id) as DecisionView,
+    superseded: [],
+    policy: {
+      action: plan.action,
+      text: plan.text,
+      kind: plan.kind,
+      chosen: plan.chosen,
+      ...(plan.ruleId ? { rule_id: plan.ruleId } : {}),
+      ...(plan.previousId ? { previous_id: plan.previousId } : {}),
+    },
+  }
+}
+
+/** obj 902656: the flag on an ask the gate settled without asking. */
+export const AUTO_DEFAULT_FLAG = 'auto_default'
+
 export function withdrawDecision(db: Database.Database, id: number, reason: string): DecisionView | null {
   ensure(db)
   db.prepare("UPDATE decisions SET state = 'withdrawn', withdrawn_reason = ?, updated_at = datetime('now') WHERE id = ? AND state = 'open'")
     .run(reason.slice(0, 200), id)
   noteDecisionsChanged(db, [id])
   return getDecision(db, id)
+}
+
+/**
+ * Record non-sensitive saved metadata on a decision's `secret_request` (obj 902688).
+ * Never stores a secret value: only the masked tail (`••••abcd`), scope label,
+ * saved store names and timestamp.
+ */
+export function markDecisionSecretSaved(
+  db: Database.Database,
+  decisionId: number,
+  p: { name: string; tail: string | null; savedScope: string; savedNames: string[] },
+): void {
+  ensure(db)
+  const row = db.prepare('SELECT secret_request FROM decisions WHERE id = ?').get(decisionId) as { secret_request?: string | null } | undefined
+  if (!row?.secret_request) return
+  const stored = parseJson<StoredDecisionSecretRequest | null>(row.secret_request, null)
+  if (!stored || stored.name !== p.name) return
+  const next: StoredDecisionSecretRequest = {
+    ...stored,
+    saved_at: new Date().toISOString(),
+    tail: p.tail,
+    saved_scope: p.savedScope,
+    saved_names: p.savedNames,
+  }
+  db.prepare("UPDATE decisions SET secret_request = ?, updated_at = datetime('now') WHERE id = ?")
+    .run(JSON.stringify(next), decisionId)
 }
 
 // ── Q&A thread ──────────────────────────────────────────────────────────────

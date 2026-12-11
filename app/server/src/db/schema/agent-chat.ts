@@ -303,6 +303,21 @@ export function initAgentChatSchema(db: Database.Database): void {
     db.exec('ALTER TABLE agent_chat_threads ADD COLUMN parent_message_id INTEGER')
   }
   db.exec('CREATE UNIQUE INDEX IF NOT EXISTS idx_agent_chat_threads_parent ON agent_chat_threads(parent_message_id) WHERE parent_message_id IS NOT NULL')
+  // Reply threads surface in the main chat as recent activity (obj 902646), each
+  // with its OWN read marker: opening the bot no longer reads every thread,
+  // opening the thread does. One additive nullable column; NULL = nothing read
+  // yet. Used only on reply-thread rows (a named side thread keeps the bot-level
+  // marker). Filled once, when the column is added, with what the bot-level
+  // marker already counted as read, so shipping this lights up nothing old.
+  if (!threadCols.some(c => c.name === 'last_read_message_id')) {
+    db.exec('ALTER TABLE agent_chat_threads ADD COLUMN last_read_message_id INTEGER')
+    db.exec(`
+      UPDATE agent_chat_threads SET last_read_message_id = COALESCE(
+        (SELECT p.last_read_message_id FROM agent_chat_sidebar_bots p
+          WHERE p.user_id = agent_chat_threads.user_id AND p.agent_slug = agent_chat_threads.agent_slug),
+        (SELECT MAX(m.id) FROM agent_chat_messages m WHERE m.thread_id = agent_chat_threads.id)
+      ) WHERE parent_message_id IS NOT NULL`)
+  }
   // The bytes follow their message into its lane. Carrying the lane on the
   // attachment row as well (rather than deriving it through message_id) is what
   // lets "clear THIS conversation" delete exactly one lane's images in one

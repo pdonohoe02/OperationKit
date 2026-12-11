@@ -26,7 +26,9 @@ function loadCard(id: string): (Objective & ApprovalCard) | undefined {
 }
 
 function isBotKey(req: AuthRequest): boolean {
-  return !!req.agentKey && req.authVia === 'agent_api_key' && !!req.user
+  // obj 900912: an MCP OAuth token (a hosted agent such as Claude.ai) is not a
+  // bot on a named key — it may not approve cards on a bot's behalf.
+  return !!req.agentKey && !req.agentKey.oauthGrantId && req.authVia === 'agent_api_key' && !!req.user
 }
 
 function requireBotKey(req: AuthRequest, res: Response): boolean {

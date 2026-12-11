@@ -37,6 +37,7 @@ import {
   stripConnectorCredentials,
 } from '../lib/connector-credential-env.js'
 import { stripReviewerServiceSecrets } from '../lib/reviewer-session-env.js'
+import type { GoogleAbsentReason } from '../lib/google-tool-catalog.js'
 import { WORKSPACE_MCP_ENV, type WorkspaceMcpSpawnServer } from './workspace-mcp-servers.js'
 import { resolveSecrets, secretStoreKeyNames } from './secrets-store.js'
 import { allowlistedKeys, getSessionEnvMode, sessionKeyFilter, sessionSubjects } from './secret-env-policy.js'
@@ -159,7 +160,14 @@ export function isDelegatedCard(
 export function spawnActor(objective: Objective, actingUserId: number | null): ConnectorActor {
   const keyId = (objective as { agent_key_id?: number | null }).agent_key_id
   let agentKey: { keyId: number; keyLabel: string; connectors: string[] | null } | null = null
-  if (typeof keyId === 'number' && keyId > 0) {
+  if (typeof keyId === 'number' && keyId < 0) {
+    // obj 900912: a card created or started by an MCP OAuth token stores the
+    // NEGATIVE grant id. OAuth principals never carry a connector grant, so the
+    // worker spawned for that card gets none either — whether or not the grant
+    // is still live. (Without this branch agentKey stayed null and the worker
+    // ran with every connector its owner has.)
+    agentKey = { keyId, keyLabel: (objective as { agent_key_label?: string | null }).agent_key_label ?? 'OAuth', connectors: [] }
+  } else if (typeof keyId === 'number' && keyId > 0) {
     try {
       const row = getDb()
         .prepare('SELECT id, label, connectors, revoked_at FROM agent_api_keys WHERE id = ?')
@@ -340,25 +348,31 @@ export function userGoogleCredentialEnv(
   ownerId: number | null | undefined,
   actor: ConnectorActor,
 ): Record<string, string> {
-  const absent = { GOOGLE_WORKSPACE_CONNECTION: 'absent' }
-  if (ownerId == null) return absent
+  const absent = (reason: GoogleAbsentReason) => ({ GOOGLE_WORKSPACE_CONNECTION: 'absent', [GOOGLE_ABSENT_REASON_ENV]: reason })
+  if (ownerId == null) return absent('not_connected')
+  // Masked summary first — identity + health, no token material. A read that
+  // fails (no table, DB error) is "no connection", never a token problem.
+  let summary: ReturnType<typeof getGoogleConnectionForUser> = null
   try {
-    // Masked summary first — identity + health, no token material.
-    const summary = getGoogleConnectionForUser(ownerId)
-    if (!summary) return absent
+    summary = getGoogleConnectionForUser(ownerId)
+  } catch {
+    summary = null
+  }
+  if (!summary) return absent('not_connected')
+  try {
 
     // The client that ISSUED this user's grant — a refresh token only works
     // against its issuing client, and migrated credentials came from the legacy
     // one. Unknown/unconfigured client ⇒ the credential cannot be refreshed, so
     // report absence rather than handing the session a token that will 401.
     const client = getGoogleOAuthClientById(summary.client_id)
-    if (!client) return absent
+    if (!client) return absent('client_unknown')
 
-    // Server-only seam: decrypt. Only reached when a row exists.
-    // Owner-scoped: a refusal here is indistinguishable, to the session, from
-    // "not connected" — which is exactly the contract. It is audited.
+    // Server-only seam: decrypt. Only reached when a row exists. Owner-scoped
+    // and audited. obj 902591: the session now learns WHY (token_unreadable)
+    // so it can point at the fix; never the token itself.
     const refreshToken = getGoogleRefreshToken(ownerId, actor)
-    if (!refreshToken) return absent
+    if (!refreshToken) return absent('token_unreadable')
 
     return {
       GOOGLE_WORKSPACE_CONNECTION: 'user',
@@ -368,7 +382,25 @@ export function userGoogleCredentialEnv(
   } catch {
     // Any failure (DB, decrypt) ⇒ explicit absence. Never block a spawn, and
     // never degrade into somebody else's Google account.
-    return absent
+    return absent('token_unreadable')
+  }
+}
+
+/** obj 902591: the env key that says why a session has no Google. */
+export const GOOGLE_ABSENT_REASON_ENV = 'GOOGLE_WORKSPACE_ABSENT_REASON'
+
+/** A connector-guard refusal, as the reason a session sees. */
+export function googleAbsentReasonForDeny(reason: ConnectorDenyReason): GoogleAbsentReason {
+  switch (reason) {
+    case 'delegated_card':
+      return 'delegated_card'
+    case 'bot_scope':
+      return 'bot_scope'
+    case 'access_rule':
+    case 'key_connector':
+      return 'access_rule'
+    default:
+      return 'not_connected'
   }
 }
 
@@ -467,9 +499,17 @@ export function buildSpawnEnv(opts: {
   // credential. Token keys are added ONLY on the connected branch. This appends
   // after the git-identity block and BEFORE scoped secrets, so an explicit scoped
   // secret can still override a Google key if an operator ever needs to.
-  const googleEnv = mayUse(GOOGLE_CONNECTOR)
+  const googleDecision = checkConnectorCredential({
+    connectorId: GOOGLE_CONNECTOR,
+    ownerUserId: actingUserId,
+    actor,
+    use: connectorUse,
+    delegated,
+    botScope,
+  })
+  const googleEnv: Record<string, string> = googleDecision.allowed
     ? userGoogleCredentialEnv(actingUserId, actor)
-    : { GOOGLE_WORKSPACE_CONNECTION: 'absent' }
+    : { GOOGLE_WORKSPACE_CONNECTION: 'absent', [GOOGLE_ABSENT_REASON_ENV]: googleAbsentReasonForDeny(googleDecision.reason) }
   Object.assign(env, googleEnv)
 
   // Always isolate the Google MCP credential dir. The shared folder
@@ -588,7 +628,7 @@ export function sessionSecretKeyFilter(
       subjects = null
     }
     try {
-      return botKeyFilter(scope, subjects)
+      return botKeyFilter(scope, subjects, undefined, objective.workspace)
     } catch {
       return () => false
     }
@@ -759,9 +799,10 @@ export function githubUnavailableFix(reason: GithubUnavailableReason, keyLabel: 
     access_rule:
       'the owner limited their GitHub connection to other agents or workspaces in Settings → Connectors → GitHub.',
     cross_user: 'the GitHub connection belongs to someone else.',
-    bot_scope: "this card's bot does not have GitHub on its connector list (obj 901330). Only the owner can change a bot's list; do not work around it.",
+    bot_scope:
+      "this card's bot does not have GitHub on its own connector list (obj 901330), so the owner's Who can use it rule cannot give it GitHub, even when that rule says All agents. Only an admin can change a bot's list; do not work around it.",
     no_grant:
-      "the owner's Settings → Connectors → GitHub → Who can use it list does not name this card's bot. The owner adds the bot there; do not ask for a GH_TOKEN secret.",
+      "the owner's Settings → Connectors → GitHub → Who can use it rule is a list of agents and it does not name this card's bot. The owner adds the bot there, or switches the rule back to All agents; do not ask for a GH_TOKEN secret.",
     token_unreadable:
       "the owner's GitHub connection is set up but its token could not be read at start. The owner can reconnect at Settings → Connectors → GitHub.",
   }

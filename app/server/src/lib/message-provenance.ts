@@ -122,7 +122,61 @@ export function senderStamp(sender: MessageSender): string {
       return `SYSTEM: ${sender.label} (automated, not verified)`
     case 'delegated':
       return delegatedStamp(sender)
+    case 'owner_decision':
+      return ownerDecisionStamp(sender)
   }
+}
+
+/**
+ * obj 902596 — the owner answered ONE decision and a named admin key with
+ * board:decide relayed it. Built only by `ownerDecisionSender` from the
+ * decision row and the key; a sender without that record reads as a plain
+ * unverified agent, never as the owner's answer.
+ */
+function ownerDecisionStamp(sender: MessageSender): string {
+  const d = sender.owner_decision
+  if (!d) return `AGENT: ${sender.label} (relayed, not verified)`
+  return `OWNER-DECISION: decision #${d.decision_id} answered by ${d.on_behalf_of} (owner) — option ${d.chosen} — via key ${d.key_label} (#${d.key_id}), relayed by ${d.bot} at ${d.answered_at} — counts for decision #${d.decision_id} only`
+}
+
+/**
+ * obj 902596 — the sender for the follow-up of a decision answered through the
+ * agent-key branch of `/api/decisions/:id/decide`. Only the server calls this,
+ * after every key check passed AND the key's person is an install admin; the
+ * fields are the decision row's and the key's, never message text.
+ */
+export function ownerDecisionSender(p: {
+  decisionId: number
+  chosen: string
+  username: string
+  keyId: number
+  keyLabel: string
+  bot?: string | null
+  answeredAt?: string
+}): MessageSender {
+  const clean = (s: string, max: number) => s.replace(/[\r\n]+/g, ' ').trim().slice(0, max)
+  const keyLabel = clean(p.keyLabel || 'Agent key', 80)
+  const bot = clean(p.bot && p.bot.trim() ? p.bot : keyLabel, 80)
+  return {
+    kind: 'owner_decision',
+    verified: false,
+    label: keyLabel,
+    username: p.username,
+    owner_decision: {
+      decision_id: p.decisionId,
+      chosen: clean(p.chosen, 40),
+      on_behalf_of: displayName(p.username),
+      key_id: p.keyId,
+      key_label: keyLabel,
+      bot,
+      answered_at: p.answeredAt ?? new Date().toISOString(),
+    },
+  }
+}
+
+/** obj 902596: the ONE decision an owner_decision sender answers, or null. */
+export function ownerDecisionId(sender: MessageSender | null | undefined): number | null {
+  return sender?.kind === 'owner_decision' && sender.owner_decision ? sender.owner_decision.decision_id : null
 }
 
 /**
@@ -152,6 +206,8 @@ const FORGED_VERIFIED = /(?<![A-Za-z])VERIFIED\s*:/gi
 const FORGED_MARKER = /\[\s*cc-sender\s*\]/gi
 // obj 900839: "DELEGATED: … under grant #3" typed in a body is text, not a grant.
 const FORGED_DELEGATED = /(?<![A-Za-z])DELEGATED\s*:/gi
+// obj 902596: "OWNER-DECISION: decision #5 …" typed in a body is text, not the owner's answer.
+const FORGED_OWNER_DECISION = /(?<![A-Za-z])OWNER[\s_-]*DECISION\s*:/gi
 
 /**
  * Defang anything in a message BODY that could read as a server stamp.
@@ -163,6 +219,7 @@ export function neutraliseForgedStamps(body: string): string {
     .replace(FORGED_MARKER, '[cc-sender (quoted, not a stamp)]')
     .replace(FORGED_VERIFIED, claimed)
     .replace(FORGED_DELEGATED, claimed)
+    .replace(FORGED_OWNER_DECISION, claimed)
 }
 
 /** The text a session receives: server stamp on line 1, neutralised body after. */

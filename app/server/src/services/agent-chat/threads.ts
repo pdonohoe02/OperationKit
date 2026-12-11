@@ -23,9 +23,11 @@
 // that ignores this helper — it cannot happen by forgetting a filter, because a
 // query without the filter does not compile into any of the call sites.
 import { getDb } from '../../db/index.js'
-import type { ChatThreadRow, ReplyThreadSummary } from '@operationkit/shared'
+import { unmaskOwn } from './own-address.js'
+import type { ChatThreadRow, ReplyThreadActivity, ReplyThreadSummary } from '@operationkit/shared'
+import { previewText } from './sidebar.js'
 
-export type { ChatThreadRow, ReplyThreadSummary } from '@operationkit/shared'
+export type { ChatThreadRow, ReplyThreadActivity, ReplyThreadSummary } from '@operationkit/shared'
 
 /** Which conversation of a (person, bot) pair a message belongs to. */
 export type ChatLane = { kind: 'main' } | { kind: 'thread'; id: number }
@@ -268,8 +270,10 @@ function parentRow(userId: number, slug: string, messageId: number): (ReplyParen
     .get(messageId, userId, slug) as { id: number; role: 'user' | 'assistant'; content: string; created_at: string; thread_id: number | null; meta: string | null } | undefined
   if (!r) return null
   let meta: Record<string, unknown> | null = null
-  try { meta = r.meta ? (JSON.parse(r.meta) as Record<string, unknown>) : null } catch { /* unreadable meta = none */ }
-  return { id: Number(r.id), role: r.role, content: String(r.content ?? ''), created_at: String(r.created_at), thread_id: r.thread_id == null ? null : Number(r.thread_id), meta, queued: meta?.queued === true }
+  // The quoted parent reads like the same message in the chat list (obj 902648):
+  // the row is this person's own (user_id in the WHERE), so their own address comes back.
+  try { meta = r.meta ? (JSON.parse(unmaskOwn(r.meta, userId)) as Record<string, unknown>) : null } catch { /* unreadable meta = none */ }
+  return { id: Number(r.id), role: r.role, content: unmaskOwn(String(r.content ?? ''), userId), created_at: String(r.created_at), thread_id: r.thread_id == null ? null : Number(r.thread_id), meta, queued: meta?.queued === true }
 }
 
 /**
@@ -322,26 +326,94 @@ export function replyParentOf(userId: number, slug: string, lane: ChatLane): Rep
 }
 
 /**
- * "N replies" for every message of ONE lane that has a thread with something in
- * it, keyed by the parent message's id. Parents are selected through the same
- * lane predicate as every other read, so a lane only ever reports its own.
+ * The reply threads hanging off ONE lane's messages that hold at least one
+ * reply, oldest activity first (obj 902646). This is the ONE read behind both
+ * the "N replies" line under a parent and the main chat's recent-activity rows.
+ * Parents are selected through the same lane predicate as every other read, so
+ * a lane only ever reports its own. It returns a POINTER to each thread (counts
+ * and one-line previews); it never returns a thread's messages as messages, so
+ * nothing here can reach a lane's history or its model context.
+ *
+ * Unread = bot replies newer than BOTH the thread's own read marker and the
+ * person's last message in the thread (replying is reading), the same rule the
+ * sidebar badge applies to a reply thread (sidebar.ts).
  */
-export function replyThreadsForLane(userId: number, slug: string, lane: ChatLane): Record<number, ReplyThreadSummary> {
+export function replyThreadActivityForLane(userId: number, slug: string, lane: ChatLane): ReplyThreadActivity[] {
   const { sql, params } = lanePredicate(lane)
   const rows = getDb()
     .prepare(
-      `SELECT t.id AS thread_id, t.parent_message_id AS parent_id, COUNT(m.id) AS n, MAX(m.created_at) AS last_at
+      `SELECT t.id AS thread_id, p.id AS parent_id, p.role AS parent_role, p.content AS parent_content,
+              s.n AS n, l.id AS last_id, l.role AS last_role, l.content AS last_content, l.created_at AS last_at,
+              (SELECT COUNT(*) FROM agent_chat_attachments a WHERE a.message_id = l.id) AS last_images,
+              (SELECT COUNT(*) FROM agent_chat_messages r
+                WHERE r.thread_id = t.id AND r.role = 'assistant'
+                  AND r.id > COALESCE(t.last_read_message_id, 0)
+                  AND r.id > COALESCE((SELECT MAX(u.id) FROM agent_chat_messages u WHERE u.thread_id = t.id AND u.role = 'user'), 0)
+              ) AS unread
          FROM agent_chat_threads t
-         JOIN agent_chat_messages m ON m.thread_id = t.id AND m.role IN ('user', 'assistant')
-        WHERE t.user_id = ? AND t.agent_slug = ? AND t.parent_message_id IN (
-                SELECT id FROM agent_chat_messages WHERE user_id = ? AND agent_slug = ? AND ${sql}
-              )
-        GROUP BY t.id`,
+         JOIN agent_chat_messages p ON p.id = t.parent_message_id AND p.user_id = t.user_id AND p.agent_slug = t.agent_slug AND p.${sql}
+         JOIN (SELECT thread_id, COUNT(*) AS n, MAX(id) AS last_id FROM agent_chat_messages
+                WHERE user_id = ? AND agent_slug = ? AND thread_id IS NOT NULL AND role IN ('user', 'assistant')
+                GROUP BY thread_id) s ON s.thread_id = t.id
+         JOIN agent_chat_messages l ON l.id = s.last_id
+        WHERE t.user_id = ? AND t.agent_slug = ?
+        ORDER BY l.id`,
     )
-    .all(userId, slug, userId, slug, ...params) as { thread_id: number; parent_id: number; n: number; last_at: string | null }[]
+    .all(...params, userId, slug, userId, slug) as {
+      thread_id: number; parent_id: number; parent_role: 'user' | 'assistant'; parent_content: string | null
+      n: number; last_id: number; last_role: 'user' | 'assistant'; last_content: string | null; last_at: string; last_images: number; unread: number
+    }[]
+  return rows.map(r => ({
+    thread_id: Number(r.thread_id),
+    parent_message_id: Number(r.parent_id),
+    parent_role: r.parent_role,
+    parent_preview: previewText(unmaskOwn(r.parent_content ?? '', userId)),
+    reply_count: Number(r.n),
+    unread_count: Number(r.unread),
+    last_reply: {
+      id: Number(r.last_id),
+      role: r.last_role,
+      preview: previewText(unmaskOwn(r.last_content ?? '', userId)) || (Number(r.last_images) > 0 ? (Number(r.last_images) === 1 ? 'Sent an image' : `Sent ${r.last_images} images`) : ''),
+      created_at: String(r.last_at),
+    },
+  }))
+}
+
+/** "N replies" for every message of ONE lane that has a thread with something in it, keyed by the parent message's id. */
+export function replyThreadsForLane(userId: number, slug: string, lane: ChatLane): Record<number, ReplyThreadSummary> {
   const out: Record<number, ReplyThreadSummary> = {}
-  for (const r of rows) out[Number(r.parent_id)] = { thread_id: Number(r.thread_id), reply_count: Number(r.n), last_reply_at: r.last_at ?? null }
+  for (const a of replyThreadActivityForLane(userId, slug, lane)) {
+    out[a.parent_message_id] = { thread_id: a.thread_id, reply_count: a.reply_count, last_reply_at: a.last_reply.created_at, unread_count: a.unread_count }
+  }
   return out
+}
+
+/**
+ * Opening a reply thread reads it (obj 902646): everything in it so far is
+ * read. Only a reply thread has its own marker; a named side thread, another
+ * person's thread or another bot's is "not found" (false) and nothing is written.
+ */
+export function markReplyThreadRead(userId: number, slug: string, threadId: number): boolean {
+  if (!Number.isInteger(threadId) || threadId <= 0) return false
+  return (
+    getDb()
+      .prepare(
+        `UPDATE agent_chat_threads
+            SET last_read_message_id = MAX(COALESCE(last_read_message_id, 0),
+                  COALESCE((SELECT MAX(m.id) FROM agent_chat_messages m WHERE m.thread_id = agent_chat_threads.id), 0))
+          WHERE id = ? AND user_id = ? AND agent_slug = ? AND parent_message_id IS NOT NULL`,
+      )
+      .run(threadId, userId, slug).changes > 0
+  )
+}
+
+/** Find the reply thread anchored to a given parent message, if one exists (obj 902772). */
+export function findReplyThreadByParent(userId: number, slug: string, parentMessageId: number): ChatThreadRow | null {
+  if (!Number.isInteger(parentMessageId) || parentMessageId <= 0) return null
+  const r = getDb()
+    .prepare(`${SELECT_THREADS} AND t.parent_message_id = ?`)
+    .get(userId, slug, parentMessageId) as Record<string, unknown> | undefined
+  return r ? mapThread(r) : null
 }
 
 /** Ids of the reply threads hanging off ONE lane's messages — what clearing that lane must take with it. */

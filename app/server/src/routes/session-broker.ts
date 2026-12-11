@@ -17,8 +17,12 @@
  *   GET  /github/git-credential, /github/token
  *        retired (410): they used to return the owner's raw token.
  *   POST /google/mcp
- *        MCP (stateless JSON-RPC) for Gmail / Calendar with the card's connector
- *        mode enforced before any Google request. GET is 405.
+ *        MCP (stateless JSON-RPC) for Gmail, Calendar, Drive, Docs, Sheets,
+ *        Slides and Forms (obj 902591) with the card's connector mode and the
+ *        grant's scopes enforced before any Google request. GET is 405.
+ *   POST /google/needs-access
+ *        the worker found no usable Google: put ONE Connect / Add permission
+ *        prompt on the card (the server decides which, from live state).
  *   POST|DELETE /mcp/:slug
  *        relay to a workspace MCP server, adding its credential on the host.
  *
@@ -36,6 +40,7 @@ import {
   googleToolResultForSession,
   googleToolsForMode,
   GoogleToolRefusal,
+  googleRefusalAccessRequest,
   resolveBrokerCard,
   resolveRelayServer,
   type BrokerCard,
@@ -288,24 +293,31 @@ router.all('/google/mcp', async (req: BrokerReq, res) => {
           capabilities: { tools: {} },
           serverInfo: { name: 'cc-google-workspace', version: '1.0.0' },
           instructions: access.ok
-            ? `Google Workspace for ${access.email}, mode ${access.mode}. Brokered by the host: no credential is in this session. Drafts are saved, never sent.`
+            ? `Google Workspace for ${access.email}, mode ${access.mode}${access.readAreas.length ? ` + read-only ${access.readAreas.join(', ')}` : ''}. Brokered by the host: no credential is in this session. Drafts are saved, never sent.`
             : `Google Workspace is not available to this card: ${access.error}`,
         })
       }
       case 'ping':
         return rpcResult(m.id, {})
       case 'tools/list':
-        return rpcResult(m.id, { tools: access.ok ? googleToolsForMode(access.mode).map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) : [] })
+        return rpcResult(m.id, { tools: access.ok ? googleToolsForMode(access.mode, access.readAreas).map(t => ({ name: t.name, description: t.description, inputSchema: t.inputSchema })) : [] })
       case 'tools/call': {
         const name = typeof m.params?.name === 'string' ? (m.params.name as string) : ''
         const args = (m.params?.arguments && typeof m.params.arguments === 'object' ? m.params.arguments : {}) as Record<string, unknown>
-        if (!access.ok) return rpcResult(m.id, { isError: true, content: [{ type: 'text', text: access.error }] })
+        if (!access.ok) {
+          googleRefusalAccessRequest(card, access, name)
+          return rpcResult(m.id, { isError: true, content: [{ type: 'text', text: `${access.code}: ${access.error}` }] })
+        }
         try {
           const out = await callGoogleTool(access, name, args)
           console.log(`[session-broker] google ${name} obj=${card.objective.id} mode=${access.mode} -> ok`)
           return rpcResult(m.id, { content: [{ type: 'text', text: googleToolResultForSession(card, name, out) }] })
         } catch (err) {
           const refused = err instanceof GoogleToolRefusal
+          // A refresh Google refused (stale grant): the owner must connect again.
+          if (!refused && /Reconnect Google/.test((err as Error).message)) {
+            googleRefusalAccessRequest(card, { ok: false, status: 409, code: 'google_token_unreadable', error: (err as Error).message }, name)
+          }
           console.log(`[session-broker] google ${name} obj=${card.objective.id} mode=${access.mode} -> ${refused ? 'refused' : 'error'}`)
           return rpcResult(m.id, { isError: true, content: [{ type: 'text', text: (err as Error).message }] })
         }
@@ -322,6 +334,22 @@ router.all('/google/mcp', async (req: BrokerReq, res) => {
     return
   }
   res.json(batch ? replies : replies[0])
+})
+
+// POST /google/needs-access — the worker's one "I need Google" signal when its
+// session has no google-workspace tools at all (GOOGLE_WORKSPACE_CONNECTION=
+// absent). The body is ignored: the server re-derives the reason from the live
+// card and owner, records ONE prompt for the card, and answers with the reason.
+router.post('/google/needs-access', (req: BrokerReq, res) => {
+  const card = req.brokerCard!
+  res.setHeader('Cache-Control', 'private, no-store')
+  const access = brokerGoogle(card)
+  if (access.ok) {
+    res.json({ ok: true, state: 'available', email: access.email, mode: access.mode, note: 'Google is available to this card; use the google-workspace tools.' })
+    return
+  }
+  const recorded = googleRefusalAccessRequest(card, access, null)
+  res.status(200).json({ ok: true, state: 'needs_owner', code: access.code, reason: recorded?.reason ?? null, prompt: recorded?.kind ?? null, message: access.error })
 })
 
 // ── Workspace MCP relay ─────────────────────────────────────────────────────

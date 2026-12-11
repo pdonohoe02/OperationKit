@@ -34,8 +34,11 @@ import { getDb } from '../db/index.js'
 import { LOOP_STATUS_FILTERS, parseLoopId, formatLoopId, loopStatusLabel, type LoopRow, type LoopStatusFilter } from '../../../shared/loops.js'
 import {
   LoopError, loopsEnabled, requireLoop, createLoop, editLoop, postLoopUpdate, linkCards, unlinkCard,
-  addHelper, removeHelper, handoffLoop, completeLoop, closeLoop, sendBackLoop, dropLoop, reopenLoop,
+  addHelper, removeHelper, handoffLoop, completeLoop, sendBackLoop, dropLoop, reopenLoop,
+  loopCloseCards, closeLoopWithCards, undoCloseLoop, type CloseCardFn,
 } from '../services/loops/index.js'
+import { hostCardShippedNothing } from '../services/loops/complete-host.js'
+import { runStatusChange } from '../services/objectives-status-service.js'
 import {
   defaultLoopBotDeps, isBrowserPerson, loopBotRefusal, loopCallerForRequest, normalizeLoopBotArg, resolveLoopBotSlug, visibleCardIds,
   visibleLoop, writeRefusal, type LoopBotDeps, type LoopViewer,
@@ -48,6 +51,8 @@ import {
 } from '../services/loops/dedupe.js'
 import type { LoopActor } from '../services/loops/core.js'
 import { enqueueLoopWake } from '../services/agent-chat/loop-wakes.js'
+import { startUnstick } from '../services/loops/unstick.js'
+import { hostUnstickDeps } from '../services/loops/unstick-host.js'
 
 /** Query params each GET accepts. Anything else is a 400 (same rule as obj 707003). */
 export const LOOP_LIST_PARAMS = ['workspace', 'owner_bot', 'helper_bot', 'status', 'requested_by', 'q', 'before', 'limit', 'as_bot'] as const
@@ -254,7 +259,7 @@ router.get('/', (req: AuthRequest, res) => {
       if (!Number.isInteger(limit) || limit < 1 || limit > FEED_MAX_LIMIT) throw new LoopError('invalid_input', `limit must be 1-${FEED_MAX_LIMIT}`)
     }
     const out = listLoopFeed(getDb(), c.viewer, { workspace, ownerBot, helperBot, status, requestedBy, q: qText || undefined, before, limit })
-    res.json(out)
+    res.json({ ...out, loops: withCanClose(req, c, out.loops) })
   } catch (err) {
     sendError(res, err)
   }
@@ -282,6 +287,9 @@ router.get('/summary', (req: AuthRequest, res) => {
  * then ready for review, then closed, each by last worked on. `next_cursor`
  * fetches the next page; null = the end. Never the whole table (limit 1-50,
  * default 20). Same visibility as GET /api/loops (services/loops/access.ts).
+ * obj 902670: the first page also carries `decisions` = the caller's Needs you
+ * badge decisions split into `on_loops` (what the pinned rows show) and
+ * `outside` (every other one), so the Feed and the badge always add up.
  */
 router.get('/feed', (req: AuthRequest, res) => {
   if (unknownParams(req, res, LOOP_FEED_PAGE_PARAMS)) return
@@ -308,7 +316,8 @@ router.get('/feed', (req: AuthRequest, res) => {
       limit = Number(rawLimit)
       if (!Number.isInteger(limit) || limit < 1 || limit > FEED_MAX_LIMIT) throw new LoopError('invalid_input', `limit must be 1-${FEED_MAX_LIMIT}`)
     }
-    res.json(listPagedLoopFeed(getDb(), c.viewer, { workspace, ownerBot, requestedBy, cursor, limit }))
+    const page = listPagedLoopFeed(getDb(), c.viewer, { workspace, ownerBot, requestedBy, cursor, limit })
+    res.json({ ...page, loops: withCanClose(req, c, page.loops) })
   } catch (err) {
     sendError(res, err)
   }
@@ -371,6 +380,19 @@ router.get('/by-card', (req: AuthRequest, res) => {
  *  - `can_edit`: link / unlink cards, hand off, add helpers, post an update as
  *    a person (§10.3: a person who may act in the workspace; never a key's bot).
  */
+/**
+ * obj 902832: mark the feed rows this caller may close with one click (a person
+ * in the browser, the loop in review). A display hint: the close route re-checks.
+ */
+function withCanClose<T extends { id: number; state: string; workspace: string; requested_by: { id: number } | null }>(req: AuthRequest, c: Caller, rows: T[]): Array<T & { can_close: boolean }> {
+  const db = getDb()
+  const person = c.actor.type === 'person' && c.actor.keyId == null && isBrowserPerson(req)
+  return rows.map(r => ({
+    ...r,
+    can_close: person && r.state === 'review' && mayPersonCloseLoop(db, { workspace: r.workspace, requested_by_user_id: r.requested_by?.id ?? null }, c.viewer.userId),
+  }))
+}
+
 function viewerFlags(req: AuthRequest, c: Caller, loop: LoopRow): { can_close: boolean; can_edit: boolean } {
   const db = getDb()
   const a = c.actor
@@ -388,7 +410,10 @@ router.get('/:id', (req: AuthRequest, res) => {
   const loop = loopFor(req, res, c)
   if (!loop) return
   try {
-    res.json({ ...loopDetailFor(getDb(), c.viewer, loop), viewer: viewerFlags(req, c, loop) })
+    const viewer = viewerFlags(req, c, loop)
+    // obj 902832: what "Also mark N review cards done" would do, for the person who may close.
+    const closeCards = viewer.can_close && loop.state === 'review' ? loopCloseCards(getDb(), loop.id) : null
+    res.json({ ...loopDetailFor(getDb(), c.viewer, loop), viewer, close_cards: closeCards })
   } catch (err) {
     sendError(res, err)
   }
@@ -636,8 +661,40 @@ router.post('/:id/complete', (req: AuthRequest, res) => {
   if (!loop) return
   try {
     const b = body(req)
-    completeLoop(getDb(), loop.id, { actor: c.actor, summary: b.summary, outcomes: b.outcomes })
+    completeLoop(getDb(), loop.id, { actor: c.actor, summary: b.summary, outcomes: b.outcomes, fyi: b.fyi }, hostCardShippedNothing(getDb()))
     res.json({ ok: true, loop: detail(c, loop.id) })
+  } catch (err) {
+    sendError(res, err)
+  }
+})
+
+// ── Unstick (obj 902669): a person asks the owner bot to pick a stuck loop up now ──
+
+/**
+ * POST /api/loops/:id/unstick. The same wake the sweep queues when a loop turns
+ * stuck (services/loops/unstick.ts), right away: the owner bot, else the
+ * workspace's fallback bot, else the loop is marked as needing a person, with
+ * the reason. The timeline records who pressed. A person in the browser who can
+ * see the loop and may act in its workspace; never a bot or an agent key (the
+ * path is not on the agent-key allowlist, `loopScope`). Pressing it approves
+ * nothing: the wake is the bot, and it cannot merge, deploy, decide, close or drop.
+ */
+router.post('/:id/unstick', (req: AuthRequest, res) => {
+  const c = caller(req, res)
+  if (!c) return
+  const loop = writableLoop(req, res, c)
+  if (!loop) return
+  if (!isBrowserPerson(req) || c.actor.type !== 'person') {
+    res.status(403).json({ error: 'Only a person signed in to the app in the browser can press Unstick.', code: 'browser_only' })
+    return
+  }
+  try {
+    const result = startUnstick(getDb(), loop.id, hostUnstickDeps(), { trigger: 'button', userId: c.actor.userId })
+    if (result.stage == null) {
+      res.status(409).json({ error: result.message, code: 'not_stuck' })
+      return
+    }
+    res.json({ ok: true, unstick: result, loop: detail(c, loop.id) })
   } catch (err) {
     sendError(res, err)
   }
@@ -645,8 +702,125 @@ router.post('/:id/complete', (req: AuthRequest, res) => {
 
 // ── a person's sign-off actions: browser only (§10.2) ───────────────────────
 
+const BROWSER_ONLY = {
+  error: 'Only a person signed in to the app in the browser can close, send back, drop or reopen a loop. A bot, an agent key or a delegated grant never can.',
+  code: 'browser_only',
+}
+
+/** `close_review_cards`: true / false; absent = false (the app sends it, ticked by default). */
+function closeReviewCardsFlag(raw: unknown): boolean {
+  if (raw == null) return false
+  if (typeof raw !== 'boolean') throw new LoopError('invalid_input', 'close_review_cards must be true or false')
+  return raw
+}
+
+/**
+ * How a loop close marks one linked review card done (obj 902832): the ordinary
+ * status change, as the person, so every gate a click on Done runs applies
+ * (ownership, CI-green, leases, session teardown, the human-terminal stamp).
+ */
+function cardCloser(req: AuthRequest): CloseCardFn {
+  return async cardId => {
+    const r = await runStatusChange(req, cardId, 'done', { actor: 'user', pathway: 'loop-close', humanTerminal: true })
+    if (r.code >= 200 && r.code < 300) return { ok: true }
+    const msg = (r.body as { error?: unknown } | undefined)?.error
+    return { ok: false, error: typeof msg === 'string' && msg ? msg.slice(0, 300) : `could not be marked done (${r.code})` }
+  }
+}
+
+/**
+ * POST /api/loops/:id/close {note?, close_review_cards?}. A person's click
+ * (§10.2). obj 902832: with `close_review_cards` the same action marks the
+ * loop's eligible linked review cards done; a card with an unmerged pull
+ * request, a failed review, an open decision or a blocker stays open and comes
+ * back in `held_cards` with why.
+ */
+router.post('/:id/close', async (req: AuthRequest, res) => {
+  const c = caller(req, res)
+  if (!c) return
+  const loop = loopFor(req, res, c)
+  if (!loop) return
+  if (!isBrowserPerson(req) || c.actor.type !== 'person') {
+    res.status(403).json(BROWSER_ONLY)
+    return
+  }
+  try {
+    const b = body(req)
+    const r = await closeLoopWithCards(getDb(), loop.id, { actor: c.actor, note: b.note, closeReviewCards: closeReviewCardsFlag(b.close_review_cards) }, cardCloser(req))
+    res.json({ ok: true, loop: detail(c, loop.id), closed_cards: r.closed_cards, held_cards: r.held_cards })
+  } catch (err) {
+    sendError(res, err)
+  }
+})
+
+/**
+ * POST /api/loops/:id/undo-close. The Undo on the "Closed" toast: the person who
+ * closed the loop, within a few minutes. The loop is back in review and the
+ * cards that close marked done are back in `review`.
+ */
+router.post('/:id/undo-close', (req: AuthRequest, res) => {
+  const c = caller(req, res)
+  if (!c) return
+  const loop = loopFor(req, res, c)
+  if (!loop) return
+  if (!isBrowserPerson(req) || c.actor.type !== 'person') {
+    res.status(403).json(BROWSER_ONLY)
+    return
+  }
+  try {
+    const r = undoCloseLoop(getDb(), loop.id, { actor: c.actor })
+    res.json({ ok: true, loop: detail(c, loop.id), restored_cards: r.restored_cards })
+  } catch (err) {
+    sendError(res, err)
+  }
+})
+
+/** Loops one bulk close may name. */
+export const BULK_CLOSE_MAX = 50
+
+/**
+ * POST /api/loops/bulk-close {ids, close_review_cards?}. Several "Ready to
+ * close" loops in one click. Each loop is closed on its own, with the same
+ * checks as a single close; one refusal never stops the rest. A loop outside
+ * the caller's view is reported as not found, like everywhere else.
+ */
+router.post('/bulk-close', async (req: AuthRequest, res) => {
+  const c = caller(req, res)
+  if (!c) return
+  if (!isBrowserPerson(req) || c.actor.type !== 'person') {
+    res.status(403).json(BROWSER_ONLY)
+    return
+  }
+  try {
+    const b = body(req)
+    const raw = b.ids
+    if (!Array.isArray(raw) || raw.length === 0 || raw.length > BULK_CLOSE_MAX) throw new LoopError('invalid_input', `ids must list 1-${BULK_CLOSE_MAX} loops`)
+    const ids = [...new Set(raw.map(v => parseLoopId(v)))]
+    if (ids.some(id => id == null)) throw new LoopError('invalid_input', 'ids must be loop numbers')
+    const withCards = closeReviewCardsFlag(b.close_review_cards)
+    const db = getDb()
+    const results: Array<Record<string, unknown>> = []
+    for (const id of ids as number[]) {
+      const loop = visibleLoop(db, c.viewer, id)
+      if (!loop) {
+        results.push({ id, ok: false, code: 'not_found', error: `Loop ${formatLoopId(id)} not found` })
+        continue
+      }
+      try {
+        const r = await closeLoopWithCards(db, loop.id, { actor: c.actor, closeReviewCards: withCards }, cardCloser(req))
+        results.push({ id, ok: true, closed_cards: r.closed_cards, held_cards: r.held_cards })
+      } catch (err) {
+        if (err instanceof LoopError) results.push({ id, ok: false, code: err.code, error: err.message })
+        else throw err
+      }
+    }
+    res.json({ ok: results.every(r => r.ok === true), results })
+  } catch (err) {
+    sendError(res, err)
+  }
+})
+
 const PERSON_ACTIONS = {
-  close: closeLoop,
   'send-back': sendBackLoop,
   drop: dropLoop,
   reopen: reopenLoop,
@@ -659,10 +833,7 @@ for (const [path, fn] of Object.entries(PERSON_ACTIONS)) {
     const loop = loopFor(req, res, c)
     if (!loop) return
     if (!isBrowserPerson(req) || c.actor.type !== 'person') {
-      res.status(403).json({
-        error: 'Only a person signed in to the app in the browser can close, send back, drop or reopen a loop. A bot, an agent key or a delegated grant never can.',
-        code: 'browser_only',
-      })
+      res.status(403).json(BROWSER_ONLY)
       return
     }
     try {

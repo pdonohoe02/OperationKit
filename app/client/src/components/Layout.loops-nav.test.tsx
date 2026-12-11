@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 /**
  * obj 902222 (docs/design/LOOPS.md §9.1) — the Loops entry in the primary nav.
- * obj 902316 renamed it Feed (/feed, every loop, decisions pinned); /loops redirects there.
+ * obj 902316 renamed it Feed; B1 obj 902846 relabelled it Loops (/feed, every loop, decisions pinned); /loops redirects there.
  *
  *  - It sits next to Bots and Board, on the desktop bar and the 390px bottom bar.
  *  - It shows ONLY while loops are on: GET /api/loops/summary answering
@@ -143,8 +143,8 @@ describe('Layout — Loops nav entry and badge (obj 902222)', () => {
     const counts = Array.from(host.querySelectorAll('[data-testid="nav-count"]')).map(e => e.textContent)
     expect(counts).toEqual(['3', '3'])
     for (const a of loopsLinks()) {
-      expect(a.getAttribute('aria-label')).toBe('Feed, 3 need you')
-      expect(a.textContent).toContain('Feed')
+      expect(a.getAttribute('aria-label')).toBe('Loops, 3 need you')
+      expect(a.textContent).toContain('Loops')
     }
   })
 
@@ -180,7 +180,7 @@ describe('Layout — Loops nav entry and badge (obj 902222)', () => {
     expect(apiMock.get.mock.calls.map(c => c[0])).toContain('/loops/summary')
   })
 
-  it.each(['/feed', '/loops', '/loops/12'])('lights up on %s (the Feed, its old address and a loop\'s page)', async (path) => {
+  it.each(['/feed', '/loops', '/loops/12'])('lights up on %s (Loops, its old address and a loop\'s page)', async (path) => {
     apiMock.get.mockImplementation(async (url: string) => loopsOnAnswer(url, summary(0, 0)))
     window.history.pushState({}, '', path)
     await mount()
@@ -188,10 +188,44 @@ describe('Layout — Loops nav entry and badge (obj 902222)', () => {
     for (const a of loopsLinks()) expect(a.getAttribute('aria-current')).toBe('page')
   })
 
-  it('there is no separate Loops entry any more: one Feed link per bar', async () => {
+  it('there is no separate Loops entry any more: one Loops link per bar', async () => {
     apiMock.get.mockImplementation(async (url: string) => loopsOnAnswer(url, summary(0, 0)))
     await mount()
     expect(host.querySelectorAll('nav[aria-label="Primary"] a[href="/loops"]')).toHaveLength(0)
     for (const bar of bars()) expect(bar.querySelectorAll('a[href="/feed"]')).toHaveLength(1)
+  })
+
+  it('L-27 A5+C4(A): scopes Needs you badge to active workspace and renders quiet violet Loops badge when only Ready to close loops exist', async () => {
+    apiMock.get.mockImplementation(async (url: string) => {
+      if (url === '/decisions/queue/count?workspace=operationkit') {
+        return { count: 2, ids: [], blockers_count: 2, by_bot: { 'example-cto': 2 }, other: 0, bot_of: {} }
+      }
+      if (url.startsWith('/loops/summary')) {
+        return {
+          workspace: 'operationkit',
+          counts: { needs_you: 0, stuck: 0, working: 1, review: 3, closed: 0, dropped: 0 },
+          closable_review: 1,
+          needs_person: 1,
+          active: 4,
+          truncated: false,
+        }
+      }
+      return loopsOnAnswer(url, summary(0, 0))
+    })
+    await mount(['operationkit'])
+    expect(apiMock.get.mock.calls.map(c => c[0])).toContain('/decisions/queue/count?workspace=operationkit')
+    const needsLinks = Array.from(host.querySelectorAll('nav[aria-label="Primary"] a[href="/needs-you"]')) as HTMLAnchorElement[]
+    for (const a of needsLinks) {
+      expect(a.getAttribute('aria-label')).toBe('Needs you, 2 items waiting')
+      const c = a.querySelector('[data-testid="nav-count"]') as HTMLElement
+      expect(c.textContent).toBe('2')
+      expect(c.dataset.tone).toBe('needs')
+    }
+    for (const a of loopsLinks()) {
+      expect(a.getAttribute('aria-label')).toBe('Loops, 1 ready to close')
+      const c = a.querySelector('[data-testid="nav-count"]') as HTMLElement
+      expect(c.textContent).toBe('1')
+      expect(c.dataset.tone).toBe('review')
+    }
   })
 })

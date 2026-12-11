@@ -4,6 +4,7 @@
 import { KB_FLAG_KINDS } from '@operationkit/shared'
 import type { ChatAgent } from './agent-defs.js'
 import { CARD_BRIEF_TOOL_HINT, DONE_WHEN_ARG, STOP_CONDITIONS_ARG } from './card-brief-args.js'
+import { TIME_LIMIT_MINUTES_ARG, TIME_LIMIT_TOOL_HINT } from '../bot-time-limit.js'
 import { MAX_SEARCH_RESULTS, DEFAULT_SEARCH_RESULTS } from './web-tools.js'
 import { APP_ROUTES_DESCRIPTION } from './app-routes-tool.js'
 import { MAX_CHILDREN, MAX_CRITERIA, MAX_SUGGESTED_RULES } from '../../../../shared/outcome-intake.js'
@@ -58,21 +59,23 @@ export const SPECS: Record<string, ToolSpec[]> = {
       media_type: { type: 'string', description: 'Optional declared type for "data" — checked against the real bytes, never trusted alone.' },
       alt_text: { type: 'string', description: 'Short description of the image, for accessibility and the caption shown under it.' },
     }, ['source']))],
-  create_objective: [fn('create_objective', 'Hand a bigger job to the team board as a card. Coding tools pick it up and do the work; you can check its status later with get_objective. Use for anything that takes more than a few minutes. Look at the board first (list_objectives) so you do not file work that is already there. A retry never means file again: the same request returns the card already filed, and an open card with a near-identical title comes back as "possible duplicate #N" with nothing filed. The result says whether the card will start by itself; a card that did not start still EXISTS, so start or follow that card, never re-create it. ' + CARD_BRIEF_TOOL_HINT,
+  create_objective: [fn('create_objective', 'Hand a bigger job to the team board as a card. Coding tools pick it up and do the work; you can check its status later with get_objective. Use for anything that takes more than a few minutes. Look at the board first (list_objectives) so you do not file work that is already there. A retry never means file again: the same request returns the card already filed, and an open card with a near-identical title comes back as "possible duplicate #N" with nothing filed. The result says whether the card will start by itself; a card that did not start still EXISTS, so start or follow that card, never re-create it. ' + CARD_BRIEF_TOOL_HINT + ' ' + TIME_LIMIT_TOOL_HINT,
     obj({
       title: { type: 'string', description: 'Short, specific title' },
       description: { type: 'string', description: 'What to do and the context. Put what "done" looks like in done_when and the stop cases in stop_conditions, not here.' },
       done_when: DONE_WHEN_ARG,
       stop_conditions: STOP_CONDITIONS_ARG,
+      time_limit_minutes: TIME_LIMIT_MINUTES_ARG,
       workspace: { type: 'string', description: 'Workspace slug to file the card in. Omit for this chat\'s workspace. Only workspaces this bot is granted and the person belongs to are accepted.' },
       parent_id: { type: 'integer', description: 'File this card UNDER another card: that card\'s number. Use it whenever the work belongs to an existing card, instead of writing "Parent: #N" in the text. The parent must be a top-level card you can see; the new card lands in the parent\'s workspace.' },
       idempotency_key: { type: 'string', description: 'One key per card you intend to file (any short unique string, no spaces). Reuse it word for word if you call again for the SAME card: you get the card already filed, never a second one. Use a new key for a different card.' },
       file_anyway: { type: 'boolean', description: 'Only after a result said "possible duplicate #N" and you checked that card is different work: true files the new card anyway.' },
-      loop_id: { type: 'integer', description: 'The loop (L-<id>) this card does work for. The card is filed in the loop\'s workspace and linked to it. Only the loop\'s owner bot may. Only while loops are switched on.' },
+      loop_id: { type: 'integer', description: 'The loop (L-<id>) this card does work for. The card is filed in the loop\'s workspace and linked to it. Only the loop\'s owner bot may. Only while loops are switched on. Leave out (and leave out parent_id) and, while loops are on, a standalone card opens and links a new loop automatically; a card filed under parent_id inherits that parent\'s loop instead.' },
     }, ['title', 'description']))],
-  propose_outcome: [fn('propose_outcome', 'When the person states an OUTCOME they want (a result, not a quick question), propose how the board will deliver it, for them to approve. Nothing is filed: they see the breakdown in this chat, can edit every line, and press "Approve and start"; only then are the cards filed and started. Give ONE outcome card in their words, a checkable done_when, and acceptance criteria a reviewer can test; split into child cards only when the parts are genuinely independent. Never ask them to pick skills, tools or knowledge folders: that is your job. A standing rule they want on every card (for example "before-and-after screenshots on every PR") goes in standing_rules, never in a skill file. Do not also file these cards with create_objective.',
+  propose_outcome: [fn('propose_outcome', 'When the person states an OUTCOME they want (a result, not a quick question), propose how the board will deliver it, for them to approve. Nothing is filed: they see the breakdown in this chat, can edit every line, and press "Approve and start"; only then are the cards filed and started. Give ONE outcome card in their words, a checkable done_when, and acceptance criteria a reviewer can test; split into child cards only when the parts are genuinely independent. Never ask them to pick skills, tools or knowledge folders: that is your job. A standing rule they want on every card (for example "before-and-after screenshots on every PR") goes in standing_rules, never in a skill file. Do not also file these cards with create_objective. While loops are on: every card started from chat belongs to an open loop. Pass loop_id to attach this outcome to an open loop you already own for it; leave it out and approval opens and links a new loop automatically.',
     obj({
       outcome: { type: 'string', description: 'The outcome in the person\'s own words, verbatim or near it.' },
+      loop_id: { type: 'integer', description: 'The loop (L-<id>) this outcome does work for. Only while loops are switched on; only the loop\'s owner bot may. Leave out to open and link a new loop automatically on approval.' },
       title: { type: 'string', description: 'Short title of the outcome card, saying the result ("Contact form on the website emails sales").' },
       brief: { type: 'string', description: 'What to build or change, where, and the context a stranger needs. Not the definition of done.' },
       done_when: DONE_WHEN_ARG,
@@ -108,7 +111,47 @@ export const SPECS: Record<string, ToolSpec[]> = {
         }, ['text', 'why']),
       },
       workspace: { type: 'string', description: 'Workspace slug for the cards. Omit for this chat\'s workspace.' },
-    }, ['outcome', 'title', 'brief', 'done_when', 'criteria']))],
+    }, ['outcome', 'title', 'brief', 'done_when', 'criteria'])),
+    // obj 902671: the person replied to a breakdown that is still waiting; the bot edits THAT one in place.
+    fn('revise_proposed_outcome', 'Change a breakdown you already proposed in THIS chat that is still waiting for the person\'s approval, after they replied to it or asked to change it. It updates that same proposal in place (no second copy appears) and files NOTHING: only the person\'s "Approve and start" click files and starts cards, and their reply is never an approval. Send ONLY the fields they asked to change; a field you leave out stays exactly as it is now, including edits they made by hand. To change one item of a list (criteria, children, stop_conditions, standing_rules) send the whole list with the other items copied unchanged. Refused for a proposal that is already approved or discarded, made by another agent, or made in another chat.',
+      obj({
+        proposal_id: { type: 'integer', description: 'The proposal to change: the proposal_id propose_outcome returned, or the one named in the person\'s reply.' },
+        change_summary: { type: 'string', description: 'ONE plain line for the person saying what changed ("Dropped part 1 and added a criterion about mobile").' },
+        title: { type: 'string', description: 'New title of the outcome card. Leave out to keep it.' },
+        brief: { type: 'string', description: 'New brief. Leave out to keep it.' },
+        done_when: { type: 'string', description: 'New "done when": one checkable statement. Leave out to keep it.' },
+        criteria: {
+          type: 'array', minItems: 1, maxItems: MAX_CRITERIA,
+          description: 'The FULL new list of acceptance criteria of the outcome card. Leave out to keep the list as it is.',
+          items: obj({
+            criterion: { type: 'string' },
+            type: { type: 'string', enum: ['functional', 'visual', 'data'] },
+            method: { type: 'string', enum: ['browser', 'api', 'doc'] },
+          }, ['criterion']),
+        },
+        stop_conditions: { type: 'array', items: { type: 'string' }, description: 'The FULL new list of stop conditions ([] = none). Leave out to keep it.' },
+        children: {
+          type: 'array', maxItems: MAX_CHILDREN,
+          description: 'The FULL new list of child cards (parts); [] = one card, no split. Leave out to keep the parts as they are.',
+          items: obj({
+            title: { type: 'string' },
+            brief: { type: 'string' },
+            done_when: { type: 'string' },
+            criteria: { type: 'array', items: obj({ criterion: { type: 'string' }, type: { type: 'string', enum: ['functional', 'visual', 'data'] }, method: { type: 'string', enum: ['browser', 'api', 'doc'] } }, ['criterion']) },
+            stop_conditions: { type: 'array', items: { type: 'string' } },
+          }, ['title', 'brief', 'done_when', 'criteria']),
+        },
+        standing_rules: {
+          type: 'array', maxItems: MAX_SUGGESTED_RULES,
+          description: 'The FULL new list of suggested standing rules ([] = none). Leave out to keep it.',
+          items: obj({
+            text: { type: 'string' },
+            applies_to: { type: 'string', enum: ['pr', 'all'] },
+            why: { type: 'string' },
+            revisit: { type: 'string' },
+          }, ['text', 'why']),
+        },
+      }, ['proposal_id', 'change_summary']))],
   raise_decision: [fn('raise_decision', 'Ask the person to DECIDE something on a board card or a loop, with a short briefing. It shows at the top of the card (or loop) and in this chat with a Q&A thread and Approve/Deny; their choice is sent to the card (a loop-only answer goes to the loop\'s owner bot). Use this instead of asking for a decision in prose. Give card_id, or loop_id alone for a decision about a loop as a whole. Under about 200 words in total. Refused if the question or options are missing. A deploy or merge never runs from the answer: an option that deploys or merges must say in its next that the person types deploy / merge in this chat (e.g. "You type deploy in this chat and I run it.").',
     obj({
       card_id: { type: 'integer', description: 'The card the decision is about. Omit only for a decision about a loop as a whole (then give loop_id).' },
@@ -132,6 +175,34 @@ export const SPECS: Record<string, ToolSpec[]> = {
       },
       recommended: { type: 'string', description: 'The key of the option you recommend' },
       recommended_why: { type: 'string', description: 'One sentence: why' },
+      secret_request: {
+        type: 'object',
+        description: 'Optional: when this decision needs a secret (API key, token, cookie, login) from the person. Renders an inline masked form right on the decision instead of sending a separate form in chat.',
+        properties: {
+          name: { type: 'string', description: 'UPPER_SNAKE store name, e.g. GROK_SESSION_COOKIE' },
+          label: { type: 'string', description: 'Short heading for the form, e.g. "Grok session cookie"' },
+          instructions: { type: 'string', description: 'Short plain-language instructions on where and how to find or gather the credential.' },
+          scope: { type: 'string', enum: ['workspace', 'global', 'workspace_user'], description: 'Suggested store scope (default: workspace).' },
+          kind: { type: 'string', enum: ['token', 'login'], description: 'token = one masked field (default); login = small login form.' },
+          fields: {
+            type: 'array',
+            description: 'login only, optional: custom fields to request.',
+            items: {
+              type: 'object',
+              properties: {
+                key: { type: 'string' },
+                label: { type: 'string' },
+                sensitive: { type: 'boolean' },
+                optional: { type: 'boolean' },
+              },
+              required: ['label'],
+              additionalProperties: false,
+            },
+          },
+        },
+        required: ['name', 'instructions'],
+        additionalProperties: false,
+      },
     }, ['context', 'question', 'options', 'recommended', 'recommended_why']))],
   get_objective: [fn('get_objective', 'Read one board card by number: status, workspace, latest result, AI review verdict, PR link, hold (queue_hold / blocked_by), owner bot, its decisions with what the owner chose (who, when, result) and the recent card thread. Works for any card on a board the person can see, not only cards this chat filed.',
     obj({ id: { type: 'integer' } }, ['id']))],

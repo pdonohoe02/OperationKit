@@ -21,9 +21,9 @@ export interface NavEntry {
   label: string
   icon: CalmIconName
   href?: string
-  /** A count bubble; `needs` paints it orange, `neutral` quiet grey. */
+  /** A count bubble; `needs` paints it orange, `review` quiet violet, `neutral` quiet grey. */
   count?: number
-  countTone?: 'needs' | 'neutral'
+  countTone?: 'needs' | 'review' | 'neutral'
   /** Shorter label for the phone bottom tabs. */
   shortLabel?: string
   /** Accessible name when it says more than the label (e.g. "Needs you, 3 waiting"). */
@@ -34,7 +34,7 @@ export interface NavEntry {
   glyph?: ReactNode
 }
 
-function Count({ n, tone = 'neutral', floating = false }: { n: number; tone?: 'needs' | 'neutral'; floating?: boolean }) {
+function Count({ n, tone = 'neutral', floating = false }: { n: number; tone?: 'needs' | 'review' | 'neutral'; floating?: boolean }) {
   if (n <= 0) return null
   return (
     <span
@@ -42,7 +42,11 @@ function Count({ n, tone = 'neutral', floating = false }: { n: number; tone?: 'n
       data-testid="nav-count"
       className={cn(
         'inline-grid h-[18px] min-w-[18px] place-items-center rounded-pill px-1 text-caption font-medium tabular',
-        tone === 'needs' ? 'bg-sig-needs text-on-inverse' : 'bg-inset text-secondary',
+        tone === 'needs'
+          ? 'bg-sig-needs text-on-inverse'
+          : tone === 'review'
+            ? 'bg-sig-review-tint text-sig-review-text'
+            : 'bg-inset text-secondary',
         floating && 'absolute -right-2 -top-1 ring-2 ring-[color:var(--bg-canvas)]',
       )}
     >
@@ -226,34 +230,42 @@ export function Sidebar({
     <nav
       aria-label={label}
       data-collapsed={collapsed ? 'true' : 'false'}
+      style={{
+        paddingTop: 'env(safe-area-inset-top, 0px)',
+        paddingBottom: 'env(safe-area-inset-bottom, 0px)',
+      }}
       className={cn(
-        'flex h-full shrink-0 flex-col border-r border-line-default bg-sidebar px-2 py-3 transition-[width] duration-fast ease-out motion-reduce:transition-none',
+        'ok-sidebar flex h-full shrink-0 flex-col border-r border-line-default bg-sidebar transition-[width] duration-fast ease-out motion-reduce:transition-none',
         collapsed ? 'w-14' : 'w-60',
         className,
       )}
     >
-      <div className={cn('flex items-center', collapsed ? 'flex-col gap-1' : 'h-9 justify-between gap-2 px-2')}>
-        <div className={cn('flex min-w-0 items-center', collapsed && 'h-9')}>{brand}</div>
-        {onToggleCollapsed && <SidebarToggle collapsed={collapsed} onToggle={onToggleCollapsed} />}
+      {/* Inner frame keeps the short-landscape scrollport inside the top/bottom safe areas
+          while <nav> paints the sidebar background edge-to-edge behind the status bar / home indicator (obj 902749). */}
+      <div className="ok-sidebar-inner flex min-h-0 flex-1 flex-col px-2 py-3">
+        <div className={cn('flex items-center', collapsed ? 'flex-col gap-1' : 'h-9 justify-between gap-2 px-2')}>
+          <div className={cn('flex min-w-0 items-center', collapsed && 'h-9')}>{brand}</div>
+          {onToggleCollapsed && <SidebarToggle collapsed={collapsed} onToggle={onToggleCollapsed} />}
+        </div>
+        {top && <div className="mt-2">{top}</div>}
+        {search && (collapsed
+          ? <Tooltip content={`Search${searchHint ? ` (${searchHint})` : ''}`} side="right" type="description" delay={300}>{search}</Tooltip>
+          : search)}
+        {/* The rows scroll on a short window so the tools and the person stay on screen. */}
+        <div className="ok-sidebar-scroll -mx-2 mt-3 min-h-0 flex-1 overflow-y-auto px-2">
+          <ul className="flex flex-col gap-0.5">{items.map(entry)}</ul>
+          {sections?.filter(sec => sec.items.length > 0).map(sec => (
+            <div key={sec.key} role="group" aria-label={sec.label} className="mt-4">
+              {collapsed
+                ? <div aria-hidden="true" className="mx-2 mb-2 border-t border-line-default" />
+                : <div aria-hidden="true" className="mb-1 px-2 text-caption text-tertiary">{sec.label}</div>}
+              <ul className="flex flex-col gap-0.5">{sec.items.map(entry)}</ul>
+            </div>
+          ))}
+        </div>
+        {tools && <div className="mt-2 border-t border-line-default pt-2">{tools}</div>}
+        {footer && <div className={cn('border-t border-line-default pt-3', tools ? 'mt-2' : 'mt-auto')}>{footer}</div>}
       </div>
-      {top && <div className="mt-2">{top}</div>}
-      {search && (collapsed
-        ? <Tooltip content={`Search${searchHint ? ` (${searchHint})` : ''}`} side="right" type="description" delay={300}>{search}</Tooltip>
-        : search)}
-      {/* The rows scroll on a short window so the tools and the person stay on screen. */}
-      <div className="-mx-2 mt-3 min-h-0 flex-1 overflow-y-auto px-2">
-        <ul className="flex flex-col gap-0.5">{items.map(entry)}</ul>
-        {sections?.filter(sec => sec.items.length > 0).map(sec => (
-          <div key={sec.key} role="group" aria-label={sec.label} className="mt-4">
-            {collapsed
-              ? <div aria-hidden="true" className="mx-2 mb-2 border-t border-line-default" />
-              : <div aria-hidden="true" className="mb-1 px-2 text-caption text-tertiary">{sec.label}</div>}
-            <ul className="flex flex-col gap-0.5">{sec.items.map(entry)}</ul>
-          </div>
-        ))}
-      </div>
-      {tools && <div className="mt-2 border-t border-line-default pt-2">{tools}</div>}
-      {footer && <div className={cn('border-t border-line-default pt-3', tools ? 'mt-2' : 'mt-auto')}>{footer}</div>}
     </nav>
   )
 }
@@ -304,6 +316,98 @@ export function TopBar({
 }
 
 /** The phone tab bar: icon over label, up to five tabs. */
+/** The phone nav as a slim vertical rail in a foldable's camera strip (obj 902575,
+    lib/edgeRail.ts): the same entries as BottomTabs, icon-only with their counts,
+    each with its full label as the accessible name and the tooltip. Sits at the
+    bottom of the strip, under the clock and battery that share it, within reach
+    of the thumb. */
+export function EdgeRailTabs({
+  items,
+  activeKey,
+  onNavigate,
+  side,
+  width,
+  inset = 0,
+  spread = false,
+  className,
+  style,
+  label = 'Main',
+}: {
+  items: NavEntry[]
+  activeKey?: string
+  onNavigate?: (entry: NavEntry, e: MouseEvent) => void
+  side: 'left' | 'right'
+  /** Rail width in CSS px (the strip, at least 52px; for short-landscape, inset + 52px). */
+  width: number
+  /** Outer bezel safe-area inset in CSS px (short-landscape notch / curved corners, obj 902749). */
+  inset?: number
+  /** obj 902678: spread the entries over the rail's whole height (a short landscape
+      window with no clock or battery above them) instead of parking them at the bottom. */
+  spread?: boolean
+  className?: string
+  style?: CSSProperties
+  label?: string
+}) {
+  const safeSidePad = spread
+    ? {
+        [side === 'left' ? 'paddingLeft' : 'paddingRight']:
+          inset > 0
+            ? `max(env(safe-area-inset-${side}, 0px), ${inset}px)`
+            : `env(safe-area-inset-${side}, 0px)`,
+      }
+    : {}
+  return (
+    <nav
+      aria-label={label}
+      data-testid="edge-rail"
+      data-side={side}
+      style={{
+        width,
+        [side]: 0,
+        paddingTop: spread ? 'calc(0.5rem + env(safe-area-inset-top, 0px))' : 'env(safe-area-inset-top, 0px)',
+        paddingBottom: 'calc(0.5rem + env(safe-area-inset-bottom, 0px))',
+        ...safeSidePad,
+        ...style,
+      }}
+      data-spread={spread ? 'true' : undefined}
+      className={cn(
+        'fixed bottom-0 top-0 z-40 flex flex-col items-center bg-canvas',
+        spread ? 'justify-center' : 'justify-end',
+        side === 'right' ? 'border-l border-line-default' : 'border-r border-line-default',
+        className,
+      )}
+    >
+      <div className={cn('flex flex-col items-center', spread ? 'min-h-0 w-full flex-1 justify-evenly' : 'gap-1')}>
+      {items.map((it) => {
+        const selected = it.key === activeKey
+        const name = it.ariaLabel ?? it.label
+        const cls = cn(
+          'relative flex h-12 w-11 items-center justify-center rounded-md transition-colors duration-fast',
+          selected ? 'bg-hover text-primary' : 'text-secondary hover:bg-hover hover:text-primary',
+          FOCUS_RING,
+        )
+        const body = (
+          <span className="relative">
+            <CalmIcon name={it.icon} size="lg" />
+            {typeof it.count === 'number' && <span aria-hidden="true"><Count n={it.count} tone={it.countTone} floating /></span>}
+          </span>
+        )
+        const prefetch = it.onPrefetch ? { onPointerEnter: it.onPrefetch, onFocus: it.onPrefetch, onTouchStart: it.onPrefetch } : undefined
+        return it.href ? (
+          <a key={it.key} href={it.href} title={it.label} aria-current={selected ? 'page' : undefined} aria-label={name} onClick={onNavigate ? (e) => onNavigate(it, e) : undefined} className={cls} {...prefetch}>
+            {body}
+          </a>
+        ) : (
+          <button key={it.key} type="button" title={it.label} aria-current={selected ? 'page' : undefined} aria-label={name} onClick={onNavigate ? (e) => onNavigate(it, e) : undefined} className={cls} {...prefetch}>
+            {body}
+          </button>
+        )
+      })}
+      </div>
+    </nav>
+  )
+}
+
 export function BottomTabs({
   items,
   activeKey,

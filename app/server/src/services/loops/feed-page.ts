@@ -2,9 +2,10 @@
  * The Feed page's data (obj 902316, Calm redesign 8/9): every loop the viewer
  * can see, in Operator's order (2026-12-05):
  *
- *   1. PINNED: loops that need a decision (an open decision on the loop itself
- *      or on one of its cards), newest decision first. Returned on the first
- *      page only, capped at PINNED_MAX with the full count beside it.
+ *   1. PINNED: loops that need a decision FROM THIS VIEWER (a decision on the
+ *      Needs you badge that sits on the loop itself or on one of its cards),
+ *      newest decision first. Returned on the first page only, capped at
+ *      PINNED_MAX with the full count beside it.
  *   2. PAGED: every other loop, open first, then ready for review, then closed
  *      (closed and dropped together), each group by last worked on (newest
  *      first). A pinned loop is never repeated in the paged list.
@@ -19,6 +20,14 @@
  * loop read. Display status, card counts and the latest update come from
  * feed.ts (`loopStatuses`, `feedRow`), so the Feed agrees with every surface.
  *
+ * obj 902670: the Feed and the Needs you badge add up. The badge's decisions
+ * (`decisionQueueEntries`, the one rule for "a decision this person can
+ * answer") are split in two: the ones on an open / in-review loop the viewer
+ * can see (those pin their loop, and are the only ones a pinned row counts),
+ * and every other one (`decisions.outside`: a card in no loop, a card in a
+ * closed or dropped loop, a loop the viewer cannot see). on_loops + outside is
+ * the badge, always, because both halves come from the same list.
+ *
  * The older `listLoopFeed` (GET /api/loops) is unchanged: bots, MCP tools and a
  * bot's Loops tab still read it.
  */
@@ -26,19 +35,21 @@ import type Database from 'better-sqlite3'
 import {
   FEED_GROUPS,
   type FeedDecisionRef,
+  type FeedDecisionSplit,
   type FeedGroup,
   type LoopRow,
   type PagedFeed,
   type PinnedFeedRow,
 } from '../../../../shared/loops.js'
-import { feedRow, loopStatuses, usernames, FEED_DEFAULT_LIMIT, FEED_MAX_LIMIT } from './feed.js'
+import { chunks, feedRow, loopStatuses, usernames, FEED_DEFAULT_LIMIT, FEED_MAX_LIMIT } from './feed.js'
 import { loopVisibility, visibleCardIds, type LoopViewer } from './access.js'
 import { LoopError } from './core.js'
-import { ensurePersonAskSql, personAnswerableSql } from '../decisions.js'
+import { decisionQueueIds } from '../decision-queue.js'
 
 export {
   FEED_GROUPS,
   type FeedDecisionRef,
+  type FeedDecisionSplit,
   type FeedGroup,
   type PagedFeed,
   type PagedFeedRow,
@@ -91,22 +102,69 @@ function hasColumn(db: Db, table: string, col: string): boolean {
   }
 }
 
+/** The badge's decisions for this viewer, split by where the Feed shows them. */
+interface BadgeSplit {
+  /** Every decision on the badge. */
+  total: number
+  /** Open / in-review loops the viewer can see → the badge decisions on each (ascending ids). */
+  byLoop: Map<number, number[]>
+  /** Badge decisions on no such loop. */
+  outside: number[]
+}
+
 /**
- * SQL for "this loop has an open decision": on the loop itself, or on any
- * card linked to it (the same rule as `openDecisionIdsForLoop` with
- * `personOnly`). null when the decisions table is not there (nothing is ever
- * pinned then). obj 902432: a REAL decision only; an ask the bots handle never
- * pins a loop (its card shows under "Bots handling" instead).
+ * obj 902670: split the Needs you badge's decisions (the SAME list the badge
+ * route counts, `decisionQueueIds`) into the ones on a loop the Feed can show
+ * and the rest. A decision is "on" a loop when it was raised on the loop
+ * itself or its card is linked to it, the loop is open or in review, and the
+ * viewer may see the loop (filters do not count: a loop hidden by the page's
+ * own filters is still an open loop). A key with a workspace list gets only
+ * decisions in those workspaces. null = the decisions table is not readable
+ * (nothing is pinned then, and the Feed says nothing about decisions).
  */
-function openDecisionWhere(db: Db): { exists: string; newest: string } | null {
-  if (!hasColumn(db, 'decisions', 'objective_id')) return null
-  ensurePersonAskSql(db)
-  const onLoop = hasColumn(db, 'decisions', 'loop_id') ? 'd.loop_id = l.id OR ' : ''
-  const match = `d.state = 'open' AND ${personAnswerableSql('d')} AND (${onLoop}d.objective_id IN (SELECT lc.objective_id FROM loop_cards lc WHERE lc.loop_id = l.id))`
-  return {
-    exists: `EXISTS (SELECT 1 FROM decisions d WHERE ${match})`,
-    newest: `(SELECT MAX(d.id) FROM decisions d WHERE ${match})`,
+function badgeSplit(db: Db, v: LoopViewer): BadgeSplit | null {
+  if (!hasColumn(db, 'decisions', 'objective_id') || !hasColumn(db, 'decisions', 'loop_id')) return null
+  let ids: number[]
+  try {
+    ids = decisionQueueIds(db, { id: v.userId, role: v.role })
+  } catch {
+    return null
   }
+  const rows: Array<{ id: number; loop_id: number | null; card_loop: number | null; workspace: string | null }> = []
+  for (const c of chunks(ids)) {
+    rows.push(...(db.prepare(
+      `SELECT d.id, d.loop_id, lc.loop_id AS card_loop, COALESCE(o.workspace, l.workspace, d.workspace) AS workspace
+         FROM decisions d
+         LEFT JOIN objectives o ON o.id = d.objective_id
+         LEFT JOIN loops l ON l.id = d.loop_id
+         LEFT JOIN loop_cards lc ON lc.objective_id = d.objective_id
+        WHERE d.id IN (${c.map(() => '?').join(',')})`,
+    ).all(...c) as typeof rows))
+  }
+  const mine = v.allow ? rows.filter(r => !!r.workspace && v.allow!.includes(r.workspace)) : rows
+  const candidates = [...new Set(mine.flatMap(r => [r.loop_id, r.card_loop]).filter((x): x is number => x != null))]
+  const shown = new Set<number>()
+  const vis = loopVisibility(v)
+  if (vis) {
+    for (const c of chunks(candidates)) {
+      const found = db.prepare(
+        `SELECT l.id FROM loops l WHERE ${vis.sql} AND l.state IN ('open', 'review') AND l.id IN (${c.map(() => '?').join(',')})`,
+      ).all(...vis.params, ...c) as Array<{ id: number }>
+      for (const f of found) shown.add(f.id)
+    }
+  }
+  const byLoop = new Map<number, number[]>()
+  const outside: number[] = []
+  const seen = new Set<number>()
+  for (const r of [...mine].sort((a, b) => a.id - b.id)) {
+    if (seen.has(r.id)) continue
+    seen.add(r.id)
+    // The card's loop first: that is the row the decision's card shows under.
+    const loopId = [r.card_loop, r.loop_id].find((x): x is number => x != null && shown.has(x))
+    if (loopId == null) { outside.push(r.id); continue }
+    byLoop.set(loopId, [...(byLoop.get(loopId) ?? []), r.id])
+  }
+  return { total: seen.size, byLoop, outside }
 }
 
 export interface PagedFeedFilters {
@@ -130,18 +188,26 @@ function newestVisibleDecision(db: Db, v: LoopViewer, loop: LoopRow, ids: number
 
 export function listPagedLoopFeed(db: Db, v: LoopViewer, f: PagedFeedFilters): PagedFeed {
   const limit = Math.max(1, Math.min(FEED_MAX_LIMIT, Math.floor(f.limit ?? FEED_DEFAULT_LIMIT)))
-  const empty: PagedFeed = { pinned: f.cursor ? null : [], pinned_total: f.cursor ? null : 0, loops: [], next_cursor: null, limit }
+  const cursor = f.cursor ? decodeFeedPageCursor(f.cursor) : null
+  // A cursor that does not decode is a caller error, never a silent restart at page 1.
+  if (f.cursor && !cursor) throw new LoopError('invalid_input', 'cursor is not a next_cursor from this feed')
+  const split = badgeSplit(db, v)
+  // First page only, like `pinned`. Counted before any filter, so it is the badge's own number.
+  const decisions: FeedDecisionSplit | null = cursor || !split ? null : {
+    total: split.total,
+    on_loops: [...split.byLoop.values()].flat().sort((a, b) => a - b),
+    outside: split.outside,
+  }
+  const empty: PagedFeed = { pinned: cursor ? null : [], pinned_total: cursor ? null : 0, decisions, loops: [], next_cursor: null, limit }
   const vis = loopVisibility(v, f.workspace)
   if (!vis) return empty
   const where: string[] = [vis.sql]
   const params: unknown[] = [...vis.params]
   if (f.ownerBot) { where.push('l.owner_bot = ?'); params.push(f.ownerBot) }
   if (f.requestedBy != null) { where.push('l.requested_by_user_id = ?'); params.push(f.requestedBy) }
-  const dec = openDecisionWhere(db)
-  const pinnedSql = dec ? `(l.state IN ('open', 'review') AND ${dec.exists})` : '0'
-  const cursor = f.cursor ? decodeFeedPageCursor(f.cursor) : null
-  // A cursor that does not decode is a caller error, never a silent restart at page 1.
-  if (f.cursor && !cursor) throw new LoopError('invalid_input', 'cursor is not a next_cursor from this feed')
+  // Pinned = an open / in-review loop holding a decision this viewer can answer. Ids are our own integers.
+  const pinIds = split ? [...split.byLoop.keys()] : []
+  const pinnedSql = pinIds.length > 0 ? `l.id IN (${pinIds.join(',')})` : '0'
 
   // ── pinned (first page only) ──
   let pinned: PinnedFeedRow[] | null = null
@@ -149,18 +215,18 @@ export function listPagedLoopFeed(db: Db, v: LoopViewer, f: PagedFeedFilters): P
   if (!cursor) {
     pinned = []
     pinnedTotal = 0
-    if (dec) {
-      pinnedTotal = (db.prepare(`SELECT COUNT(*) AS n FROM loops l WHERE ${where.join(' AND ')} AND ${pinnedSql}`)
-        .get(...params) as { n: number }).n
-      const rows = db.prepare(
-        `SELECT l.* FROM loops l WHERE ${where.join(' AND ')} AND ${pinnedSql}
-          ORDER BY ${dec.newest} DESC, l.id DESC LIMIT ${PINNED_MAX}`,
-      ).all(...params) as LoopRow[]
+    if (split && pinIds.length > 0) {
+      const all = db.prepare(`SELECT l.* FROM loops l WHERE ${where.join(' AND ')} AND ${pinnedSql}`).all(...params) as LoopRow[]
+      pinnedTotal = all.length
+      // Newest decision first, then newest loop.
+      const newest = (l: LoopRow) => Math.max(...(split.byLoop.get(l.id) ?? [0]))
+      const rows = all.sort((a, b) => newest(b) - newest(a) || b.id - a.id).slice(0, PINNED_MAX)
       const infos = loopStatuses(db, rows)
       const names = usernames(db, rows.map(r => r.requested_by_user_id))
       pinned = rows.map(l => {
-        const info = infos.get(l.id)!
-        return { ...feedRow(db, v, l, info, names), decision: newestVisibleDecision(db, v, l, info.open_decision_ids) }
+        const mine = split.byLoop.get(l.id) ?? []
+        // The row counts only the decisions this viewer can answer (the badge's), never every open one.
+        return { ...feedRow(db, v, l, infos.get(l.id)!, names), open_decisions: mine.length, decision: newestVisibleDecision(db, v, l, mine) }
       })
     }
   }
@@ -189,6 +255,7 @@ export function listPagedLoopFeed(db: Db, v: LoopViewer, f: PagedFeedFilters): P
   return {
     pinned,
     pinned_total: pinnedTotal,
+    decisions,
     loops: page.map(p => ({ ...feedRow(db, v, p.loop, infos.get(p.loop.id)!, names), group: FEED_GROUPS[p.g] })),
     next_cursor: next,
     limit,

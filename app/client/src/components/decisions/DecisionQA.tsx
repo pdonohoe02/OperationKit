@@ -30,7 +30,13 @@ export const DecisionQA = forwardRef<HTMLInputElement, {
   pollMs?: number
   /** Taller thread for the stack's side panel. */
   variant?: 'inline' | 'panel'
-}>(function DecisionQA({ decision, onChange, who, pollMs = DECISION_QA_POLL_MS, variant = 'inline' }, inputRef) {
+  /** Optional custom placeholder for the question box. */
+  placeholder?: string
+  /** Optional short helper shown above the input when the thread is empty. */
+  emptyHint?: string
+  /** Optional container class override. */
+  className?: string
+}>(function DecisionQA({ decision, onChange, who, pollMs = DECISION_QA_POLL_MS, variant = 'inline', placeholder, emptyHint, className }, inputRef) {
   const [question, setQuestion] = useState('')
   const [busy, setBusy] = useState(false)
   const [error, setError] = useState<string | null>(null)
@@ -80,7 +86,7 @@ export const DecisionQA = forwardRef<HTMLInputElement, {
 
   const panel = variant === 'panel'
   return (
-    <div className={cn(panel ? 'flex min-h-0 flex-1 flex-col' : 'mt-3 border-t border-line-soft pt-3')} data-testid="decision-qa">
+    <div className={cn(panel ? 'flex min-h-0 flex-1 flex-col' : 'mt-3 border-t border-line-soft pt-3', className)} data-testid="decision-qa">
       <p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-eyebrow text-fg-3">
         <MessageCircleQuestion className="h-3.5 w-3.5" aria-hidden="true" /> Questions
       </p>
@@ -109,7 +115,9 @@ export const DecisionQA = forwardRef<HTMLInputElement, {
           ))}
         </ul>
       ) : panel ? (
-        <p className="mt-2 flex-1 text-sm text-fg-3">Not sure? Ask {who} anything about this decision before you choose. Its answer lands here.</p>
+        <p className="mt-2 flex-1 text-sm text-fg-3">{emptyHint ?? `Not sure? Ask ${who} anything about this decision before you choose. Its answer lands here.`}</p>
+      ) : emptyHint ? (
+        <p className="mt-1.5 text-xs text-fg-2">{emptyHint}</p>
       ) : null}
       <form onSubmit={ask} className="mt-2 flex gap-2">
         <label htmlFor={`decision-q-${decision.id}`} className="sr-only">Ask {who} a question about this decision</label>
@@ -118,8 +126,8 @@ export const DecisionQA = forwardRef<HTMLInputElement, {
           id={`decision-q-${decision.id}`}
           value={question}
           onChange={e => setQuestion(e.target.value)}
-          placeholder={`Ask ${who} a question…`}
-          className="min-w-0 flex-1 rounded-md border border-line bg-surface-field px-2.5 py-1.5 text-base text-fg-0 placeholder:text-fg-3 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:text-sm"
+          placeholder={placeholder ?? `Ask ${who} a question…`}
+          className="min-w-0 flex-1 rounded-md border border-line bg-surface-field px-2.5 py-1.5 text-lg text-fg-0 placeholder:text-fg-3 focus:border-accent focus:outline-none focus:ring-2 focus:ring-accent/30 sm:text-sm"
         />
         <Button type="submit" size="sm" variant="secondary" loading={busy} disabled={!question.trim()}>Ask</Button>
       </form>

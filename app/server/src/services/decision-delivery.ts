@@ -24,7 +24,16 @@
  * A card no bot owns keeps the old `card_done` behaviour.
  */
 import type Database from 'better-sqlite3'
-import { chatActionLine, decisionFollowUpText, optionFor, type ChatOnlyAction, type DecisionView, type Objective } from '@operationkit/shared'
+import {
+  DENY_CHOICE,
+  OWN_ANSWER_CHOICE,
+  chatActionLine,
+  decisionFollowUpText,
+  optionFor,
+  type ChatOnlyAction,
+  type DecisionView,
+  type Objective,
+} from '@operationkit/shared'
 import { cardOwnerBot, type CardOwnerOptions } from './bots/card-owner.js'
 import { getDecision, redactDecisionText } from './decisions.js'
 
@@ -38,13 +47,25 @@ export interface DeliveryOptions extends CardOwnerOptions {
   notify?: (userId: number, slug: string) => void
 }
 
-/** The chat note the bot's lane gets. Exported for tests. */
-export function deliveryChatText(p: { botName: string; decision: DecisionView; followUp: string }): string {
-  return [
-    `Your answer on card #${p.decision.objective_id} reached me. That card is already finished, so I will act on it in my next session (no reopen needed).`,
-    '',
-    p.followUp,
-  ].join('\n')
+function singleLine(s: string | null | undefined, max: number): string {
+  const clean = (s ?? '').replace(/\s+/g, ' ').trim()
+  return clean.length > max ? `${clean.slice(0, max - 1)}…` : clean
+}
+
+/** Short one-line chat note for an answered decision (obj 902785). Exported for tests. */
+export function deliveryChatText(p: { botName?: string; decision: DecisionView; followUp?: string }): string {
+  const { decision } = p
+  const opt = optionFor(decision.briefing, decision.chosen)
+  const answer =
+    decision.chosen === DENY_CHOICE
+      ? 'Denied'
+      : decision.chosen === OWN_ANSWER_CHOICE
+        ? (decision.decision_note?.trim() ? `“${singleLine(decision.decision_note, 100)}”` : 'Own answer')
+        : opt
+          ? singleLine(opt.label, 120)
+          : singleLine(decision.chosen, 120) || 'Answered'
+  const card = decision.objective_id != null ? ` (card #${decision.objective_id})` : ''
+  return `Decision #${decision.id} answered: ${answer}${card}`
 }
 
 /**
@@ -61,7 +82,6 @@ export function deliverDecisionToBot(
   const owner = cardOwnerBot(objective, db, opts)
   const slug = owner?.slugs[0]
   if (!owner || !slug) return null
-  const followUp = decisionFollowUpText({ decisionId: decision.id, briefing: decision.briefing, chosen: decision.chosen as string, note: decision.decision_note })
   db.prepare(
     "UPDATE decisions SET delivered_to = ?, delivered_user_id = ?, delivered_at = datetime('now'), delivered_consumed_at = NULL, delivered_consumed_by = NULL, delivered_claimed_by = NULL, delivered_claimed_at = NULL WHERE id = ?",
   ).run(slug, p.userId, decision.id)
@@ -70,7 +90,7 @@ export function deliverDecisionToBot(
       db.prepare("INSERT INTO agent_chat_messages (user_id, agent_slug, role, content, meta) VALUES (?, ?, 'assistant', ?, ?)").run(
         p.userId,
         slug,
-        redactDecisionText(deliveryChatText({ botName: owner.name, decision, followUp })),
+        redactDecisionText(deliveryChatText({ botName: owner.name, decision })),
         JSON.stringify({ kind: 'decision_delivered', decision_id: decision.id, objective_id: decision.objective_id }),
       )
       opts.notify?.(p.userId, slug)
@@ -83,13 +103,16 @@ export function deliverDecisionToBot(
 }
 
 /**
- * obj 901453 — a deploy / merge answer goes to the chat of the bot that raised it.
+ * obj 901453 / obj 902785 — a deploy / merge answer goes to the chat of the bot
+ * that raised it.
  *
  * The bot raised the decision from chat (`source = 'bot'`, `agent_slug` = its
  * chat slug) and the person picked an option that needs a chat-only operator
  * tool. Only a message the person TYPES in that chat can run it (`devOpsGate`,
- * unchanged), so the chat gets one plain line saying exactly that, plus the
- * decision text so the bot has the context when the person types the word.
+ * unchanged), so the chat gets one plain line saying exactly that — never the
+ * full question/options/next echo block. When the person replies in that chat,
+ * `historyForModel` enriches the row from the `decisions` record in memory so
+ * the bot still has full context.
  *
  * The line is posted as the BOT's message (role `assistant`), never as the
  * person's: it is not a turn, wakes nothing and cannot open any gate. It goes
@@ -111,12 +134,11 @@ export function deliverDecisionToChat(
   if (!opt) return null
   let name = slug
   try { name = opts.botName?.(slug)?.trim() || slug } catch { /* the slug will do */ }
-  const followUp = decisionFollowUpText({ decisionId: decision.id, briefing: decision.briefing, chosen: decision.chosen as string, note: decision.decision_note })
   const line = chatActionLine({ action, optionKey: opt.key, optionLabel: opt.label, objectiveId: decision.objective_id, loopId: decision.loop_id ?? null, decisionId: decision.id })
   db.prepare("INSERT INTO agent_chat_messages (user_id, agent_slug, role, content, meta) VALUES (?, ?, 'assistant', ?, ?)").run(
     p.userId,
     slug,
-    redactDecisionText([line, '', followUp].join('\n')),
+    redactDecisionText(line),
     JSON.stringify({ kind: 'decision_chat_action', action, decision_id: decision.id, objective_id: decision.objective_id }),
   )
   try { opts.notify?.(p.userId, slug) } catch { /* live refresh is best effort */ }

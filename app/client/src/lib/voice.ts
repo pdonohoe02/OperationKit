@@ -39,6 +39,25 @@ export type RecognitionCtor = new () => RecognitionLike
 
 type SpeechWindow = { SpeechRecognition?: RecognitionCtor; webkitSpeechRecognition?: RecognitionCtor }
 
+/**
+ * Mobile / foldable / touch viewports where in-app Web Speech dictation is
+ * hidden (obj 902702). Phones and foldables (including iPhone Duo unfolded,
+ * 669×867 and 951×585) match either a coarse primary pointer or a width below
+ * desktop (1024px); desktop browsers (≥ 1024px with a fine pointer) keep the
+ * mic button unchanged.
+ */
+export const MOBILE_DICTATION_HIDDEN_QUERY = '(pointer: coarse), (max-width: 1023px)'
+
+/** True when this browser/viewport should hide the in-app mic button. */
+export function isMobileDictationHidden(
+  win: unknown = typeof window === 'undefined' ? undefined : window,
+): boolean {
+  if (!win || typeof win !== 'object') return false
+  const mm = (win as { matchMedia?: (q: string) => { matches: boolean } }).matchMedia
+  if (typeof mm !== 'function') return false
+  return mm.call(win, MOBILE_DICTATION_HIDDEN_QUERY).matches
+}
+
 /** The browser's speech recognition constructor, or null when it has none. */
 export function recognitionCtor(win: unknown = typeof window === 'undefined' ? undefined : window): RecognitionCtor | null {
   if (!win || typeof win !== 'object') return null
@@ -81,22 +100,56 @@ export function readRecognition(e: RecognitionEventLike): { final: string; inter
 }
 
 /**
+ * Does this site's own Permissions-Policy header block the microphone for this
+ * page? true = our fault (the browser refuses without ever asking the person),
+ * false = the policy allows it, null = this browser cannot tell (Safari and
+ * Firefox have no policy API).
+ */
+export function micBlockedByPolicy(doc: unknown = typeof document === 'undefined' ? undefined : document): boolean | null {
+  if (!doc || typeof doc !== 'object') return null
+  const d = doc as { permissionsPolicy?: { allowsFeature?: (f: string) => boolean }; featurePolicy?: { allowsFeature?: (f: string) => boolean } }
+  const policy = d.permissionsPolicy ?? d.featurePolicy
+  if (!policy || typeof policy.allowsFeature !== 'function') return null
+  try {
+    return !policy.allowsFeature('microphone')
+  } catch {
+    return null
+  }
+}
+
+export const MIC_POLICY_BLOCKED_MESSAGE =
+  'This site is set up to block the microphone, so your browser cannot ask you for it. That is a fault on our side, not your browser settings: tell your admin the site needs an update.'
+export const MIC_DENIED_MESSAGE =
+  'The microphone is not allowed for this site. Click the site settings icon at the left of the address bar and set Microphone to Allow, then tap the mic again. On a Mac, also check System Settings → Privacy & Security → Microphone and switch it on for your browser.'
+export const MIC_NOT_FOUND_MESSAGE = 'No microphone was found. Plug one in or pick one in your computer\'s sound settings, then tap the mic again.'
+export const SPEECH_SERVICE_OFF_MESSAGE =
+  'Your browser\'s speech service is not available. On an iPhone or Mac turn on Siri and Dictation in Settings; otherwise try another browser, or use the mic key on your keyboard.'
+export const SPEECH_SERVICE_UNREACHABLE_MESSAGE =
+  'Your browser could not reach its speech service. Dictation needs a connection: check it and tap the mic again.'
+
+/**
  * The line the person reads when dictation stops on an error. null = nothing
  * to say (they pressed stop, or the browser ended a silent session).
+ *
+ * `not-allowed` has two very different causes (obj 902645): the site's own
+ * Permissions-Policy blocks the mic (our bug; never send the person to their
+ * browser settings), or the person / the browser / the operating system denied
+ * it (say where to allow it). `policyBlocked` tells them apart.
  */
-export function dictationErrorMessage(code: string): string | null {
+export function dictationErrorMessage(code: string, opts: { policyBlocked?: boolean | null } = {}): string | null {
   switch (code) {
     case 'aborted':
     case 'no-speech':
       return null
     case 'not-allowed':
-      return 'The microphone is blocked. Allow it for this site in your browser settings, then tap the mic again.'
+      return opts.policyBlocked ? MIC_POLICY_BLOCKED_MESSAGE : MIC_DENIED_MESSAGE
     case 'service-not-allowed':
-      return 'This browser has dictation switched off. On an iPhone turn on Siri and Dictation in Settings, or use the mic key on your keyboard.'
+      // Chrome also answers service-not-allowed when the page's policy blocks the mic.
+      return opts.policyBlocked ? MIC_POLICY_BLOCKED_MESSAGE : SPEECH_SERVICE_OFF_MESSAGE
     case 'audio-capture':
-      return 'No microphone was found.'
+      return MIC_NOT_FOUND_MESSAGE
     case 'network':
-      return 'Dictation needs a connection: your browser sends the audio to its own speech service.'
+      return SPEECH_SERVICE_UNREACHABLE_MESSAGE
     case 'language-not-supported':
       return 'Dictation does not support your language in this browser.'
     default:

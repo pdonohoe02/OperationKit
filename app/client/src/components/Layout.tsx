@@ -1,4 +1,4 @@
-import { useState, useEffect, useMemo, type ReactNode, type MouseEvent as ReactMouseEvent } from 'react'
+import { useState, useEffect, useMemo, useRef, type ReactNode, type MouseEvent as ReactMouseEvent } from 'react'
 import { Moon, Sun } from 'lucide-react'
 import { useBoardTheme } from '../preview/BoardShell'
 import { useBranding } from '../hooks/useBranding'
@@ -19,7 +19,7 @@ import { UsageChip } from './UsageChip'
 import { AlertsFeedProvider } from '../hooks/useAlertsFeed'
 import { TodayUsageProvider } from '../hooks/useTodayUsage'
 import { NavIcon, type NavIconName } from './nav-icons'
-import { BottomTabs, type NavEntry } from './ui/Navigation'
+import { BottomTabs, EdgeRailTabs, type NavEntry } from './ui/Navigation'
 import { AppSidebar } from './AppSidebar'
 import { useSidebarCollapsed } from '../hooks/useSidebarCollapsed'
 import { Avatar } from './ui/Avatar'
@@ -27,10 +27,11 @@ import { CalmIcon, type CalmIconName } from './ui/icons'
 import { IconButton } from './ui/Button'
 import { commandPaletteShortcut } from '../lib/platform'
 import { Menu, MenuContent, MenuGroup, MenuGroupLabel, MenuItem, MenuSeparator, MenuTrigger } from './ui/Menu'
-import { useOnScreenKeyboard } from '../hooks/useOnScreenKeyboard'
+import { useOnScreenKeyboard, ZOOM_SCALE_EPSILON } from '../hooks/useOnScreenKeyboard'
 import { prefetchContext } from './contextPrefetch'
 import { SYSTEM_ROUTE, LEGACY_SYSTEM_ROUTES, AGENTS_ROUTE, JOBS_ROUTE, LOOPS_ROUTE, FEED_ROUTE, NEEDS_YOU_ROUTE, agentsTabRoute } from '../lib/routes'
 import { SAFE_BOTTOM, SAFE_TOP, SHELL_SIDE_INSETS } from '../lib/safeArea'
+import { RAIL_MIN_PX, useEdgeRail } from '../lib/edgeRail'
 
 interface LayoutProps {
   children: ReactNode
@@ -58,21 +59,23 @@ interface LayoutProps {
          desktop  a slim TITLE BAR over the page: the page title only. Page
                   actions stay in each page's own header.
          phone    a minimal top bar + the BOTTOM TABS (the `phone` items).
-       Order (Figma): Needs you · Agents · Board · Feed · Memory · Workflows ·
+       Order (Figma): Needs you · Agents · Board · Loops · Memory · Automations ·
        Settings. Needs you carries the ORANGE count of decisions waiting (Operator,
        comment 9). Sidebar text is the lighter grey, plain grey lines (comment 10).
-       The Feed slot is card 8's page (every loop; obj 902222, renamed from
-       Loops in obj 902316), shown only while settings.loops_enabled is on.
+       The Loops slot is card 8's page (every loop; obj 902222, renamed from
+       Feed in B1 obj 902846, itself a rename from Loops in obj 902316), shown
+       only while settings.loops_enabled is on.
        Labels: Context → Memory (the URL stays /knowledge, a bookmark).
      • The phone avatar menu: the `account` rows (Settings for everyone, then
-       System and Bot setup for global admins), Workflows (admins; no room in
+       System and Bot setup for global admins), Automations (admins; no room in
        the five bottom tabs), "Jump to page or card" and Log out. On desktop
        those rows are plain sidebar rows (System and Bot setup under Admin).
 
    The unfinished surfaces (Contacts, Strategies, Development, Notes, Status,
    the old project Feed) were removed in obj 900543; their old URLs redirect to
-   the board (REMOVED_ROUTES in lib/routes.ts). /feed is the new loops Feed
-   (obj 902316), a different page that took the free URL.
+   the board (REMOVED_ROUTES in lib/routes.ts). /feed is the Loops page
+   (obj 902316, labelled Loops since B1 obj 902846), a different page that took
+   the free URL.
    ───────────────────────────────────────────────────────────────────────── */
 
 type NavGate = 'admin' | 'loops'
@@ -103,13 +106,16 @@ export const NAV_ITEMS: NavItem[] = [
   // Talking to a bot. The href stays /chat (obj 900327).
   { href: '/chat', label: 'Agents', icon: 'bots', aliases: [], phone: true },
   { href: '/', label: 'Board', icon: 'board', aliases: ['/archive'], phone: true },
-  // obj 902222, renamed Feed in obj 902316 (Calm redesign 8/9): every loop, decisions pinned. Only while
-  // loops are on (the API answers 403 loops_disabled until settings.loops_enabled='1'). /loops redirects
-  // here and a loop's page (/loops/<id>) lights this entry up.
-  { href: FEED_ROUTE, label: 'Feed', icon: 'loops', aliases: [LOOPS_ROUTE], gate: 'loops', badge: 'loops', phone: true },
+  // obj 902222, renamed Feed in obj 902316, then Loops in B1 obj 902846 (Calm redesign 8/9):
+  // every loop, decisions pinned. Only while loops are on (the API answers 403 loops_disabled
+  // until settings.loops_enabled='1'). /loops redirects here and a loop's page (/loops/<id>)
+  // lights this entry up.
+  { href: FEED_ROUTE, label: 'Loops', icon: 'loops', aliases: [LOOPS_ROUTE], gate: 'loops', badge: 'loops', phone: true },
   // obj 900675 named it Context; the Calm design calls it Memory. URL unchanged.
   { href: '/knowledge', label: 'Memory', icon: 'memory', aliases: ['/docs'], phone: true },
-  { href: JOBS_ROUTE, label: 'Workflows', icon: 'workflows', aliases: [], gate: 'admin' },
+  // obj 900675 named it Workflows; B1 obj 902846 renamed it Automations (the /jobs page's
+  // own tabs are Scheduled tasks | Workflows | System).
+  { href: JOBS_ROUTE, label: 'Automations', icon: 'workflows', aliases: [], gate: 'admin' },
   { href: '/settings', label: 'Settings', icon: 'settings', aliases: [], account: true },
   // obj 902359: these two were the avatar menu's admin rows; on desktop they are sidebar rows now.
   { href: SYSTEM_ROUTE, label: 'System', navIcon: 'dashboard', aliases: [...LEGACY_SYSTEM_ROUTES], gate: 'admin', section: 'admin', account: true },
@@ -129,8 +135,8 @@ const PALETTE_KEYWORDS: Record<string, string[]> = {
   '/': ['cards', 'kanban', 'home'],
   '/knowledge': ['context', 'knowledge base', 'docs', 'notes', 'wiki'],
   [NEEDS_YOU_ROUTE]: ['decisions', 'approvals', 'home', 'inbox'],
-  [FEED_ROUTE]: ['loops', 'projects', 'goals', 'sign off'],
-  [JOBS_ROUTE]: ['jobs', 'routines', 'runs'],
+  [FEED_ROUTE]: ['loops', 'feed', 'projects', 'goals', 'sign off'],
+  [JOBS_ROUTE]: ['jobs', 'routines', 'runs', 'workflows'],
   '/settings': ['preferences', 'models', 'api', 'mcp', 'branding'],
   [SYSTEM_ROUTE]: ['health', 'status', 'usage', 'spend', 'cost'],
   [AGENTS_ROUTE]: ['agents', 'bots & skills', 'skills', 'registry'],
@@ -149,16 +155,22 @@ export function dedupePaletteItems<T extends { label: string }>(items: T[]): T[]
 
 /**
  * Pages that read the org selection, and so show the PHONE bar's org switcher
- * (obj 900666): the board family plus Knowledge, Feed, Jobs and Agents. The
- * desktop sidebar always shows it (obj 902359).
+ * (obj 900666): the board family plus Knowledge, Loops, Jobs and Agent setup,
+ * plus Needs you, the Agents chat and a loop's own page (B1 obj 902846: those
+ * three also read the workspace selection — `/chat` filters per-bot loop
+ * counts by workspace, `/needs-you` and a loop page scope to it too — but had
+ * no switcher to change it on a phone). The desktop sidebar always shows it
+ * (obj 902359).
  */
 export function isOrgScopedPath(path: string): boolean {
   return path === '/' || path === '/archive'
     || /^\/w\/[\w-]+\/?$/.test(path)
     || /^\/o\/\d+\/?$/.test(path)
     || path === '/knowledge' || path.startsWith('/knowledge/')
-    || path === FEED_ROUTE
+    || path === FEED_ROUTE || path === LOOPS_ROUTE || path.startsWith(`${LOOPS_ROUTE}/`)
     || path === JOBS_ROUTE || path === AGENTS_ROUTE
+    || path === NEEDS_YOU_ROUTE
+    || path === '/chat' || path.startsWith('/chat/')
 }
 
 /** Visible height (keyboard open) under which the phone top bar also steps aside (obj 901376). */
@@ -172,11 +184,12 @@ export function pageTitleFor(path: string, brandName: string): string {
   if (path === NEEDS_YOU_ROUTE) return 'Needs you'
   if (path === '/chat' || path.startsWith('/chat/')) return 'Agents'
   if (path === '/' || path === '/archive' || /^\/w\//.test(path) || /^\/o\//.test(path)) return 'Board'
-  if (path === FEED_ROUTE || path === LOOPS_ROUTE) return 'Feed'
-  // Figma 38:651 (phone) names a loop's page "Loop review" (obj 902317).
-  if (path.startsWith(`${LOOPS_ROUTE}/`)) return 'Loop review'
+  if (path === FEED_ROUTE || path === LOOPS_ROUTE) return 'Loops'
+  // Figma 38:651 (phone) named a loop's page "Loop review" (obj 902317); B1
+  // obj 902846 aligned it on "Loops", the same word as the nav and the list page.
+  if (path.startsWith(`${LOOPS_ROUTE}/`)) return 'Loops'
   if (path === '/knowledge' || path.startsWith('/knowledge/')) return 'Memory'
-  if (path === JOBS_ROUTE) return 'Workflows'
+  if (path === JOBS_ROUTE) return 'Automations'
   if (path === '/settings' || path.startsWith('/settings/')) return 'Settings'
   if (path === SYSTEM_ROUTE || (LEGACY_SYSTEM_ROUTES as readonly string[]).includes(path)) return 'System'
   if (path === AGENTS_ROUTE) return 'Agent setup'
@@ -196,21 +209,47 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
   const keyboard = useOnScreenKeyboard()
   const shellHeight = pageScroll ? null : keyboard.height
   const tightForTyping = shellHeight !== null && shellHeight < TIGHT_VISIBLE_PX
+  const wasKeyboardActiveRef = useRef(false)
   useEffect(() => {
-    if (shellHeight === null) return
+    if (pageScroll) {
+      wasKeyboardActiveRef.current = false
+      return
+    }
+    const vv = window.visualViewport
+    const isZoomed = () => !!vv && vv.scale > ZOOM_SCALE_EPSILON
+    const resetViewportScroll = () => {
+      if (isZoomed()) return
+      if (window.scrollX !== 0 || window.scrollY !== 0 || (vv && (vv.offsetTop !== 0 || vv.offsetLeft !== 0))) {
+        window.scrollTo(0, 0)
+      }
+    }
+    const keyboardActive = keyboard.open || shellHeight !== null
+    if (!keyboardActive) {
+      // obj 902808: when the mobile soft keyboard closes on iOS Safari /
+      // WKWebView, the layout viewport can remain panned downward, pushing the
+      // top bar off-screen and leaving a gap at the bottom. Restore (0, 0)
+      // after keyboard dismissal unless the user intentionally pinch-zoomed.
+      let raf = 0
+      if (wasKeyboardActiveRef.current) {
+        resetViewportScroll()
+        raf = requestAnimationFrame(resetViewportScroll)
+      }
+      wasKeyboardActiveRef.current = false
+      return () => { if (raf) cancelAnimationFrame(raf) }
+    }
+    wasKeyboardActiveRef.current = true
     // iOS Safari also pans the page up to reveal the focused field. The shell
     // already fits the visible area, so that pan only pushes the top bar off
-    // screen: put the page back at the top whenever it happens.
-    const vv = window.visualViewport
-    const pin = () => { if (window.scrollY !== 0 || (vv && vv.offsetTop !== 0)) window.scrollTo(0, 0) }
-    pin()
-    vv?.addEventListener('scroll', pin)
-    window.addEventListener('scroll', pin)
+    // screen: put the page back at the top whenever it happens (without
+    // fighting intentional pinch-zoom).
+    resetViewportScroll()
+    vv?.addEventListener('scroll', resetViewportScroll)
+    window.addEventListener('scroll', resetViewportScroll)
     return () => {
-      vv?.removeEventListener('scroll', pin)
-      window.removeEventListener('scroll', pin)
+      vv?.removeEventListener('scroll', resetViewportScroll)
+      window.removeEventListener('scroll', resetViewportScroll)
     }
-  }, [shellHeight])
+  }, [pageScroll, keyboard.open, shellHeight])
 
   // Intercept plain left-clicks on nav anchors → in-app navigation (no reload).
   // Modified clicks (cmd/ctrl/shift/alt) and non-primary buttons fall through to
@@ -237,14 +276,18 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
     return user?.workspaces?.some(w => w.role === 'admin') ?? false
   }, [isAdmin, user?.workspaces])
 
-  // Loops (obj 902222): the summary says whether loops are on (403 loops_disabled = off) and
-  // how many need the person. Scoped to the top bar's workspace when exactly one is picked.
+  // Loops (obj 902222) and Needs you (L-27 A5+C4(A)): both share the exact same
+  // active workspace scope as Board & Feed (single selected workspace, else all).
+  const activeWorkspace = user && selectedWorkspaces.length === 1 ? selectedWorkspaces[0] : undefined
   const { summary: loopSummary, enabled: loopsOn } = useLoopsSummary({
-    workspace: user && selectedWorkspaces.length === 1 ? selectedWorkspaces[0] : undefined,
+    workspace: activeWorkspace,
   })
   const loopsBadge = loopSummary?.needs_person ?? 0
-  // Decisions waiting on the person, across every bot and card (obj 901084).
-  const { count: needsCount } = useNeedsYouCount()
+  const loopsReadyToClose = loopSummary ? (loopSummary.closable_review ?? loopSummary.counts.review) : 0
+  const loopsNeedsYou = loopSummary?.counts.needs_you ?? 0
+  // True human blockers waiting on the person in active workspace (open decisions +
+  // Needs access + blocking card asks + unstick_stage='person' loops, excluding Ready to close).
+  const { count: needsCount, blockersCount: needsBlockersCount } = useNeedsYouCount({ workspace: activeWorkspace })
   const needsBadge = needsCount ?? 0
 
   // Apply permission gating once, against the single nav model.
@@ -264,7 +307,14 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
   const navLabel = (item: NavItem): string => {
     const n = badgeOf(item)
     if (n <= 0) return item.label
-    if (item.badge === 'needs') return `${item.label}, ${n} decision${n === 1 ? '' : 's'} waiting`
+    if (item.badge === 'needs') {
+      return needsBlockersCount > 0
+        ? `${item.label}, ${n} item${n === 1 ? '' : 's'} waiting`
+        : `${item.label}, ${n} decision${n === 1 ? '' : 's'} waiting`
+    }
+    if (loopsReadyToClose > 0 && loopsNeedsYou === 0) {
+      return `${item.label}, ${loopsReadyToClose} ready to close`
+    }
     return `${item.label}, ${n} need${n === 1 ? 's' : ''} you`
   }
 
@@ -289,7 +339,9 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
     icon: item.icon ?? 'more',
     glyph: item.navIcon ? <NavIcon name={item.navIcon} variant={isActive(item) ? 'solid' : 'outline'} className="h-4 w-4" /> : undefined,
     count: item.badge ? badgeOf(item) : undefined,
-    countTone: item.badge === 'needs' ? 'needs' : 'neutral',
+    countTone: item.badge === 'needs'
+      ? 'needs'
+      : (item.badge === 'loops' && loopsReadyToClose > 0 && loopsNeedsYou === 0 ? 'review' : 'neutral'),
     ariaLabel: badgeOf(item) > 0 ? navLabel(item) : undefined,
     // Memory (obj 900867): reaching for its link starts loading the page and its data.
     onPrefetch: item.href === '/knowledge' ? prefetchContext : undefined,
@@ -297,7 +349,7 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
   const sidebarEntries = useMemo(() => navItems.map(toEntry),
     // toEntry reads the badges and the path (the admin glyphs go solid when current).
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [navItems, loopsBadge, needsBadge, currentPath])
+    [navItems, loopsBadge, loopsReadyToClose, loopsNeedsYou, needsBadge, needsBlockersCount, currentPath])
   const sectionOf = (e: NavEntry) => navItems.find(i => i.href === e.key)?.section
   const mainEntries = useMemo(() => sidebarEntries.filter(e => !sectionOf(e)),
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -378,6 +430,7 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
     }
     if (isAdmin) {
       items.push(
+        { label: 'Setup', keywords: ['onboarding', 'checklist', 'first run', 'getting started'], onSelect: () => { navigate('/setup') } },
         { label: 'Workspace settings', keywords: ['users', 'members'], onSelect: () => { navigate('/settings/workspaces') } },
         { label: 'Agent templates', keywords: ['bot templates', 'starter', 'import'], onSelect: () => { navigate(agentsTabRoute('templates')) } },
         // obj 901869: one tap from the palette on a phone, where the Settings tab row scrolls.
@@ -389,7 +442,7 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
 
   // The phone avatar dropdown, on the UI SDK menu behavior (obj 900819):
   // arrows, typeahead, Escape, focus back to the avatar. Rows stay real links,
-  // so Cmd/middle-click still opens a new tab. It also carries Workflows
+  // so Cmd/middle-click still opens a new tab. It also carries Automations
   // (admins; not one of the five bottom tabs) and the palette (obj 901869: no
   // keyboard shortcut on a phone). Desktop has all of these in the sidebar.
   // Opened a frame later so the closing menu's focus return does not steal it.
@@ -424,12 +477,12 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
           {workflows && (
             <MenuItem
               value="workflows"
-              label="Workflows"
+              label={workflows.label}
               current={isActive(workflows)}
               icon={<CalmIcon name="workflows" className="h-4 w-4" />}
               onSelect={() => navigate(JOBS_ROUTE)}
             >
-              Workflows
+              {workflows.label}
             </MenuItem>
           )}
         </MenuGroup>
@@ -461,6 +514,23 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
     </IconButton>
   )
   const pageTitle = pageTitleFor(currentPath, brandName)
+  // B1 (obj 902846): the desktop top bar used to print the page title a SECOND
+  // time over every page's own PageHeader <h1> ("Feed" / "Feed", "Settings" /
+  // "Settings", …). The Board and the Agents chat have no heading of their
+  // own, so the top bar is still their one title; every other page already
+  // shows it below, so the top bar shows nothing there.
+  const topBarShowsTitle = currentPath === '/' || currentPath === '/archive' || /^\/w\//.test(currentPath) || /^\/o\//.test(currentPath)
+    || currentPath === '/chat' || currentPath.startsWith('/chat/')
+  // obj 902575: a foldable's outer screen with a camera strip down one side puts the
+  // phone nav in that strip (EdgeRailTabs) instead of the bottom bar. The shell then
+  // pads that side by the rail's width so the page never sits under it.
+  const edgeRail = useEdgeRail()
+  // Only the narrow camera-strip window needs the slimmer workspace switcher; the
+  // short landscape one (obj 902678) is ~540px wide beside its rail.
+  const stripRail = edgeRail?.reason === 'strip'
+  const sideInsets = edgeRail
+    ? { ...SHELL_SIDE_INSETS, [edgeRail.side === 'right' ? 'paddingRight' : 'paddingLeft']: `${edgeRail.width}px` }
+    : SHELL_SIDE_INSETS
 
   return (
     // obj 902477 (F13): the sidebar and the phone bar each draw a bell and a
@@ -470,22 +540,23 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
     <TodayUsageProvider enabled={!!user && isAdmin}>
     {/* obj 902546: hear `decisions_changed` on a page with no socket of its own. */}
     {user && <NeedsYouLiveSocket />}
-    {/* overflow-x-hidden: platform-wide guarantee that no route can introduce a
-        horizontal scrollbar at 390px (the W8 mobile-clean shell constraint).
-        In page-scroll mode it is overflow-x-clip instead: same guarantee, but
-        clip does not make this div a scroll container, so the document scrolls
-        and the sticky top bars stick to the viewport. */}
+    {/* overflow-x-clip: platform-wide guarantee that no route can scroll the
+        app shell horizontally or push the left sidebar off-screen (obj 902702).
+        Unlike overflow-x-hidden, clip never creates a scroll container, so
+        layout.scrollLeft stays 0 in both container and page-scroll modes and
+        sticky top bars keep sticking to the viewport in page-scroll mode. */}
     <div
       data-scroll-mode={pageScroll ? 'page' : 'container'}
       data-keyboard={keyboard.open ? 'open' : undefined}
+      data-phone-nav={edgeRail ? `rail-${edgeRail.side}` : undefined}
       className={pageScroll
-        ? 'flex min-h-full overflow-x-clip bg-canvas'
-        : 'flex h-full overflow-x-hidden bg-canvas'}
+        ? 'flex min-h-full w-full max-w-full overflow-x-clip bg-canvas'
+        : 'flex h-full w-full max-w-full overflow-x-clip bg-canvas'}
       // obj 901376: with the phone keyboard up, the fixed-height shell is as
       // tall as the VISIBLE viewport, so a page's composer sits on the keyboard.
       // obj 902333: side insets for the notch / rounded corners in landscape
       // (index.html has viewport-fit=cover, so the page runs edge to edge).
-      style={shellHeight !== null ? { ...SHELL_SIDE_INSETS, height: shellHeight } : SHELL_SIDE_INSETS}
+      style={shellHeight !== null ? { ...sideInsets, height: shellHeight } : sideInsets}
     >
       {/* ── Desktop sidebar (Figma 32:356; obj 902359) ──
           The one navigation surface: brand + collapse toggle, workspace,
@@ -494,7 +565,7 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
       <AppSidebar
         collapsed={sidebarCollapsed}
         onToggleCollapsed={toggleSidebar}
-        className={`hidden sm:flex ${pageScroll ? 'sticky top-0 h-screen' : ''}`}
+        className={`hidden sm:flex ${pageScroll ? 'sticky top-0 h-dvh' : ''}`}
         brand={
           <a href="/" aria-label={`${brandName} home`} onClick={onNavClick('/')} className="flex min-w-0 items-center rounded-md">
             {sidebarCollapsed
@@ -519,40 +590,47 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
         onLogout={() => logout()}
       />
 
-      <div className={pageScroll ? 'flex min-w-0 flex-1 flex-col' : 'flex min-h-0 min-w-0 flex-1 flex-col'}>
+      <div className={pageScroll ? 'flex min-w-0 flex-1 flex-col overflow-x-clip' : 'flex min-h-0 min-w-0 flex-1 flex-col overflow-x-clip'}>
       {/* ── Desktop title bar ──
           Only the page title now (obj 902359): the workspace switcher, usage,
           alerts, theme and the account menu moved into the sidebar. Page
-          actions (New, Archive, Workflow…) stay in each page's own header. */}
+          actions (New, Archive, Workflow…) stay in each page's own header.
+          B1 (obj 902846): most pages already print their own <h1> below this
+          bar, so printing the SAME title here a second time (topBarShowsTitle
+          false) would show it twice; only Board and Agents chat, which have
+          no heading of their own, still show it here. */}
       <header
         data-testid="desktop-top-bar"
-        className={`${pageScroll ? 'sticky top-0 z-30 ' : ''}hidden min-h-12 shrink-0 items-center gap-3 border-b border-line-default bg-canvas px-4 sm:flex lg:px-6`}
+        className={`${pageScroll ? 'sticky top-0 z-30 ' : ''}hidden min-h-[calc(3rem+env(safe-area-inset-top))] shrink-0 items-center gap-3 border-b border-line-default bg-canvas px-4 sm:flex lg:px-6`}
         // obj 902333: an unfolded phone (or a tablet) is wide enough for this bar; keep it below the status bar.
         style={{ paddingTop: `${SAFE_TOP}` }}
       >
-        <h1 data-testid="top-bar-title" className="min-w-0 flex-1 truncate text-heading text-primary">{pageTitle}</h1>
+        {topBarShowsTitle && <h1 data-testid="top-bar-title" className="min-w-0 flex-1 truncate text-heading text-primary">{pageTitle}</h1>}
       </header>
 
       {/* ── Phone top bar (minimal) ── */}
       {/* obj 901376: on a short screen the keyboard leaves ~330px (iPhone, Safari
           bars showing). The page being typed in needs all of it, so this bar
-          steps aside until the keyboard closes. */}
-      <header className={`${pageScroll ? 'sticky top-0 z-30 ' : ''}${tightForTyping ? 'hidden' : 'flex'} shrink-0 items-center justify-between gap-2 border-b border-line-default bg-canvas px-3 py-0.5 sm:hidden`}
+          steps aside until the keyboard closes. obj 902781: container-queried so
+          beside a 52px cover-screen rail (~291px bar) the Account avatar stays on-screen. */}
+      <header className={`${pageScroll ? 'sticky top-0 z-30 ' : ''}${tightForTyping ? 'hidden' : 'block'} phone-top-bar-box shrink-0 border-b border-line-default bg-canvas pb-0.5 sm:hidden`}
         style={{ paddingTop: `calc(0.125rem + ${SAFE_TOP})` }}
       >
+        <div className="phone-top-bar flex items-center justify-between gap-2 px-3">
         <a href="/" aria-label={`${brandName} home`} onClick={onNavClick('/')} className="flex shrink-0 items-center rounded-md">
           <BrandLogo theme={theme} size="sm" showName={false} allowWordmark={false} />
         </a>
         {showWorkspace && !hideWorkspaceSelector ? (
           // obj 901866: an admin's bar also carries the usage chip, so the
           // switcher gives up 2rem to keep the row inside 390px.
-          <OrgSwitcher {...orgSwitcherProps} triggerClassName={`text-xs py-1 ${isAdmin ? 'max-w-[9rem]' : 'max-w-[11rem]'}`} />
+          // obj 902575 / 902781: beside the camera-strip rail the bar is ~291–298px, so keep it narrow enough for the Account avatar.
+          <OrgSwitcher {...orgSwitcherProps} triggerClassName={`min-w-0 text-xs py-1 ${isAdmin ? (stripRail ? 'max-w-[5.25rem]' : 'max-w-[9rem]') : (stripRail ? 'max-w-[8rem]' : 'max-w-[11rem]')}`} />
         ) : (
           <span data-testid="phone-title" className="min-w-0 flex-1 truncate text-heading text-primary">{pageTitle}</span>
         )}
 
         {user && (
-          <div className="flex items-center">
+          <div className="phone-top-bar-tools flex shrink-0 items-center">
             <UsageChip enabled={isAdmin} compact className="mr-0.5" active={isSystemPath} onClick={onNavClick(SYSTEM_ROUTE)} />
             <AlertBell />
             {/* 44px tap target on the phone bar (obj 900807); IconButton is 44px below sm. */}
@@ -571,23 +649,49 @@ export function Layout({ children, selectedWorkspaces, onWorkspacesChange, pageS
             </Menu>
           </div>
         )}
+        </div>
       </header>
 
       {/* ── Main content ── */}
-      <main className={`flex-1 ${pageScroll ? '' : 'min-h-0 overflow-hidden '}${keyboard.open ? '' : 'pb-[calc(3.5rem+env(safe-area-inset-bottom))] '}sm:pb-0`}>{children}</main>
+      {/* obj 902749: keep bottom safe-area padding on edge-rail and sm:+ layouts too
+          (not only phone bottom-tabs) so bottom composers and actions stay clear of
+          the home indicator and curved corners on unfolded foldables and landscape
+          phones. On desktop env(safe-area-inset-bottom) is 0px.
+          obj 902781: when tightForTyping hides the phone top bar while typing on a
+          short cover screen, preserve env(safe-area-inset-top) on <main> so the
+          compact chat header never slides under the status bar / Dynamic Island. */}
+      <main className={`min-w-0 flex-1 ${pageScroll ? 'overflow-x-clip ' : 'min-h-0 overflow-clip '}${tightForTyping ? 'pt-[env(safe-area-inset-top)] sm:pt-0 ' : ''}${keyboard.open ? '' : edgeRail ? 'pb-[env(safe-area-inset-bottom)] ' : 'pb-[calc(3.5rem+env(safe-area-inset-bottom))] '}${keyboard.open ? 'sm:pb-0' : 'sm:pb-[env(safe-area-inset-bottom)]'}`}>{children}</main>
       </div>
 
       {/* ── Phone bottom tabs (Figma 32:1282): Needs you, Agents, Board, Feed, Memory ── */}
       {/* obj 901376: gone while the phone keyboard is up — it was drawn half
           behind the keyboard and took room from the page; back when it closes. */}
-      <BottomTabs
-        label="Primary"
-        className={`fixed bottom-0 left-0 right-0 z-40 sm:hidden${keyboard.open ? ' hidden' : ''}`}
-        items={phoneEntries}
-        style={{ ...SHELL_SIDE_INSETS, paddingBottom: SAFE_BOTTOM }}
-        activeKey={activeItem?.href}
-        onNavigate={onEntryNav}
-      />
+      {edgeRail ? (
+        // obj 902575: the same five entries, up the camera strip; it stays while the
+        // keyboard is up (it is beside the page, not under the composer).
+        // obj 902678: also on a short landscape phone window (a foldable's outer
+        // screen on its side), spread over the rail's height.
+        <EdgeRailTabs
+          label="Primary"
+          className="sm:hidden"
+          items={phoneEntries}
+          side={edgeRail.side}
+          width={edgeRail.width}
+          inset={edgeRail.reason === 'short-landscape' ? Math.max(0, edgeRail.width - RAIL_MIN_PX) : 0}
+          spread={edgeRail.reason === 'short-landscape'}
+          activeKey={activeItem?.href}
+          onNavigate={onEntryNav}
+        />
+      ) : (
+        <BottomTabs
+          label="Primary"
+          className={`fixed bottom-0 left-0 right-0 z-40 sm:hidden${keyboard.open ? ' hidden' : ''}`}
+          items={phoneEntries}
+          style={{ ...SHELL_SIDE_INSETS, paddingBottom: SAFE_BOTTOM }}
+          activeKey={activeItem?.href}
+          onNavigate={onEntryNav}
+        />
+      )}
 
       {/* ⌘K palette. Desktop: the shortcut or Search in the sidebar. Phone: the
           avatar menu's "Jump to page or card" row (obj 901869). */}

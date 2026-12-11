@@ -21,7 +21,7 @@
 import type Database from 'better-sqlite3'
 import { clip } from '@operationkit/shared'
 import {
-  emptyLoopCardCounts, formatLoopId, loopCardGroup, loopDisplayStatus, loopMatchesStatusFilter, loopStatusLabel,
+  emptyLoopCardCounts, formatLoopId, loopCanUnstick, loopCardGroup, loopDisplayStatus, loopMatchesStatusFilter, loopStatusLabel, LOOP_FYI_LABEL,
   type BotLoopCounts, type LoopCardCounts, type LoopCardGroup, type LoopDisplayStatus, type LoopEventRow,
   type LoopFeedRow, type LoopLatestUpdate, type LoopRow, type LoopStatusFilter, type LoopSummary,
 } from '../../../../shared/loops.js'
@@ -31,7 +31,7 @@ import type { BotsHandlingKind } from '../../../../shared/person-ask.js'
 import { CARD_COLS, cardSignals, type CardRow } from '../agent-chat/bot-work.js'
 import { resolvePublicBaseUrl } from '../../lib/public-url.js'
 import { activeHelpers } from './core.js'
-import { openDecisionIdsForLoop } from './lifecycle.js'
+import { mayPersonCloseLoop, openDecisionIdsForLoop } from './lifecycle.js'
 import { listLoopEvents } from './events.js'
 import { loopVisibility, visibleCardIds, type LoopViewer } from './access.js'
 
@@ -71,7 +71,7 @@ export interface LoopStatusInfo {
   links: Map<number, { linked_by: string | null; inherited_from: number | null; linked_at: string }>
 }
 
-function chunks<T>(xs: T[], n = 500): T[][] {
+export function chunks<T>(xs: T[], n = 500): T[][] {
   const out: T[][] = []
   for (let i = 0; i < xs.length; i += n) out.push(xs.slice(i, i + n))
   return out
@@ -124,6 +124,7 @@ export function loopStatuses(db: Db, loops: LoopRow[]): Map<number, LoopStatusIn
     info.display_status = loopDisplayStatus({
       state: l.state,
       health: l.health,
+      unstick_stage: l.unstick_stage ?? null,
       open_decisions: info.open_decision_ids.length,
       cards_needing_person: info.card_counts.needs_you,
     })
@@ -163,12 +164,16 @@ export function feedRow(db: Db, v: LoopViewer, l: LoopRow, info: LoopStatusInfo,
     goal: l.goal,
     state: l.state,
     display_status: info.display_status,
-    status_label: loopStatusLabel(info.display_status, {
+    // obj 902832: a loop its owner bot completed as FYI reads "Completed (FYI)", never "Closed".
+    status_label: l.state === 'closed' && l.completion_kind === 'fyi' ? LOOP_FYI_LABEL : loopStatusLabel(info.display_status, {
       personName: requester != null ? names.get(requester) ?? null : null,
       viewerIsPerson: requester != null && requester === v.userId,
     }),
     health: l.health,
     stuck_reason: l.stuck_reason,
+    unstick_stage: l.state === 'open' ? l.unstick_stage ?? null : null,
+    needs_person_reason: l.state === 'open' && l.unstick_stage === 'person' ? l.unstick_reason ?? null : null,
+    can_unstick: loopCanUnstick(l),
     owner_bot: l.owner_bot,
     helpers: activeHelpers(db, l.id),
     requested_by: requester != null ? { id: requester, username: names.get(requester) ?? null } : null,
@@ -182,6 +187,7 @@ export function feedRow(db: Db, v: LoopViewer, l: LoopRow, info: LoopStatusInfo,
     updated_at: l.updated_at,
     completed_at: l.completed_at,
     closed_at: l.closed_at,
+    completion_kind: l.completion_kind ?? null,
   }
 }
 
@@ -289,7 +295,19 @@ export function listLoopFeed(db: Db, v: LoopViewer, f: LoopFeedFilters): { loops
 // ── summary ─────────────────────────────────────────────────────────────────
 
 function ownerCounts(map: Record<string, BotLoopCounts>, slug: string): BotLoopCounts {
-  return (map[slug] ??= { active: 0, needs_you: 0, review: 0, closed: 0 })
+  return (map[slug] ??= { active: 0, needs_you: 0, review: 0, closable_review: 0, closed: 0 })
+}
+
+/**
+ * L-27 A5+C4(A): matches `mayPersonCloseLoop` in `lifecycle.ts` without extra
+ * DB queries when `v.memberships` already carries the workspace role.
+ */
+function canViewerCloseLoop(db: Db, v: LoopViewer, l: Pick<LoopRow, 'workspace' | 'requested_by_user_id'>): boolean {
+  if (v.role === 'admin') return true
+  if (l.requested_by_user_id != null && l.requested_by_user_id === v.userId) return true
+  const mem = v.memberships.find(m => m.workspace === l.workspace)
+  if (mem && mem.role !== undefined) return mem.role === 'admin'
+  return mayPersonCloseLoop(db, l, v.userId)
 }
 
 /**
@@ -300,7 +318,7 @@ export function loopSummaryCounts(db: Db, v: LoopViewer, workspace?: string, own
   const counts: Record<LoopDisplayStatus, number> = { needs_you: 0, stuck: 0, working: 0, review: 0, closed: 0, dropped: 0 }
   const vis0 = loopVisibility(v, workspace)
   const byOwner: Record<string, BotLoopCounts> = {}
-  if (!vis0) return { workspace: workspace ?? null, counts, needs_person: 0, active: 0, truncated: false, by_owner: byOwner }
+  if (!vis0) return { workspace: workspace ?? null, counts, closable_review: 0, needs_person: 0, active: 0, truncated: false, by_owner: byOwner }
   const vis = ownerBot ? { sql: `${vis0.sql} AND l.owner_bot = ?`, params: [...vis0.params, ownerBot] } : vis0
   const active = db.prepare(
     `SELECT l.* FROM loops l WHERE ${vis.sql} AND l.state IN ('open', 'review') ORDER BY l.id DESC LIMIT ${SUMMARY_SCAN_CAP + 1}`,
@@ -308,13 +326,20 @@ export function loopSummaryCounts(db: Db, v: LoopViewer, workspace?: string, own
   const truncated = active.length > SUMMARY_SCAN_CAP
   const rows = active.slice(0, SUMMARY_SCAN_CAP)
   const infos = loopStatuses(db, rows)
+  let closableReview = 0
   for (const l of rows) {
     const status = infos.get(l.id)!.display_status
     counts[status] += 1
     const o = ownerCounts(byOwner, l.owner_bot)
     o.active += 1
     if (status === 'needs_you') o.needs_you += 1
-    if (status === 'review') o.review += 1
+    if (status === 'review') {
+      o.review += 1
+      if (canViewerCloseLoop(db, v, l)) {
+        closableReview += 1
+        o.closable_review = (o.closable_review ?? 0) + 1
+      }
+    }
   }
   for (const r of db.prepare(
     `SELECT l.state AS state, l.owner_bot AS owner_bot, COUNT(*) AS n FROM loops l WHERE ${vis.sql} AND l.state IN ('closed', 'dropped') GROUP BY l.state, l.owner_bot`,
@@ -322,7 +347,16 @@ export function loopSummaryCounts(db: Db, v: LoopViewer, workspace?: string, own
     counts[r.state] += r.n
     if (r.state === 'closed') ownerCounts(byOwner, r.owner_bot).closed += r.n
   }
-  return { workspace: workspace ?? null, counts, needs_person: counts.needs_you + counts.review, active: rows.length, truncated, by_owner: byOwner }
+  // L-27 A5+C4(A): exclude `review` loops a non-admin viewer cannot close from `needs_person`.
+  return {
+    workspace: workspace ?? null,
+    counts,
+    closable_review: closableReview,
+    needs_person: counts.needs_you + closableReview,
+    active: rows.length,
+    truncated,
+    by_owner: byOwner,
+  }
 }
 
 // ── detail + timeline ───────────────────────────────────────────────────────

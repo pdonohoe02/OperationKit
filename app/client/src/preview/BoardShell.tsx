@@ -51,7 +51,7 @@ export function useBoardTheme() {
  * inherits the theme from <html data-theme> — it no longer carries its own. */
 export function BoardShell({ children }: { children: ReactNode }) {
   return (
-    <div className="cc-ws flex h-full min-h-0 flex-col">
+    <div className="cc-ws flex h-full min-h-0 min-w-0 flex-col">
       <DiskLowBanner />
       {children}
     </div>

@@ -87,6 +87,16 @@
           "name": "Host",
           "trail": [],
           "audience": "admin"
+        },
+        {
+          "name": "Golden tests",
+          "trail": [],
+          "audience": "admin",
+          "settings": [
+            "Run automatically when a model changes, and once a week",
+            "Most one run may spend ($)",
+            "Most per day ($)"
+          ]
         }
       ]
     },
@@ -129,6 +139,9 @@
           "trail": [],
           "audience": "everyone",
           "settings": [
+            "Secret value for",
+            "Save to",
+            "Ask a question about this decision",
             "Or answer in your own words"
           ]
         },
@@ -137,6 +150,9 @@
           "trail": [],
           "audience": "everyone",
           "settings": [
+            "Secret value for",
+            "Save to",
+            "Ask a question about this decision",
             "Or answer in your own words"
           ]
         },
@@ -316,7 +332,7 @@
       "audience": "everyone",
       "tabs": [],
       "panels": [],
-      "how": "Pick an agent in the list on the Agents page. The page is the conversation. Its header has a Needs-you chip, a Work chip (\"4 loops · 6 runs\": the Work panel with Loops while loops are on, Runs and Activity; ?view=loops|work|activity) and a More menu (Setup = the agent settings, ?view=setup; Agent messages; read replies aloud; How to use; side threads; Clear conversation). Card wakes fold into one row; side threads show as \"N replies\" and open in a pane (?thread=<id>, ?thread=card-wakes).",
+      "how": "Pick an agent in the list on the Agents page. The page is the conversation. Its header has a Needs-you chip, a Work chip (\"4 loops · 6 runs\": the Work panel with Loops while loops are on, Runs and Activity; ?view=loops|work|activity) and a More menu (Settings = the agent settings in tabs, one per section, ?view=setup; read replies aloud; How to use; side threads; Clear conversation). Card wakes fold into one row; side threads show as \"N replies\" and open in a pane (?thread=<id>, ?thread=card-wakes).",
       "same_as": "/chat"
     },
     {
@@ -353,7 +369,7 @@
           ]
         },
         {
-          "name": "Your Context",
+          "name": "Your Memory",
           "trail": [],
           "audience": "everyone",
           "settings": [
@@ -368,7 +384,7 @@
           "name": "Recent changes",
           "trail": [],
           "under": [
-            "Your Context"
+            "Your Memory"
           ],
           "audience": "everyone"
         },
@@ -376,7 +392,7 @@
           "name": "Saved answers to check",
           "trail": [],
           "under": [
-            "Your Context"
+            "Your Memory"
           ],
           "audience": "everyone"
         },
@@ -384,7 +400,7 @@
           "name": "Flagged while working",
           "trail": [],
           "under": [
-            "Your Context"
+            "Your Memory"
           ],
           "audience": "everyone"
         },
@@ -392,7 +408,7 @@
           "name": "Needs a look",
           "trail": [],
           "under": [
-            "Your Context"
+            "Your Memory"
           ],
           "audience": "everyone"
         },
@@ -400,7 +416,7 @@
           "name": "Fixed automatically",
           "trail": [],
           "under": [
-            "Your Context"
+            "Your Memory"
           ],
           "audience": "everyone"
         },
@@ -408,7 +424,7 @@
           "name": "Schedule",
           "trail": [],
           "under": [
-            "Your Context"
+            "Your Memory"
           ],
           "audience": "everyone",
           "settings": [
@@ -420,7 +436,7 @@
           "name": "Start over",
           "trail": [],
           "under": [
-            "Your Context"
+            "Your Memory"
           ],
           "audience": "admin"
         },
@@ -428,7 +444,7 @@
           "name": "Waiting for you",
           "trail": [],
           "under": [
-            "Your Context"
+            "Your Memory"
           ],
           "audience": "everyone",
           "settings": [
@@ -439,7 +455,7 @@
           "name": "Recently decided",
           "trail": [],
           "under": [
-            "Your Context"
+            "Your Memory"
           ],
           "audience": "everyone"
         },
@@ -447,7 +463,7 @@
           "name": "Curator schedule",
           "trail": [],
           "under": [
-            "Your Context"
+            "Your Memory"
           ],
           "audience": "everyone",
           "settings": [
@@ -463,7 +479,7 @@
     },
     {
       "path": "/knowledge/setup",
-      "title": "Set up your Context",
+      "title": "Set up your Memory",
       "click_path": [
         "Memory"
       ],
@@ -555,12 +571,18 @@
     },
     {
       "path": "/jobs",
-      "title": "Workflows",
+      "title": "Automations",
       "click_path": [
-        "Workflows"
+        "Automations"
       ],
       "audience": "admin",
       "tabs": [
+        {
+          "label": "Scheduled tasks",
+          "trail": [],
+          "audience": "admin",
+          "url": "?view=tasks"
+        },
         {
           "label": "Workflows",
           "trail": [],
@@ -568,10 +590,10 @@
           "url": "?view=workflows"
         },
         {
-          "label": "Runs",
+          "label": "System",
           "trail": [],
           "audience": "admin",
-          "url": "?view=runs"
+          "url": "?view=system"
         },
         {
           "label": "Bot runs",
@@ -620,40 +642,35 @@
           "audience": "admin"
         },
         {
-          "name": "Scheduled tasks",
-          "trail": [
-            "Runs"
-          ],
-          "audience": "admin"
-        },
-        {
           "name": "Server schedules",
           "trail": [
-            "Runs"
+            "System"
           ],
           "audience": "admin"
         },
         {
           "name": "Queue auto-start",
           "trail": [
-            "Runs"
+            "System"
           ],
           "audience": "admin",
           "settings": [
-            "Job time limit (minutes)"
+            "Longest limit a bot may set, all workspaces (minutes)",
+            "Job time limit (minutes)",
+            "Longest limit a bot may set (minutes)"
           ]
         },
         {
           "name": "Merged, waiting for deploy",
           "trail": [
-            "Runs"
+            "System"
           ],
           "audience": "admin"
         },
         {
           "name": "Deploy on your word",
           "trail": [
-            "Runs"
+            "System"
           ],
           "under": [
             "Merged, waiting for deploy"
@@ -663,25 +680,30 @@
         {
           "name": "Knowledge index (semantic search)",
           "trail": [
-            "Runs"
+            "System"
           ],
           "audience": "admin"
         },
         {
           "name": "Memory log health",
           "trail": [
-            "Runs"
+            "System"
           ],
           "audience": "admin"
         },
         {
           "name": "Ingest and backfill",
           "trail": [
-            "Runs"
+            "System"
           ],
           "under": [
             "Memory log health"
           ],
+          "audience": "admin"
+        },
+        {
+          "name": "Scheduled tasks",
+          "trail": [],
           "audience": "admin"
         }
       ]
@@ -696,10 +718,17 @@
       "tabs": [],
       "panels": [
         {
+          "name": "Saved answers",
+          "trail": [],
+          "audience": "everyone"
+        },
+        {
           "name": "Your recent decisions",
           "trail": [],
           "audience": "everyone",
           "settings": [
+            "Secret value for",
+            "Save to",
             "Ask a question about this decision",
             "Why not (optional)",
             "Or answer in your own words"
@@ -723,9 +752,9 @@
     },
     {
       "path": "/feed",
-      "title": "Feed",
+      "title": "Loops",
       "click_path": [
-        "Feed"
+        "Loops"
       ],
       "audience": "everyone",
       "tabs": [],
@@ -735,6 +764,9 @@
           "trail": [],
           "audience": "everyone",
           "settings": [
+            "Secret value for",
+            "Save to",
+            "Ask a question about this decision",
             "Or answer in your own words"
           ]
         },
@@ -790,6 +822,9 @@
           "trail": [],
           "audience": "everyone",
           "settings": [
+            "Secret value for",
+            "Save to",
+            "Ask a question about this decision",
             "Or answer in your own words"
           ]
         },
@@ -800,6 +835,9 @@
           "settings": [
             "Card numbers",
             "Bring their child cards too",
+            "Secret value for",
+            "Save to",
+            "Ask a question about this decision",
             "Or answer in your own words"
           ]
         },
@@ -870,6 +908,9 @@
           "trail": [],
           "audience": "everyone",
           "settings": [
+            "Secret value for",
+            "Save to",
+            "Ask a question about this decision",
             "Or answer in your own words"
           ]
         },
@@ -880,6 +921,9 @@
           "settings": [
             "Card numbers",
             "Bring their child cards too",
+            "Secret value for",
+            "Save to",
+            "Ask a question about this decision",
             "Or answer in your own words"
           ]
         },
@@ -933,6 +977,20 @@
           "trail": [],
           "audience": "admin",
           "url": "?tab=graph"
+        },
+        {
+          "label": "Usage",
+          "trail": [
+            "Skills (advanced)"
+          ],
+          "audience": "admin"
+        },
+        {
+          "label": "Graph",
+          "trail": [
+            "Skills (advanced)"
+          ],
+          "audience": "admin"
         },
         {
           "label": "Layers",
@@ -1006,9 +1064,18 @@
           ]
         },
         {
+          "name": "Use per skill",
+          "trail": [
+            "Skills (advanced)",
+            "Usage"
+          ],
+          "audience": "admin"
+        },
+        {
           "name": "Skill graph",
           "trail": [
-            "Skills (advanced)"
+            "Skills (advanced)",
+            "Graph"
           ],
           "audience": "admin"
         },
@@ -1185,6 +1252,16 @@
           "audience": "everyone"
         },
         {
+          "name": "Connected apps",
+          "trail": [],
+          "audience": "everyone",
+          "description": "Hosted AI apps such as Claude or ChatGPT that you connected with your sign-in instead of a key. Each one acts as you, limited to the workspaces and permissions…",
+          "settings": [
+            "Let hosted AI apps sign in (MCP OAuth)",
+            "Allowed sign-in return addresses"
+          ]
+        },
+        {
           "name": "API key",
           "trail": [],
           "audience": "everyone",
@@ -1249,6 +1326,45 @@
           ],
           "audience": "everyone",
           "description": "Personal secrets scoped to you. Stored encrypted; the value is never shown again after you save it."
+        },
+        {
+          "name": "Agent env access",
+          "trail": [
+            "Shared"
+          ],
+          "audience": "admin"
+        },
+        {
+          "name": "Asked for but not allowed",
+          "trail": [
+            "Shared"
+          ],
+          "under": [
+            "Agent env access"
+          ],
+          "audience": "admin"
+        },
+        {
+          "name": "Allowed names",
+          "trail": [
+            "Shared"
+          ],
+          "under": [
+            "Agent env access"
+          ],
+          "audience": "admin",
+          "settings": [
+            "For",
+            "Secret name"
+          ]
+        },
+        {
+          "name": "Bot secret access by workspace",
+          "trail": [
+            "Shared"
+          ],
+          "audience": "admin",
+          "description": "Bots default to all secrets stored in their own workspace (current and future). Use this panel to grant all workspace secrets to one bot or every bot in a work…"
         },
         {
           "name": "Audit log",
@@ -1389,6 +1505,7 @@
           ],
           "audience": "admin",
           "settings": [
+            "Folder of the checkout on this server",
             "Repo name",
             "GitHub repo",
             "Stack, comma-separated"
@@ -1472,7 +1589,7 @@
           "audience": "admin"
         },
         {
-          "name": "Set this up with your coding agent",
+          "name": "Set this up from your website",
           "trail": [],
           "audience": "admin",
           "settings": [
@@ -1535,6 +1652,53 @@
           "trail": [],
           "audience": "admin",
           "description": "Deletes the stored email credentials. Invites and password resets go back to showing the password on screen."
+        }
+      ]
+    },
+    {
+      "path": "/settings/notifications",
+      "title": "Notifications",
+      "click_path": [
+        "Settings",
+        "Notifications"
+      ],
+      "audience": "admin",
+      "tabs": [],
+      "panels": [
+        {
+          "name": "Telegram phone alerts",
+          "trail": [],
+          "audience": "admin",
+          "description": "A message on your phone when a card needs a person: a review that ran out of tries, a paused card, a spend limit."
+        },
+        {
+          "name": "Any other app: the needs_agent webhook",
+          "trail": [],
+          "audience": "admin",
+          "description": "For Slack, Discord, a phone push service, or your own bot."
+        }
+      ]
+    },
+    {
+      "path": "/settings/browser",
+      "title": "Browser",
+      "click_path": [
+        "Settings",
+        "Browser"
+      ],
+      "audience": "admin",
+      "tabs": [],
+      "panels": [
+        {
+          "name": "Browser",
+          "trail": [],
+          "audience": "admin",
+          "description": "A real, sandboxed Chromium that AI reviews, design arenas and chat bots use to open pages and take screenshots. Every install starts it; nothing to set up."
+        },
+        {
+          "name": "Who uses it",
+          "trail": [],
+          "audience": "admin"
         }
       ]
     },
@@ -1604,6 +1768,15 @@
           "name": "Always asks you, even with Full Auto on",
           "trail": [],
           "audience": "admin"
+        },
+        {
+          "name": "Delivery loop",
+          "trail": [],
+          "audience": "admin",
+          "settings": [
+            "Workspaces",
+            "Excluded pull requests"
+          ]
         }
       ]
     },
@@ -1766,16 +1939,18 @@
     "components/agent-chat/AgentInfoPanel.tsx: a <h3> heading whose text is computed (About {agent.name})",
     "components/agent-chat/BotLoopsTab.tsx: a <h2> heading whose text is computed (Loops owned by {agent.name})",
     "components/agent-chat/BotLoopsTab.tsx: a <h3> heading whose text is computed ({title})",
-    "components/agent-chat/BotMessagesPanel.tsx: a <h3> heading whose text is computed ({c && other ? ( <span className=\"inline-flex items-center ga)",
     "components/agent-chat/BotSidebar.tsx: a <h2> heading whose text is computed ({g.title})",
     "components/agent-chat/BotWorkTab.tsx: a <h3> heading whose text is computed ({WORK_GROUP_LABELS[g]} <span className=\"font-mono text-fg-3\")",
-    "components/agent-chat/ConversationHeader.tsx: a <h2> heading whose text is computed ({agent.name})",
-    "components/agent-chat/ConversationView.tsx: a <h2> heading whose text is computed (Setup · {agent.name})",
+    "components/agent-chat/ConversationHeader.tsx: a <h2> heading whose text is computed (<button type=\"button\" data-testid=\"bot-header-title\" title={)",
+    "components/agent-chat/ConversationView.tsx: a <h2> heading whose text is computed (Settings · {agent.name})",
     "components/agent-chat/ReplyThreadPanel.tsx: a <h3> heading whose text is computed ({side?.pinned && <Pin aria-label=\"Pinned\" className=\"h-3.5 w)",
     "components/agents/CreateAgentGuide.tsx: a <h3> heading whose text is computed (Ask {devBotName})",
     "components/config/AgentsSkillsTab.tsx: a <h3> heading whose text is computed ({agent?.label || formatName(selected.key)})",
     "components/config/AgentsSkillsTab.tsx: a <h3> heading whose text is computed ({formatName(selected.key)})",
     "components/config/AssignmentsTab.tsx: a <h3> heading whose text is computed ({resourceType} assignments)",
+    "components/config/SkillUsagePanel.tsx: a <h3> heading whose text is computed (Ignored skills, week of {ignored.week_of})",
+    "components/config/SkillUsagePanel.tsx: a <h3> heading whose text is computed (Time and cost: cards that used a skill vs similar cards (las)",
+    "components/config/SkillUsagePanel.tsx: a <h4> heading whose text is computed ({title})",
     "components/config/WorkspaceDetailCard.tsx: a <h3> heading whose text is computed ({ws.name})",
     "components/config/WorkspacesTab.tsx: a <h3> heading whose text is computed ({r.name || r.slug})",
     "components/config/WorkspacesTab.tsx: a section whose title is computed (title={`Archived workspaces (${archivedWorkspaces.length})`})",

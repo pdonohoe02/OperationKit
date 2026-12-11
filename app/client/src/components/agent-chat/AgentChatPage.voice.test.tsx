@@ -62,10 +62,16 @@ class FakeRecognition {
   }
 }
 
-function device({ coarse, narrow }: { coarse: boolean; narrow: boolean }) {
+function device({ coarse, narrow, mobileWidth = narrow }: { coarse: boolean; narrow: boolean; mobileWidth?: boolean }) {
   vi.stubGlobal('matchMedia', (q: string) => ({
     media: q,
-    matches: q === '(pointer: coarse)' ? coarse : /max-width:\s*639px/.test(q) ? narrow : false,
+    matches: q === '(pointer: coarse)'
+      ? coarse
+      : /max-width:\s*639px/.test(q)
+      ? narrow
+      : /pointer:\s*coarse.*max-width:\s*1023px/.test(q)
+      ? (coarse || mobileWidth)
+      : false,
     addEventListener() {}, removeEventListener() {},
   }))
 }
@@ -189,31 +195,52 @@ describe('dictation in the bot chat composer (obj 901870)', () => {
     expect(posts[2].input).toBeUndefined()
   })
 
-  it('phone with the keyboard open: the mic sits beside Send and Send stays visible (#901376)', async () => {
+  it('phone with the keyboard open: mic button is hidden on mobile and Send stays visible (obj 902702)', async () => {
     withRecognition()
     device({ coarse: true, narrow: true })
     const box = await mount()
     box.focus()
     box.dispatchEvent(new FocusEvent('focusin', { bubbles: true }))
     await wait(20)
-    const m = mic()!
+    expect(mic()).toBeNull()
     const send = sendButton()
-    expect(m).toBeTruthy()
     expect(send).toBeTruthy()
-    // Same composer row: textarea, mic, Send; Send is never hidden.
-    expect(m.closest('div.flex')).toBe(send.closest('div.flex'))
     expect(send.className).not.toMatch(/(^|\s)hidden(\s|$)/)
-    expect(m.className).toMatch(/shrink-0/)
   })
 
-  it('shows a plain line when the microphone is blocked', async () => {
+  it('mobile-width / iPhone Duo viewport hides the mic button even without coarse pointer (obj 902702)', async () => {
+    withRecognition()
+    device({ coarse: false, narrow: false, mobileWidth: true })
+    await mount()
+    expect(mic()).toBeNull()
+    expect(sendButton()).toBeTruthy()
+  })
+
+  it('says where to allow the microphone when the browser denied it', async () => {
     withRecognition()
     await mount()
     mic()!.click()
     await until(() => !!FakeRecognition.last?.started)
     FakeRecognition.last!.onerror?.({ error: 'not-allowed' })
     FakeRecognition.last!.stop()
-    await until(() => /microphone is blocked/i.test(host.textContent ?? ''))
+    await until(() => /site settings icon/i.test(host.textContent ?? ''))
+  })
+
+  it('owns the fault when the site policy blocks the microphone (obj 902645)', async () => {
+    withRecognition()
+    const doc = document as unknown as Record<string, unknown>
+    doc.featurePolicy = { allowsFeature: () => false }
+    try {
+      await mount()
+      mic()!.click()
+      await until(() => !!FakeRecognition.last?.started)
+      FakeRecognition.last!.onerror?.({ error: 'not-allowed' })
+      FakeRecognition.last!.stop()
+      await until(() => /fault on our side/i.test(host.textContent ?? ''))
+      expect(host.textContent ?? '').not.toMatch(/address bar/i)
+    } finally {
+      delete doc.featurePolicy
+    }
   })
 })
 

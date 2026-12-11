@@ -585,3 +585,57 @@ describe('ObjectiveModal — new-card draft survives closing (obj 901200)', () =
     expect(fields(dialog)[0].value).toBe('New card draft')
   })
 })
+
+describe('ObjectiveModal Owner bot picker (obj 902815)', () => {
+  it('renders a bot picker dropdown instead of a free-text input, filters restricted bots by workspace, and preserves legacy values', async () => {
+    const bots = [
+      { slug: 'operation-kit-dev', name: 'Operation Kit Dev', workspace_access: { mode: 'unrestricted', workspaces: [], count: 0 } },
+      { slug: 'example-ops', name: 'Example Ops', workspace_access: { mode: 'restricted', workspaces: ['example'], count: 1 } },
+      { slug: 'ws-only', name: 'Example Project Only', workspace_access: { mode: 'restricted', workspaces: ['example-project'], count: 1 } },
+    ]
+    ;(api.get as unknown as ReturnType<typeof vi.fn>).mockImplementation((url: string) => {
+      if (url === '/agent-chat/agents') return Promise.resolve({ agents: bots })
+      if (url === '/models') return Promise.resolve({ models: [], default: '' })
+      return Promise.resolve([])
+    })
+
+    const container = document.createElement('div')
+    document.body.appendChild(container)
+    const root = createRoot(container)
+    try {
+      // Edit a card with a legacy custom owner_bot slug not in the workspace roster
+      const legacyCard = { ...SAMPLE_OBJECTIVE, owner_bot: 'Grok: Legacy Research' } as unknown as Objective
+      flushSync(() => root.render(<Harness objective={legacyCard} workspace="example" />))
+      await flush()
+
+      // No free-text input for owner bot
+      expect(container.querySelector('input#objective-owner-bot')).toBeNull()
+      const trigger = selectNamed(container, 'Owner bot')!
+      expect(trigger).toBeTruthy()
+      expect(trigger.textContent).toContain('Grok: Legacy Research (current)')
+
+      await click(trigger)
+      await flush()
+      const labels = optionsOf(trigger).map(o => o.textContent!.trim())
+      expect(labels).toContain('Unowned')
+      expect(labels).toContain('Grok: Legacy Research (current)')
+      expect(labels).toContain('Operation Kit Dev (operation-kit-dev)')
+      expect(labels).toContain('Example Ops (example-ops)')
+      expect(labels).not.toContain('Example Project Only (ws-only)')
+
+      // Pick a workspace bot and submit
+      onUpdate.mockClear()
+      await chooseOption(trigger, 'Example Ops (example-ops)')
+      await flush()
+      const form = container.querySelector('form') as HTMLFormElement
+      flushSync(() => form.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true })))
+      await flush()
+
+      expect(onUpdate).toHaveBeenCalledTimes(1)
+      expect((onUpdate.mock.calls[0] as unknown[])[1]).toMatchObject({ owner_bot: 'example-ops' })
+    } finally {
+      flushSync(() => root.unmount())
+      container.remove()
+    }
+  })
+})

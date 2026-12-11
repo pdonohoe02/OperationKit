@@ -6,7 +6,7 @@ import { NEEDS_YOU_ROUTE } from '../../lib/routes'
 import { dayAndTime, eventHeadline, groupTimeline, type LoopEventView } from './loopView'
 
 /** Kinds whose body is the point of the item (shown as text, not just the headline). */
-const BODY_KINDS = new Set(['update', 'helper_reply', 'marked_complete', 'sent_back', 'handoff', 'closed', 'dropped', 'reopened', 'stuck', 'unstuck', 'goal_changed'])
+const BODY_KINDS = new Set(['update', 'helper_reply', 'marked_complete', 'sent_back', 'handoff', 'closed', 'dropped', 'reopened', 'stuck', 'unstuck', 'goal_changed', 'unstick_wake', 'unstick_failed', 'needs_person'])
 
 const REF_CHIP = 'inline-flex h-5 items-center gap-1 rounded-sm px-1.5 text-caption font-medium'
 

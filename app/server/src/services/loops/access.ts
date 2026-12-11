@@ -221,6 +221,11 @@ export function loopCallerForRequest(req: AuthRequest, asBotRaw: unknown, db: Db
     if (req.authVia !== 'agent_api_key' && req.authVia !== 'legacy_api_key') {
       return refuse(400, 'as_bot_needs_key', 'as_bot is for an agent key acting for a bot. In the app you act as yourself.')
     }
+    // obj 902610: an MCP OAuth connection is a hosted app acting as its PERSON, not
+    // a named key an admin made for a bot, so it never speaks as a bot.
+    if (req.agentKey?.oauthGrantId != null) {
+      return refuse(403, 'as_bot_needs_key', 'as_bot needs a named agent key. An app connected with sign-in (OAuth) acts as you.')
+    }
     const resolved = resolveLoopBotSlug(asBot, deps)
     if (!resolved) {
       if (!SLUG_RE.test(asBot)) return refuse(400, 'invalid_input', 'as_bot must be a bot chat slug (lowercase letters, digits and dashes) or the name of a registered bot')

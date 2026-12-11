@@ -164,7 +164,7 @@ export function ruleAuthorship(db: Database.Database, p: RuleProvenance): RuleAu
       const who = s.username ?? s.label
       if (s.kind === 'owner' && s.verified === true) return { author: 'owner', basis: 'verified_owner_message', actor_type: 'person', actor: `user:${who}` }
       if (s.kind === 'member' && s.verified === true) return { author: 'member', basis: 'verified_member_message', actor_type: 'person', actor: `user:${who}` }
-      if (s.kind === 'agent' || s.kind === 'delegated') return { author: 'bot', basis: `sender_${s.kind}`, actor_type: 'bot', actor: `agent:${s.label}` }
+      if (s.kind === 'agent' || s.kind === 'delegated' || s.kind === 'owner_decision') return { author: 'bot', basis: `sender_${s.kind}`, actor_type: 'bot', actor: `agent:${s.label}` }
       if (s.kind === 'api') return { author: 'bot', basis: 'sender_api', actor_type: 'external', actor: `api:${s.label}` }
       return { author: 'system', basis: `sender_${s.kind || 'unknown'}`, actor_type: 'system', actor: `system:${s.label}` }
     }

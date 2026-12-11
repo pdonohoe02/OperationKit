@@ -29,6 +29,7 @@ import { loopBotRefusal, loopViewerForBot, visibleCardIds, visibleLoop, writeRef
 import { listLoopFeed, loopDetailFor, loopUrl } from '../loops/feed.js'
 import { findLoopByFingerprint, findPossibleDuplicateLoop, loopKeyFingerprint, parseLoopIdempotencyKey, sameLoopTitle } from '../loops/dedupe.js'
 import { loopsPromptBlock } from '../loops/prompt.js'
+import { completionNote, hostCardShippedNothing } from '../loops/complete-host.js'
 import { agentHasTool, ToolUseError, type ToolContext, type ToolOutcome, type ToolSpec } from './tool-types.js'
 import type { ChatAgent } from './agent-defs.js'
 
@@ -100,6 +101,7 @@ const SPECS: ToolSpec[] = [
           pr_urls: { type: 'array', items: { type: 'string' } },
         }, ['criterion', 'evidence']),
       },
+      fyi: { type: 'boolean', description: 'Set true ONLY when the loop shipped no change at all (read-only work: an audit, a check, a report; no pull request, nothing written, sent or spent outside the cards). The loop is then archived as Completed (FYI) and nobody has to close it. The server checks the cards itself and refuses when one has a pull request, waits for a sign-off, or may have changed something.' },
     }, ['loop_id', 'summary', 'outcomes'])),
 ]
 
@@ -366,10 +368,10 @@ export async function runLoopTool(ctx: ToolContext, fnName: string, args: Record
       }
       case 'complete_loop': {
         const loop = writable(c, args.loop_id)
-        const after = completeLoop(db, loop.id, { actor: c.actor, summary: args.summary, outcomes: args.outcomes })
+        const after = completeLoop(db, loop.id, { actor: c.actor, summary: args.summary, outcomes: args.outcomes, fyi: args.fyi }, hostCardShippedNothing(db))
         return {
-          result: { ok: true, loop: shortLoop(after), note: `${formatLoopId(after.id)} is now waiting for a person to review and close it. You cannot close it yourself.` },
-          summary: `Marked ${formatLoopId(after.id)} complete; it waits for review`,
+          result: { ok: true, loop: shortLoop(after), note: completionNote(formatLoopId(after.id), after.state) },
+          summary: after.state === 'closed' ? `Completed ${formatLoopId(after.id)} as FYI; it is archived` : `Marked ${formatLoopId(after.id)} complete; it waits for review`,
         }
       }
     }
@@ -404,6 +406,31 @@ export function loopForChatTool(ctx: LoopTurn, raw: unknown, need: 'owner' | 'me
 /** Link a freshly filed card to a loop, as the bot of this turn (inside the filing transaction). */
 export function linkFiledCard(ctx: Pick<ToolContext, 'agent' | 'userId'>, loopId: number, cardId: number): void {
   linkCards(getDb(), loopId, [cardId], { actor: { type: 'bot', slug: ctx.agent.slug, actsForUserId: ctx.userId }, includeChildren: false })
+}
+
+/**
+ * Open a new loop for a standalone card filed from chat with no loop_id of its
+ * own (obj 902704): every card started from chat belongs to an open loop. Owned
+ * by the bot of this turn, in the card's own workspace; the origin (requester,
+ * pointer, quoted request) comes from the turn itself the same way start_loop's
+ * does, never from an argument. Called inside the card's own filing transaction;
+ * returns the new loop's id.
+ */
+export function autoOpenLoopForNewCard(ctx: ToolContext, p: { workspace: string; title: string; goal: string; cardId: number }): number {
+  const origin = originOf(ctx)
+  const created = createLoop(getDb(), {
+    actor: { type: 'bot', slug: ctx.agent.slug, actsForUserId: ctx.userId },
+    workspace: p.workspace,
+    title: p.title.slice(0, 200) || 'Untitled',
+    goal: (p.goal || p.title).slice(0, 2000) || 'Finish this card.',
+    originKind: origin.kind,
+    originRef: origin.ref,
+    originExcerpt: origin.excerpt,
+    requestedByUserId: origin.requestedBy,
+    cardIds: [p.cardId],
+    includeChildren: false,
+  })
+  return created.loop.id
 }
 
 /**

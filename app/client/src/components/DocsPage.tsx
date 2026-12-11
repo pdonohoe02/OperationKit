@@ -248,7 +248,7 @@ export function DocsPage({ workspace = 'all' }: { workspace?: string }) {
           <div className="p-3" aria-label="Loading pages"><SkeletonText lines={6} /></div>
         ) : treeData.length === 0 ? (
           <div className="space-y-3 p-3 text-xs text-fg-3">
-            <p>{importOn ? 'No pages yet. Import files to start your Context.' : 'No pages yet.'}</p>
+            <p>{importOn ? 'No pages yet. Import files to start your Memory.' : 'No pages yet.'}</p>
             {/* The empty page's one filled action is Import files (obj 900807); without import this step is it. */}
             <KbSetupStep index={1} workspace={workspace} className="p-3" primary={!importOn} />
           </div>

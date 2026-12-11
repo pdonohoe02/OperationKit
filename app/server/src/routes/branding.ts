@@ -14,8 +14,10 @@ import { Router } from 'express'
 import fs from 'fs'
 import path from 'path'
 import multer from 'multer'
-import { requireAuth, requireAdmin, type AuthRequest } from '../middleware/auth.js'
+import { requireAuth, requireAdmin, isBrowserAdmin, type AuthRequest } from '../middleware/auth.js'
 import { PWA_START_PATH } from '../services/home-screen-app.js'
+import { LogoStoreError, storeBrandLogo } from '../services/branding-logo-store.js'
+import { BrandingProposalError, applyBrandingProposal, proposalAsset, readBrandingProposal, type BrandingProposal } from '../services/branding-from-website.js'
 import { brandCssVars } from '@operationkit/shared'
 import {
   resolveBrandName,
@@ -324,20 +326,17 @@ router.post('/upload/:slot', requireAuth, requireAdmin, upload.single('file'), (
     res.status(400).json({ error: 'No file uploaded' })
     return
   }
-  const ext = file.mimetype === 'image/svg+xml' ? 'svg'
-    : file.mimetype === 'image/png' ? 'png'
-    : file.mimetype === 'image/x-icon' || file.mimetype === 'image/vnd.microsoft.icon' ? 'ico'
-    : null
-  if (!ext) {
-    res.status(400).json({ error: 'Only SVG, PNG or ICO files are accepted' })
-    return
+  // obj 902599: one writer for logo files (also used by the setup bot's
+  // admin-confirmed branding_apply): type from the bytes, 2 MB, SVG sanitised.
+  try {
+    storeBrandLogo(slot, file.buffer)
+  } catch (err) {
+    if (err instanceof LogoStoreError) {
+      res.status(400).json({ error: err.message })
+      return
+    }
+    throw err
   }
-  const dir = brandingDataDir()
-  fs.mkdirSync(dir, { recursive: true })
-  // Clear any other extension previously uploaded for this slot (avoid a stale
-  // file winning findAsset's svg-before-png search order).
-  for (const [name] of SLOT_FILES[slot]) fs.rmSync(path.join(dir, name), { force: true })
-  fs.writeFileSync(path.join(dir, `${slot}.${ext}`), file.buffer)
   sendJson(req, res)
 })
 
@@ -350,6 +349,75 @@ router.delete('/upload/:slot', requireAuth, requireAdmin, (req: AuthRequest, res
   const dir = brandingDataDir()
   for (const [name] of SLOT_FILES[slot]) fs.rmSync(path.join(dir, name), { force: true })
   sendJson(req, res)
+})
+
+// ── obj 902599: branding previews made by the setup bot from a website ─────
+// The bot's branding_from_website writes a proposal; the chat renders it from
+// these routes and its Apply button calls /apply. Reading is admin-only; Apply
+// needs an admin signed in in the browser (never an API key or a bot).
+
+function proposalView(p: BrandingProposal) {
+  return {
+    ...p,
+    logos: p.logos.map(l => ({ slot: l.slot, ext: l.ext, bytes: l.bytes, source: l.source, source_url: l.source_url, url: `/api/branding/proposals/${p.id}/asset/${l.slot}` })),
+  }
+}
+
+function proposalError(res: import('express').Response, err: unknown): void {
+  if (err instanceof BrandingProposalError) {
+    res.status(err.status).json({ error: err.message, code: err.code })
+    return
+  }
+  throw err
+}
+
+router.get('/proposals/:id', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+  try {
+    res.setHeader('Cache-Control', 'no-cache')
+    res.json(proposalView(readBrandingProposal(String(req.params.id))))
+  } catch (err) {
+    proposalError(res, err)
+  }
+})
+
+router.get('/proposals/:id/asset/:slot', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+  try {
+    const asset = proposalAsset(String(req.params.id), String(req.params.slot))
+    if (!asset) {
+      res.status(404).json({ error: 'No such logo in this preview' })
+      return
+    }
+    res.setHeader('Content-Type', asset.type)
+    res.setHeader('Content-Security-Policy', "default-src 'none'; style-src 'unsafe-inline'; sandbox")
+    res.setHeader('X-Content-Type-Options', 'nosniff')
+    res.setHeader('Cache-Control', 'private, max-age=300')
+    fs.createReadStream(asset.file).pipe(res)
+  } catch (err) {
+    proposalError(res, err)
+  }
+})
+
+router.post('/proposals/:id/apply', requireAuth, requireAdmin, (req: AuthRequest, res) => {
+  if (!isBrowserAdmin(req)) {
+    res.status(403).json({ error: 'Only an admin signed in to the app in the browser can apply branding.', code: 'browser_admin_only' })
+    return
+  }
+  const body = (req.body || {}) as { name?: unknown; accent?: unknown; logos?: unknown }
+  try {
+    const { proposal, applied } = applyBrandingProposal(String(req.params.id), {
+      actor: `user:${req.user!.id}`,
+      actorUserId: req.user!.id,
+      via: 'POST /api/branding/proposals/:id/apply',
+      choice: {
+        ...(typeof body.name === 'string' ? { name: body.name } : {}),
+        ...(typeof body.accent === 'string' ? { accent: body.accent } : {}),
+        ...(Array.isArray(body.logos) ? { logos: body.logos.filter((x): x is string => typeof x === 'string') } : {}),
+      },
+    })
+    res.json({ proposal: proposalView(proposal), applied })
+  } catch (err) {
+    proposalError(res, err)
+  }
 })
 
 export default router

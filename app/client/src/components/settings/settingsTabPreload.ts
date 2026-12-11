@@ -21,6 +21,8 @@ export const SETTINGS_TAB_LOADERS: Record<string, () => Promise<unknown>> = {
   workspaces: () => import('./SettingsOrg'),
   branding: () => import('./SettingsBranding'),
   email: () => import('./SettingsEmail'),
+  notifications: () => import('./SettingsNotifications'),
+  browser: () => import('./SettingsBrowser'),
   'knowledge-search': () => import('./SettingsKnowledgeSearch'),
   'full-auto': () => import('./SettingsFullAuto'),
 }

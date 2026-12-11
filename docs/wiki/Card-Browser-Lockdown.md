@@ -91,6 +91,34 @@ and the `ARG` lines in `app/browser/Dockerfile` (the card-browser image) and
 `app/jail/Dockerfile` (the browser jail), and `browser-pins.test.ts` fails CI if
 they disagree — or if `app/Dockerfile` installs a browser again.
 
+## Out of the box on every install (obj 902618)
+
+A fresh default install needs no browser setup, and an update brings an older
+install to the same state:
+
+| What | Where |
+| --- | --- |
+| The container is built and started with the app (plain `docker compose up -d`, no profile), `restart: unless-stopped` so it is back after a reboot, with a health check (both MCP servers and both guards answer) | `install.sh` steps 4 and 6, `install/docker-compose.yml` |
+| A resource cap: 4 GB memory (no extra swap, including its 1 GB /dev/shm and 512 MB /tmp), 2 CPUs, 1024 processes. `BROWSER_MEMORY` / `BROWSER_CPUS` in `client.conf` change it | compose `mem_limit` / `cpus` |
+| AI reviews and design arenas get the Playwright tools; card workers get their own jailed browser; the built-in chat bots (Dev, Knowledge Base Setup) ship the `card_browser` screenshot tool, and **Setup → Tools** turns it on for a bot whose tool list an admin set | `CARD_BROWSER_SERVICE_URL` / `_CHAT_SERVICE_URL`, the bots' agent files, `setup-tools-status.ts` |
+| Chat bots' browser may open any **public** page by default (the same reach as `web_fetch`); loopback, private network and cloud metadata are refused by resolved address on every hop. `BROWSER_BOTS_PUBLIC_WEB="off"` narrows it to this install's origins. The reviewer browser is unchanged | `chatBrowserPublicWeb` (`lib/browser-policy.ts`), `card-browser-server.ts` |
+| Saved logins: the browser container still mounts nothing. Per endpoint a Playwright storage state lives in the APP's data folder (`/app/data/card-browser/review/` and `chat/storage-state.json`, i.e. `<state>/data/card-browser/` on the host), kept by restarts, reboots, updates and the nightly backup. The app pushes it to the browser's internal control port (8939) at boot and every minute, so a restarted browser has it back within a minute; every session STARTS from it and is still its own isolated context. Created empty, never overwritten by the app or by `update.sh`; a broken file is ignored and left in place. Settings → Browser shows cookie counts (never a value) | `services/card-browser-saved-logins.ts`, `createSavedLoginsControlServer` |
+| A real smoke test: open a page (this install's own app, `http://localhost:3002/`) and read its title. `install/verify.sh` check 13 and `install/update.sh` print `PASS` / `FAIL`; the app repeats it after each start and every 30 minutes | `POST /api/internal/install/browser-smoke`, `services/card-browser-health.ts` |
+| **Settings → Browser** (admins): running / not running (an MCP handshake, no browser launched), the last check with its time and page title or error, and **Check now** | `GET` / `POST /api/admin/card-browser` |
+
+To keep a login for the bots or reviews (for example a staging site on the
+allowed list), save a Playwright storage state for it and put it in the app's
+data folder. The browser picks it up within a minute (no restart). The file holds
+cookies, so treat it like a password:
+
+```bash
+sudo docker exec -i command-center sh -c 'cat > /app/data/card-browser/review/storage-state.json' < storage-state.json
+```
+
+Use `chat/` instead of `review/` for the chat bots. Everyone on the install who
+can drive that browser starts signed in, so only save logins every bot and
+review may use.
+
 ## Its own container (obj 901742)
 
 Public issue #154 named the structural gap: sandboxed and egress-restricted, but

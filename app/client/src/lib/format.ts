@@ -298,8 +298,13 @@ export function friendlyError(err: unknown): { message: string; detail: string }
   if (typeof err === 'number') status = err
   else if (typeof err === 'string') detail = err
   else if (err instanceof Error) detail = err.message
-  else if (err && typeof err === 'object' && 'status' in err && typeof (err as { status: unknown }).status === 'number') {
-    status = (err as { status: number }).status
+  // An ApiError (lib/api.ts) is BOTH an Error and `{status}`. Its message is
+  // "Request failed: 502" or the server's own text, which the patterns below
+  // do not read, so the status has to come from the object itself — before
+  // obj 902560 every failed API call fell through to the vaguest sentence.
+  if (err && typeof err === 'object' && 'status' in err) {
+    const s = (err as { status: unknown }).status
+    if (typeof s === 'number' && s >= 100) status = s
   }
   if (status == null) {
     const m = /\bHTTP\s*(\d{3})\b/i.exec(detail) ?? /^(\d{3})\b/.exec(detail)
@@ -314,4 +319,162 @@ export function friendlyError(err: unknown): { message: string; detail: string }
     return { message, detail: detail || `Status ${status}` }
   }
   return { message: 'Something went wrong. Try again in a moment.', detail }
+}
+
+// ── Local time with UTC noted (obj 902559) ──────────────────────────────────
+//
+// The ONE formatter for "when" on the Workflows page: the time in the viewer's
+// own zone as the label, and UTC (plus the relative time) in the tooltip. The
+// `timeZone` option exists for tests; the page passes nothing (browser zone).
+
+interface ZoneParts { year: number; month: number; day: number; hour: number; minute: number; weekday: number }
+const WEEKDAY_INDEX: Record<string, number> = { Sun: 0, Mon: 1, Tue: 2, Wed: 3, Thu: 4, Fri: 5, Sat: 6 }
+
+function zoneParts(t: number, timeZone?: string): ZoneParts | null {
+  try {
+    const f = new Intl.DateTimeFormat('en-US', { timeZone, hourCycle: 'h23', year: 'numeric', month: 'numeric', day: 'numeric', hour: 'numeric', minute: 'numeric', weekday: 'short' })
+    const p = Object.fromEntries(f.formatToParts(new Date(t)).map(x => [x.type, x.value]))
+    return { year: +p.year, month: +p.month, day: +p.day, hour: +p.hour % 24, minute: +p.minute, weekday: WEEKDAY_INDEX[p.weekday] ?? 0 }
+  } catch {
+    return null
+  }
+}
+
+const hhmm = (h: number, m: number) => `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`
+
+/** The instant whose wall clock on `timeZone` reads y-m-d h:min (DST-safe to the minute). */
+function instantAt(y: number, m: number, d: number, h: number, min: number, timeZone?: string): number | null {
+  const guess = Date.UTC(y, m - 1, d, h, min)
+  const p = zoneParts(guess, timeZone)
+  if (!p) return null
+  const offset = Date.UTC(p.year, p.month - 1, p.day, p.hour, p.minute) - guess
+  return guess - offset
+}
+
+/** "9:28 AM" for a wall-clock hour/minute. */
+function clockWords(h: number, m: number): string { return clock(h, m) }
+
+/**
+ * A server time as the viewer's local time: label "Today, 9:28 AM",
+ * "Tomorrow, 3:30 AM", "Dec 5, 9:28 AM" (year added when not this year);
+ * title "Dec 7, 2026, 14:28 UTC · in 23 minutes". `{label:'—', title:''}` when missing.
+ */
+export function formatLocalTime(v: DateInput, opts: { now?: number; timeZone?: string } = {}): { label: string; title: string } {
+  const t = toMs(v)
+  if (t == null) return { label: '—', title: '' }
+  const now = opts.now ?? Date.now()
+  const p = zoneParts(t, opts.timeZone)
+  const n = zoneParts(now, opts.timeZone)
+  const u = zoneParts(t, 'UTC')
+  if (!p || !n || !u) return { label: formatAbsoluteTime(t), title: '' }
+  const dayNo = (x: ZoneParts) => Date.UTC(x.year, x.month - 1, x.day) / 86_400_000
+  const diff = dayNo(p) - dayNo(n)
+  const month = (x: ZoneParts) => new Date(Date.UTC(x.year, x.month - 1, 1)).toLocaleString('en-US', { month: 'short', timeZone: 'UTC' })
+  const day = diff === 0 ? 'Today' : diff === 1 ? 'Tomorrow' : diff === -1 ? 'Yesterday' : `${month(p)} ${p.day}${p.year !== n.year ? `, ${p.year}` : ''}`
+  const label = `${day}, ${clockWords(p.hour, p.minute)}`
+  // The relative part only when it IS relative ("in 23 minutes", "3 days ago"); an old date already says its day.
+  const rel = formatRelativeTime(t, now)
+  const title = `${month(u)} ${u.day}, ${u.year}, ${hhmm(u.hour, u.minute)} UTC${/\bago\b|^in |now/i.test(rel) ? ` · ${rel}` : ''}`
+  return { label, title }
+}
+
+/**
+ * A cron as the viewer's local time with UTC noted: "Every day at 9:00 AM (your
+ * time) / 14:00 UTC". The cron is read on `clockTz` (the server's routine clock,
+ * usually UTC). `nextFireAt` (when the server says the cron next matches) pins the
+ * conversion to a real instant, so daylight saving and day shifts are right.
+ * Shapes with no fixed time ("Every 15 minutes") need no zone and read as is;
+ * anything else falls back to the cron's own clock, labelled.
+ */
+export function describeCronLocal(
+  expr: string | null | undefined,
+  opts: { clockTz?: string | null; nextFireAt?: string | null; timeZone?: string; now?: number } = {},
+): string {
+  if (!expr || !expr.trim()) return 'No schedule'
+  const parts = expr.trim().split(/\s+/)
+  if (parts.length !== 5) return 'Custom schedule'
+  const [min, hour, dom, mon, dow] = parts
+  const clockTz = opts.clockTz || 'UTC'
+  if (!isInt(min) || !isInt(hour) || mon !== '*') {
+    // No fixed time of day ("Every hour at :07", "Every 15 minutes"): the same in
+    // every whole-hour zone, so say it as is. A fixed hour in a month-limited cron
+    // is said on its own clock, labelled.
+    const s = describeCron(expr)
+    return isInt(hour) && /\bat\b/.test(s) ? `${s} (${clockTz === 'UTC' ? 'UTC' : clockTz})` : s
+  }
+  // The instant this cron next fires: the server's, else today at that time on clockTz.
+  let at = toMs(opts.nextFireAt ?? null)
+  if (at == null) {
+    const c = zoneParts(opts.now ?? Date.now(), clockTz)
+    at = c ? instantAt(c.year, c.month, c.day, +hour, +min, clockTz) : null
+    if (at == null) return describeCron(expr, { utc: clockTz === 'UTC' })
+  }
+  const local = zoneParts(at, opts.timeZone)
+  const onClock = zoneParts(at, clockTz)
+  const utc = zoneParts(at, 'UTC')
+  if (!local || !onClock || !utc) return describeCron(expr, { utc: clockTz === 'UTC' })
+  const dayNo = (x: ZoneParts) => Date.UTC(x.year, x.month - 1, x.day) / 86_400_000
+  const shift = dayNo(local) - dayNo(onClock)
+  let localDow = dow
+  if (dow !== '*') {
+    const days = expandDow(dow)
+    if (!days) return describeCron(expr, { utc: clockTz === 'UTC' })
+    localDow = days.map(d => (((d + shift) % 7) + 7) % 7).sort((a, b) => a - b).join(',')
+    if (localDow === '1,2,3,4,5') localDow = '1-5'
+  }
+  let localDom = dom
+  if (dom !== '*') {
+    if (!isInt(dom)) return describeCron(expr, { utc: clockTz === 'UTC' })
+    const d = +dom + shift
+    if (d < 1 || d > 28) {
+      // The local day would be the last of the month before (or a 29th+): keep the clock's day, say the local time beside it.
+      return `${describeCron(expr, { utc: clockTz === 'UTC' })} · ${clockWords(local.hour, local.minute)} the day ${shift < 0 ? 'before' : 'after'}, your time`
+    }
+    localDom = String(d)
+  }
+  const words = describeCron(`${local.minute} ${local.hour} ${localDom} * ${localDow}`)
+  return `${words} (your time) / ${hhmm(utc.hour, utc.minute)} UTC`
+}
+
+function expandDow(dow: string): number[] | null {
+  const out = new Set<number>()
+  for (const part of dow.split(',')) {
+    const r = /^(\d)-(\d)$/.exec(part)
+    if (r) { for (let d = +r[1]; d <= +r[2]; d++) out.add(d % 7); continue }
+    if (!/^\d$/.test(part)) return null
+    out.add(+part % 7)
+  }
+  return [...out]
+}
+
+/**
+ * The viewer's local schedule (what the New scheduled task dialog asks for) on
+ * the routine clock (`clockTz`, what the server stores): hour, minute and, when
+ * the time crosses midnight there, the shifted day of week / day of month.
+ */
+export function localScheduleToClock(
+  input: { cadence: 'daily' | 'weekdays' | 'weekly' | 'monthly' | 'hourly'; hour: number; minute: number; dayOfWeek: number; dayOfMonth: number },
+  clockTz: string,
+  opts: { timeZone?: string; now?: number } = {},
+): { hour: number; minute: number; dayOfWeek: number; dayOfMonth: number; daysOfWeek?: number[] } {
+  const now = opts.now ?? Date.now()
+  const n = zoneParts(now, opts.timeZone)
+  if (!n) return { hour: input.hour, minute: input.minute, dayOfWeek: input.dayOfWeek, dayOfMonth: input.dayOfMonth }
+  // Today at the chosen local wall time, as an instant.
+  const at = instantAt(n.year, n.month, n.day, input.hour, input.minute, opts.timeZone)
+  if (at == null) return { hour: input.hour, minute: input.minute, dayOfWeek: input.dayOfWeek, dayOfMonth: input.dayOfMonth }
+  const local = zoneParts(at, opts.timeZone)
+  const clk = zoneParts(at, clockTz)
+  if (!local || !clk) return { hour: input.hour, minute: input.minute, dayOfWeek: input.dayOfWeek, dayOfMonth: input.dayOfMonth }
+  const shift = Date.UTC(clk.year, clk.month - 1, clk.day) / 86_400_000 - Date.UTC(local.year, local.month - 1, local.day) / 86_400_000
+  const dayOfWeek = (((input.dayOfWeek + shift) % 7) + 7) % 7
+  const shiftedDom = input.dayOfMonth + shift
+  const dayOfMonth = shiftedDom >= 1 && shiftedDom <= 28 ? shiftedDom : input.dayOfMonth
+  return {
+    hour: clk.hour,
+    minute: input.cadence === 'hourly' ? (((input.minute + (clk.minute - local.minute)) % 60) + 60) % 60 : clk.minute,
+    dayOfWeek,
+    dayOfMonth,
+    ...(input.cadence === 'weekdays' && shift !== 0 ? { daysOfWeek: [1, 2, 3, 4, 5].map(d => (((d + shift) % 7) + 7) % 7) } : {}),
+  }
 }

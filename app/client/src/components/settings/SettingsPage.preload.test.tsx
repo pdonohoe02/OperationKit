@@ -82,7 +82,7 @@ describe('Settings tabs: no vertical scrollbar, instant first switch (obj 902550
     mount('/settings/api-mcp')
     expect(preload.idle).toHaveBeenCalledTimes(1)
     expect(preload.idle.mock.calls[0][0]).toEqual([
-      'models', 'api-mcp', 'integrations', 'secrets', 'phone-app', 'workspaces', 'branding', 'email', 'knowledge-search', 'full-auto',
+      'models', 'api-mcp', 'integrations', 'secrets', 'phone-app', 'workspaces', 'branding', 'email', 'notifications', 'browser', 'knowledge-search', 'full-auto',
     ])
   })
 

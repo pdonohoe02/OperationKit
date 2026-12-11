@@ -49,6 +49,10 @@ import {
 import { SecretRowActions, secretColumns } from './secrets/SecretRow'
 import { SecurityStrip } from './secrets/SecurityStrip'
 import { BotAccessModal } from './secrets/BotAccessModal'
+import { AgentEnvAccessSection } from './secrets/AgentEnvAccessSection'
+import { WorkspaceBotSecretsSection } from './secrets/WorkspaceBotSecretsSection'
+import { BrokerOffNotice } from './secrets/BrokerOffNotice'
+import { setSessionBroker } from './secrets/envPolicy'
 import { botAccessStatus, loadBotAccess, type BotAccessState } from './secrets/botAccess'
 import { KeyRound, Plus, Search, SearchX } from 'lucide-react'
 import { SecretModal } from './secrets/SecretModal'
@@ -124,6 +128,15 @@ export function SecretsPage({ embedded = false }: { embedded?: boolean }) {
     }
   }, [isGlobalAdmin])
   useEffect(() => { void reloadBotAccess() }, [reloadBotAccess])
+
+  // obj 902603: the secrets broker switch (session_secret_access). Errors go
+  // back to the caller (the notice / section shows them).
+  const setBroker = useCallback(async (enabled: boolean) => {
+    const r = await setSessionBroker(enabled)
+    const on = typeof r?.enabled === 'boolean' ? r.enabled : enabled
+    setBotAccess(prev => (prev ? { ...prev, brokerEnabled: on } : prev))
+  }, [])
+  const brokerOff = isGlobalAdmin && botAccess?.brokerEnabled === false
 
   // Default the organization picker to the caller's first organization once
   // principals arrive (members typically have exactly one).
@@ -263,8 +276,24 @@ export function SecretsPage({ embedded = false }: { embedded?: boolean }) {
 
         <SecurityStrip />
 
+        {/* obj 902603 — Bot access does nothing for cards while the secrets broker is off. */}
+        {brokerOff && <BrokerOffNotice onTurnOn={() => setBroker(true)} className="mb-4" />}
+
         {/* obj 718944 — secrets pasted into a card chat, to rotate later (admin, names only). */}
         <RotationFlagsPanel />
+
+        {/* obj 902603 — the enforce-mode env allow list + broker switch (admin, names only). */}
+        {isGlobalAdmin && (
+          <AgentEnvAccessSection brokerEnabled={botAccess?.brokerEnabled ?? null} onSetBroker={setBroker} />
+        )}
+
+        {/* obj 902736 — self-service workspace-wide / per-bot "grant all workspace secrets" (admin, names only). */}
+        {isGlobalAdmin && orgs.length > 0 && (
+          <WorkspaceBotSecretsSection
+            organizations={orgs}
+            selectedWorkspace={!isAllScopes && needsWorkspace && workspace ? workspace : undefined}
+          />
+        )}
 
         {/* Toolbar: search + scope filter on one line. "All scopes" is the cross-organization admin view. */}
         <div className="mb-3 flex flex-wrap items-center gap-2">
@@ -399,6 +428,8 @@ export function SecretsPage({ embedded = false }: { embedded?: boolean }) {
           secret={botTarget}
           entry={botAccess?.policy[botTarget.key] ?? null}
           organizations={orgs}
+          brokerEnabled={botAccess?.brokerEnabled ?? null}
+          onTurnOnBroker={() => setBroker(true)}
           onClose={() => setBotTarget(null)}
           onSaved={async () => { setBotTarget(null); await reloadBotAccess() }}
         />

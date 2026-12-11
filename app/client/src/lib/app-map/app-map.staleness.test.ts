@@ -33,15 +33,15 @@ describe('app map: the committed file is current', () => {
 })
 
 describe('app map: what it says', () => {
-  it('puts Queue auto-start under Workflows > Runs, admin only, with the job time limit field', () => {
+  it('puts Queue auto-start under Automations > System, admin only, with the job time limit field', () => {
     const jobs = page(live, '/jobs')!
-    expect(jobs.click_path).toEqual(['Workflows'])
+    expect(jobs.click_path).toEqual(['Automations'])
     expect(jobs.audience).toBe('admin')
     const panel = jobs.panels.find(p => p.name === 'Queue auto-start')!
-    expect(panel.trail).toEqual(['Runs'])
+    expect(panel.trail).toEqual(['System'])
     expect(panel.audience).toBe('admin')
     expect(panel.settings).toContain('Job time limit (minutes)')
-    expect(jobs.tabs.find(t => t.label === 'Runs')?.url).toBe('?view=runs')
+    expect(jobs.tabs.find(t => t.label === 'Scheduled tasks')?.url).toBe('?view=tasks')
   })
 
   it('has no Settings > Platform page: the old URL is a redirect to Workflows', () => {
@@ -142,10 +142,10 @@ describe('app map: the generator catches a change', () => {
   })
 
   it('a panel moved to another tab', { timeout: GENERATOR_TIMEOUT }, () => {
-    // Queue auto-start out of the Runs branch, above the Workflows | Runs switch.
+    // Queue auto-start out of the System branch, above the Scheduled tasks | Workflows | System switch.
     const undo = edit('components/JobsBoard.tsx', t =>
-      t.replace("{kindFilter !== 'flow' && isAdmin && <QueueAutostartPanel />}", '')
-        .replace("{view === 'workflows' ? (", "{isAdmin && <QueueAutostartPanel />}\n      {view === 'workflows' ? ("))
+      t.replace('{isAdmin && <QueueAutostartPanel />}', '')
+        .replace("{view === 'workflows' ? (<>", "{isAdmin && <QueueAutostartPanel />}\n      {view === 'workflows' ? (<>"))
     const map = generateAppMap({ srcDir: copy })
     const panel = page(map, '/jobs')!.panels.find(p => p.name === 'Queue auto-start')!
     expect(panel.trail).toEqual([])
@@ -154,16 +154,16 @@ describe('app map: the generator catches a change', () => {
   })
 
   it('a removed panel', { timeout: GENERATOR_TIMEOUT }, () => {
-    const undo = edit('components/JobsBoard.tsx', t => t.replace("{kindFilter !== 'flow' && isAdmin && <QueueAutostartPanel />}", ''))
+    const undo = edit('components/JobsBoard.tsx', t => t.replace('{isAdmin && <QueueAutostartPanel />}', ''))
     expect(page(generateAppMap({ srcDir: copy }), '/jobs')!.panels.find(p => p.name === 'Queue auto-start')).toBeUndefined()
     undo()
   })
 
   it('a renamed panel, a renamed setting and a renamed menu entry', { timeout: GENERATOR_TIMEOUT }, () => {
     const undo1 = edit('components/settings/QueueAutostartPanel.tsx', t => t.replace('>Queue auto-start</h3>', '>Auto-start</h3>').replace('>Job time limit (minutes)</label>', '>Time limit</label>'))
-    const undo2 = edit('components/Layout.tsx', t => t.replace("label: 'Workflows',", "label: 'Automations',"))
+    const undo2 = edit('components/Layout.tsx', t => t.replace("label: 'Automations',", "label: 'Jobs & Automations',"))
     const jobs = page(generateAppMap({ srcDir: copy }), '/jobs')!
-    expect(jobs.click_path).toEqual(['Automations'])
+    expect(jobs.click_path).toEqual(['Jobs & Automations'])
     expect(jobs.panels.find(p => p.name === 'Auto-start')?.settings).toContain('Time limit')
     undo1(); undo2()
     expect(regenerated()).toBe(committed)

@@ -24,6 +24,9 @@ import { isBrowserAdmin, requireAuth, type AuthRequest } from '../middleware/aut
 import { recentConnectorDenials } from '../services/connector-guard.js'
 import { getDb } from '../db/index.js'
 import { kekStatus } from '../services/secrets-kek.js'
+import { readFlag, readSetting } from '../lib/settings.js'
+import { recordSettingChange } from '../lib/setting-changes.js'
+import { SESSION_SECRET_ACCESS_FLAG } from '../lib/session-trust.js'
 import {
   addAllowlistEntry,
   envUsageReport,
@@ -532,7 +535,47 @@ router.get('/bot-access', (req: AuthRequest, res) => {
   const { policy, source } = readBrokerPolicy()
   const blocked = [...new Set(listSecrets().map(s => s.key).filter(k => !isBrokerableSecretKey(k)))].sort()
   res.setHeader('Cache-Control', 'private, no-store')
-  res.json({ source, policy, blocked_keys: blocked })
+  // obj 902603: card workers reach this policy only through their session
+  // token, which the broker refuses while session_secret_access is off. The
+  // page and the Bot access dialog warn from this field.
+  res.json({ source, policy, blocked_keys: blocked, broker_enabled: readFlag(getDb, SESSION_SECRET_ACCESS_FLAG) })
+})
+
+// GET /api/secrets/session-broker → { enabled } — the session_secret_access
+// switch (obj 902603). Global admin only.
+router.get('/session-broker', (req: AuthRequest, res) => {
+  if (!requireAdminUi(req, res)) return
+  res.json({ enabled: readFlag(getDb, SESSION_SECRET_ACCESS_FLAG) })
+})
+
+// PUT /api/secrets/session-broker { enabled: boolean } — turn the secrets broker
+// on or off for card sessions. Browser cookie admin only (never an API key or a
+// Bearer token), like Bot access edits. Audited by name, never a value.
+router.put('/session-broker', (req: AuthRequest, res) => {
+  if (!requireAdminUi(req, res)) return
+  if (!isBrowserAdmin(req) || req.headers.authorization) {
+    res.status(403).json({ error: 'The secrets broker is switched from the signed-in web app, not with an API key' })
+    return
+  }
+  const enabled = (req.body ?? {}).enabled
+  if (typeof enabled !== 'boolean') {
+    res.status(400).json({ error: 'enabled must be true or false' })
+    return
+  }
+  const db = getDb()
+  const before = readSetting(db, SESSION_SECRET_ACCESS_FLAG)
+  const next = enabled ? '1' : '0'
+  db.prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value').run(SESSION_SECRET_ACCESS_FLAG, next)
+  recordSettingChange(db, {
+    key: SESSION_SECRET_ACCESS_FLAG,
+    oldValue: before,
+    newValue: next,
+    actor: `user:${req.user!.id}`,
+    actorUserId: req.user!.id,
+    via: 'PUT /api/secrets/session-broker',
+  })
+  logAccess(req.user!.id, 'bot_access', 'policy', SESSION_SECRET_ACCESS_FLAG, { source: auditSource(req), detail: enabled ? 'broker:on' : 'broker:off' })
+  res.json({ enabled: readFlag(getDb, SESSION_SECRET_ACCESS_FLAG) })
 })
 
 // PUT /api/secrets/bot-access/:name { hosts: string[], methods?, workspaces?, description? }

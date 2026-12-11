@@ -88,10 +88,11 @@ export function chatActionWordingErrors(options: Array<Pick<DecisionOption, 'lab
 /** The line the bot's chat gets when the person picks such an option. */
 export function chatActionLine(p: { action: ChatOnlyAction; optionKey: string; optionLabel: string; objectiveId: number | null; loopId?: number | null; decisionId: number }): string {
   const verb = p.action === 'deploy' ? 'Deploy' : 'Merge'
+  const label = String(p.optionLabel ?? '').replace(/\s+/g, ' ').trim()
   // obj 902219: a loop-only decision has no card.
   const on = p.objectiveId != null ? `card #${p.objectiveId}` : `loop L-${p.loopId ?? '?'}`
   return [
-    `You chose ${verb} (${p.optionKey}: ${p.optionLabel}) on decision #${p.decisionId}, ${on}. Type ${p.action} here to run it.`,
+    `You chose ${verb} (${p.optionKey}: ${label}) on decision #${p.decisionId}, ${on}. Type ${p.action} here to run it.`,
     `Nothing has run yet: a ${p.action} only runs from a message you type in this chat, not from the decision button.`,
   ].join(' ')
 }

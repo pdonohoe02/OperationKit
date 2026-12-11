@@ -24,8 +24,8 @@ credentials listed below.** Nothing is uploaded until they exist.
 | Unsigned CI build | `.github/workflows/ios.yml` |
 | Signed build + TestFlight upload (skips until the secrets exist) | `.github/workflows/ios-testflight.yml` |
 
-Name **Operation Kit**, bundle id **`com.operationkit.app`**, iPhone only,
-portrait and both landscapes.
+Name **Operation Kit**, bundle id **`com.operationkit.app`**, iPhone and iPad (obj 902575: an iPhone-only app is letterboxed on an unfolded foldable),
+every orientation, full screen and resizable (no `UIRequiresFullScreen`).
 
 ### How it opens and stays signed in
 
@@ -60,6 +60,31 @@ foldable layouts from obj 902317 (Tailwind `fold:` / `short:`,
 two-pane layout. On every fold, unfold or rotation the shell paints the Calm
 canvas behind the page (no white flash) and sends the page one
 `ok-native-resize` event with the new size and insets.
+
+Obj 902575 (iPhone Duo): the app is iPhone + iPad family with
+`UIRequiresFullScreen` false and all four orientations, so iOS never letterboxes
+it in a compatibility window on a big screen. Unfolded or on its side (from 840px
+landscape) the Agents list sits beside the open chat. Folded, when the cover
+screen has a camera strip down one side, the five main tabs move into that strip
+as a slim rail and the bottom bar goes away (a regular phone keeps the bar). An
+iPad build means App Store Connect asks for iPad screenshots at the next
+submission. Evidence: `tests/smoke/calm-902575-duo-layouts/`.
+
+Obj 902678: those Info.plist settings were not what framed the app. iOS chooses
+how to show an app on a foldable iPhone from the **SDK it was built with**: built
+with Xcode 26 it runs in a compatibility window the size of an iPhone 17 (black
+bars, a system rotate button, the rotation forgotten at the next launch); built
+with Xcode 27 it fills most of the screen; from Xcode 27.1 it fills all of it.
+No Info.plist key changes this ([Apple DTS](https://developer.apple.com/forums/thread/847856)).
+TestFlight build 12 was built with Xcode 26.6 because the workflows ran on
+`macos-latest` (the macOS 26 image). Both iOS workflows now run on the `xcode-27`
+image, select Xcode through `mobile/scripts/select-xcode.sh` (fails when the
+iPhone SDK is older than 27.1) and check `DTPlatformVersion` of the built app.
+The web side never locked anything: the manifest has no `orientation`, and the
+page has `viewport-fit=cover`. A short landscape phone window (the outer screen
+on its side, about 594×368) puts the nav in a left rail instead of the bottom bar,
+and the Board shows columns from 640px. Evidence:
+`tests/smoke/duo-902678-full-screen-layouts/`.
 
 ### Deep links
 

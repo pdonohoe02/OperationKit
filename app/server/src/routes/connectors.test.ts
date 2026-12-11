@@ -123,12 +123,14 @@ describe('connectors routes', () => {
       'notion', 'linear', 'atlassian', 'sentry', 'stripe',
     ])
     const google = list.find(c => c.id === 'google-workspace')!
-    expect(google.products.map(p => p.name)).toEqual(['Gmail', 'Calendar', 'Drive'])
+    expect(google.products.map(p => p.name)).toEqual(['Gmail', 'Calendar', 'Drive', 'Forms'])
     expect(google.available).toBe(false) // no OAuth client in this env
     expect(google.unavailable_reason).toMatch(/not set up/)
     for (const c of list) {
       expect(c.status.state).toBe('not_connected')
       expect(c.access).toEqual({ agents: null, workspaces: null, allow_delegated: false })
+      // obj 902823: always a list (which bots the rule does not reach), never absent.
+      expect(Array.isArray(c.access_exceptions)).toBe(true)
     }
   })
 

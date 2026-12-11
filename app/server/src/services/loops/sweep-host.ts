@@ -14,12 +14,14 @@ import { loadSupervisedBots } from '../high-agency-supervisor.js'
 import { clearStaleDecisionsForLoop } from '../decision-queue.js'
 import { loopUrl } from './feed.js'
 import { loopsEnabled } from './core.js'
+import { hostUnstickDeps } from './unstick-host.js'
 import { LOOP_SWEEP_INTERVAL_MS, runLoopSweep, type LoopSweepDeps } from './sweep.js'
 import { listAgents } from '../agent-chat/engine.js'
 import { resyncHighAgencyRoutines } from '../agent-chat/high-agency.js'
 
 export const hostLoopSweepDeps: LoopSweepDeps = {
   wake: (db, w) => !!enqueueLoopWake(db, { loopId: w.loopId, kind: w.kind, why: w.why, sourceId: w.sourceId }),
+  unstick: hostUnstickDeps(),
   notify: (args) => { void notify(args) },
   resolveAlert: (key) => autoResolve(key),
   awakeHighAgencyBots: (db) => new Set(loadSupervisedBots(db).filter(b => b.awake).map(b => b.slug.toLowerCase())),
@@ -61,10 +63,11 @@ export function runHostLoopSweep(): void {
   }
   try {
     const r = runLoopSweep(getDb(), hostLoopSweepDeps)
-    if (r.ran && (r.mirrored || r.stuck.length || r.unstuck.length || r.nudged.length || r.decisions_withdrawn || r.notified)) {
+    if (r.ran && (r.mirrored || r.stuck.length || r.unstuck.length || r.woken.length || r.needs_person.length || r.nudged.length || r.decisions_withdrawn || r.notified)) {
       console.log(
         `[loop-sweep] mirrored ${r.mirrored} card move(s); stuck ${r.stuck.map(i => `L-${i}`).join(',') || '-'}; ` +
-        `unstuck ${r.unstuck.map(i => `L-${i}`).join(',') || '-'}; idle nudges ${r.nudged.length}; ` +
+        `unstuck ${r.unstuck.map(i => `L-${i}`).join(',') || '-'}; woken to unstick ${r.woken.map(i => `L-${i}`).join(',') || '-'}; ` +
+        `needs a person ${r.needs_person.map(i => `L-${i}`).join(',') || '-'}; idle nudges ${r.nudged.length}; ` +
         `decisions withdrawn ${r.decisions_withdrawn}; alerts ${r.notified}`,
       )
     }

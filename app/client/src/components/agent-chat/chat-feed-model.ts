@@ -10,15 +10,21 @@
 //    chat (`meta.kind = 'card_wake_reply'`, or `card_wake_failed` for a wake
 //    that failed for good). Two or more in a row fold into "<bot> handled N
 //    card wakes". The wakes themselves stay in the bot's Card wakes thread.
+//  - Reply threads (obj 902646): a "Reply in thread" thread that holds a reply
+//    gets ONE row in the conversation, placed where its NEWEST reply falls in
+//    time, so a new reply shows at the bottom of the chat however far up the
+//    parent message is. The row points at the thread; the thread's messages are
+//    never part of this list.
 //  - Side threads (obj 902441): no longer tabs. Each one is shown inline in the
 //    conversation, under the last message that was there when it was opened.
-import type { ChatMessage, ChatThread } from './types'
+import type { ChatMessage, ChatThread, ReplyThreadActivity } from './types'
 
 export type ChatItem =
   | { kind: 'message'; m: ChatMessage }
   | { kind: 'feed'; key: string; messages: ChatMessage[] }
   | { kind: 'wakes'; key: string; messages: ChatMessage[] }
   | { kind: 'threads'; key: string; threads: ChatThread[] }
+  | { kind: 'thread-activity'; key: string; activity: ReplyThreadActivity }
 
 export function isFeedMessage(m: Pick<ChatMessage, 'role' | 'meta'>): boolean {
   return m.role === 'assistant' && m.meta?.activity_feed === true
@@ -85,7 +91,13 @@ function at(iso: string | null | undefined): number {
 export function placeSideThreads(items: ChatItem[], threads: readonly ChatThread[]): ChatItem[] {
   if (threads.length === 0) return items
   const firstTime = (it: ChatItem): number =>
-    it.kind === 'message' ? at(it.m.created_at) : it.kind === 'threads' ? Number.NaN : at(it.messages[0]?.created_at)
+    it.kind === 'message'
+      ? at(it.m.created_at)
+      : it.kind === 'threads'
+        ? Number.NaN
+        : it.kind === 'thread-activity'
+          ? at(it.activity.last_reply.created_at)
+          : at(it.messages[0]?.created_at)
   // slot -1 = before everything; slot i = after items[i].
   const slots = new Map<number, ChatThread[]>()
   const sorted = [...threads].sort((a, b) => (at(a.created_at) || 0) - (at(b.created_at) || 0) || a.id - b.id)
@@ -117,7 +129,50 @@ export function placeSideThreads(items: ChatItem[], threads: readonly ChatThread
   return out
 }
 
-/** The main conversation's timeline: High Agency folds, card-wake folds, then side threads in place. */
-export function buildTimeline(messages: ChatMessage[], sideThreads: readonly ChatThread[] = []): ChatItem[] {
-  return placeSideThreads(foldCardWakes(foldFeedMessages(messages)), sideThreads)
+/**
+ * obj 902646: one row per reply thread, placed by its newest reply. Message ids
+ * are one sequence over every lane, so the row goes after the last item that
+ * starts before that reply: a reply newer than everything in the conversation
+ * lands at the bottom. A newer reply in the same thread arrives as the same
+ * thread with a later `last_reply`, so the row MOVES; there is never a second
+ * one (a duplicate thread id keeps only its newest entry). A thread whose last
+ * reply is older than everything on screen is left to the "N replies" line
+ * under its parent, which is off screen too.
+ */
+export function placeThreadActivity(items: ChatItem[], activity: readonly ReplyThreadActivity[]): ChatItem[] {
+  if (activity.length === 0) return items
+  const firstId = (it: ChatItem): number =>
+    it.kind === 'message' ? it.m.id : it.kind === 'feed' || it.kind === 'wakes' ? it.messages[0]?.id ?? Number.NaN : Number.NaN
+  const newest = new Map<number, ReplyThreadActivity>()
+  for (const a of activity) {
+    const seen = newest.get(a.thread_id)
+    if (!seen || a.last_reply.id > seen.last_reply.id) newest.set(a.thread_id, a)
+  }
+  const slots = new Map<number, ReplyThreadActivity[]>()
+  for (const a of [...newest.values()].sort((x, y) => x.last_reply.id - y.last_reply.id)) {
+    let slot = -1
+    for (let i = 0; i < items.length; i++) {
+      const id = firstId(items[i])
+      if (!Number.isNaN(id) && id < a.last_reply.id) slot = i
+    }
+    if (slot === -1) continue
+    const list = slots.get(slot) ?? []
+    list.push(a)
+    slots.set(slot, list)
+  }
+  const out: ChatItem[] = []
+  items.forEach((it, i) => {
+    out.push(it)
+    for (const a of slots.get(i) ?? []) out.push({ kind: 'thread-activity', key: `thread-activity-${a.thread_id}`, activity: a })
+  })
+  return out
+}
+
+/** The main conversation's timeline: High Agency folds, card-wake folds, reply-thread activity, then side threads in place. */
+export function buildTimeline(
+  messages: ChatMessage[],
+  sideThreads: readonly ChatThread[] = [],
+  threadActivity: readonly ReplyThreadActivity[] = [],
+): ChatItem[] {
+  return placeSideThreads(placeThreadActivity(foldCardWakes(foldFeedMessages(messages)), threadActivity), sideThreads)
 }

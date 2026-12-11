@@ -181,3 +181,35 @@ describe('getSessionState for a jailed session', () => {
     expect(getSessionState('cc-59-15')).toBe('dead')
   })
 })
+
+// obj 902829 — the worktree reaper asks this before it removes a finished card's tree.
+describe('objectiveHasLiveSession', () => {
+  it('true while a worker, planner or reviewer jail of that card runs; another card with a longer number does not count', () => {
+    expect(tmux.objectiveHasLiveSession(59)).toBe(false)
+    running.add('cc-590-1')
+    running.add('cc-plan-590-1')
+    tmux.resetTmuxListCache()
+    expect(tmux.objectiveHasLiveSession(59)).toBe(false)
+    for (const sid of ['cc-59-1765400000000', 'cc-plan-59-1', 'cc-review-59-1']) {
+      running = new Set([sid])
+      tmux.resetTmuxListCache()
+      expect(tmux.objectiveHasLiveSession(59)).toBe(true)
+    }
+  })
+
+  it('a docker error counts as live (the worktree is kept until docker answers)', () => {
+    dockerFails = true
+    expect(tmux.objectiveHasLiveSession(59)).toBe(true)
+  })
+
+  it('tmux mode with no tmux server: no live session', () => {
+    delete process.env.SESSION_ISOLATION
+    running.add('cc-59-1')
+    expect(tmux.objectiveHasLiveSession(59)).toBe(false)
+  })
+
+  it('an id that is not a card number is treated as live (nothing is removed on a bad id)', () => {
+    expect(tmux.objectiveHasLiveSession(0)).toBe(true)
+    expect(tmux.objectiveHasLiveSession(Number.NaN)).toBe(true)
+  })
+})

@@ -93,13 +93,22 @@ function Where() {
   return <div data-testid="where">{useLocation().pathname}</div>
 }
 
-async function mount(workspace?: string) {
+/** The current address and its history state, for the filter tests (obj 902675). */
+let feedUrl: { search: string; state: unknown } = { search: '', state: null }
+function FeedUrl() {
+  const loc = useLocation()
+  feedUrl = { search: loc.search, state: loc.state }
+  return null
+}
+
+async function mount(workspace?: string, entry = '/feed') {
   host = document.createElement('div')
   document.body.appendChild(host)
   root = createRoot(host)
   const { FeedPage } = await import('./FeedPage')
   flushSync(() => root.render(
-    <MemoryRouter initialEntries={['/feed']}>
+    <MemoryRouter initialEntries={[entry]}>
+      <FeedUrl />
       <Routes>
         <Route path="/feed" element={<FeedPage workspace={workspace} />} />
         <Route path="*" element={<Where />} />
@@ -332,6 +341,32 @@ describe('Feed page (obj 902316)', () => {
     expect(last.get('cursor')).toBeNull()
     expect(mine.getAttribute('aria-pressed')).toBe('true')
   })
+
+  it('the filters live in the URL, so coming back to the Feed keeps them (obj 902675)', async () => {
+    await mount()
+    const mine = () => Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Mine')!
+    mine().click()
+    await settle()
+    expect(feedUrl.search).toBe('?asked=me')
+    mine().click()
+    await settle()
+    expect(feedUrl.search).toBe('')
+    expect(params(feedCalls().at(-1)!).get('requested_by')).toBeNull()
+  })
+
+  it('opening /feed with filters in the URL asks for the filtered list, and a loop opened from it remembers them', async () => {
+    await mount(undefined, '/feed?bot=okit-dev&asked=me')
+    const first = params(feedCalls()[0])
+    expect(first.get('owner_bot')).toBe('okit-dev')
+    expect(first.get('requested_by')).toBe('me')
+    expect(Array.from(host.querySelectorAll('button')).find(b => b.textContent === 'Mine')!.getAttribute('aria-pressed')).toBe('true')
+    // The loop's own page gets the Feed's filters in its history state: its "Back to Feed" returns to them.
+    const row = $('[data-testid="feed-loop"] a')!
+    row.dispatchEvent(new MouseEvent('click', { bubbles: true, cancelable: true, button: 0 }))
+    await settle()
+    expect($('[data-testid="where"]')!.textContent).toMatch(/^\/loops\/\d+$/)
+    expect(feedUrl.state).toEqual({ feedSearch: '?bot=okit-dev&asked=me' })
+  })
 })
 
 /* obj 902317 (Calm 9/9): a foldable opened flat shows the Feed on the left
@@ -554,5 +589,168 @@ describe('Feed at 1280px and up (obj 902414)', () => {
     ))
     await settle()
     expect($('[data-testid="where"]')!.textContent).toBe('/loops/17')
+  })
+})
+
+describe('Unstick on a Stuck row (obj 902669)', () => {
+  const STUCK_PAGE = {
+    pinned: [], pinned_total: 0, next_cursor: null, limit: 20,
+    loops: [
+      row(40, { title: 'Importer rewrite', display_status: 'stuck', status_label: 'Stuck', health: 'stuck', stuck_reason: 'no update, card move or new card for 67 hours (limit 48)', can_unstick: true, unstick_stage: null }),
+      row(41, { title: 'Billing export', display_status: 'needs_you', status_label: 'Needs you', health: 'stuck', can_unstick: true, unstick_stage: 'person', needs_person_reason: 'no bot could take this loop: there is no fallback bot for the ops workspace.' }),
+      row(42, { title: 'Healthy loop' }),
+    ],
+  }
+
+  it('a Stuck row has an Unstick button with the reason; a healthy row has none; a row no bot could take says why', async () => {
+    feedAnswer = () => json(STUCK_PAGE)
+    await mount()
+    const rowOf = (id: number) => $(`[data-testid="feed-loop"][data-loop="${id}"]`)!
+    const strip = rowOf(40).querySelector('[data-testid="feed-unstick"]')!
+    expect(strip.textContent).toContain('Stuck: no update, card move or new card for 67 hours (limit 48).')
+    expect(strip.querySelector('[data-testid="loop-unstick"]')!.textContent).toBe('Unstick')
+    const person = rowOf(41).querySelector('[data-testid="feed-unstick"]')!
+    expect(person.textContent).toContain('Needs you: no bot could take this loop')
+    expect(person.querySelector('[data-testid="loop-unstick"]')!.textContent).toBe('Try Unstick again')
+    expect(rowOf(42).querySelector('[data-testid="feed-unstick"]')).toBeNull()
+    // The button is beside the row's link, never inside it.
+    expect(rowOf(40).querySelector('a [data-testid="loop-unstick"]')).toBeNull()
+  })
+
+  it('pressing it posts to the loop\'s /unstick and the Feed reloads', async () => {
+    let woken = false
+    feedAnswer = () => json(woken
+      ? { ...STUCK_PAGE, loops: [{ ...STUCK_PAGE.loops[0], unstick_stage: 'owner' }, ...STUCK_PAGE.loops.slice(1)] }
+      : STUCK_PAGE)
+    const posts: string[] = []
+    const inner = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && url === '/api/loops/40/unstick') {
+        posts.push(url)
+        woken = true
+        return json({ ok: true, unstick: { stage: 'owner', bot: 'okit-dev', reason: null, woken: true, message: 'okit-dev was woken to unstick it.' }, loop: {} })
+      }
+      return inner(url, init)
+    }))
+    await mount()
+    const before = feedCalls().length
+    ;($('[data-testid="feed-loop"][data-loop="40"] [data-testid="loop-unstick"]') as HTMLButtonElement).click()
+    await settle()
+    expect(posts).toEqual(['/api/loops/40/unstick'])
+    expect(feedCalls().length).toBeGreaterThan(before)
+    expect($('[data-testid="feed-loop"][data-loop="40"] [data-testid="feed-unstick"]')!.textContent).toContain('Operation Kit was woken to unstick it.')
+  })
+})
+
+/* obj 902670 — the Needs you badge counts every open decision, the Feed only lists loops. The first
+   page's `decisions.outside` (the badge's decisions no loop row shows) becomes one line over the
+   list that opens Needs you; with none, the line is absent. */
+describe('Feed: decisions that are not on an open loop (obj 902670)', () => {
+  const line = () => $('[data-testid="feed-outside-decisions"]')
+  const withOutside = (outside: number[], page: Record<string, unknown> = PAGE1) =>
+    () => json({ ...page, decisions: { total: outside.length + 1, on_loops: [7], outside } })
+
+  it('shows their count over the list, as a link to Needs you', async () => {
+    feedAnswer = withOutside([402, 403, 404, 408, 410, 412, 415])
+    await mount()
+    expect(line()!.textContent).toContain('7 decisions are not on an open loop')
+    expect(line()!.textContent).toContain('Open Needs you')
+    expect(line()!.tagName).toBe('A')
+    expect(line()!.getAttribute('href')).toBe('/needs-you')
+    // Above the pinned loops, which are still there.
+    const pinned = $('[data-testid="feed-pinned"]')!
+    expect(line()!.compareDocumentPosition(pinned) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+  })
+
+  it('a pinned loop with several decisions says how many, so rows + the line add up to the badge', async () => {
+    const pinned = [{ ...PINNED[0], open_decisions: 2 }]
+    feedAnswer = () => json({ ...PAGE1, pinned, decisions: { total: 9, on_loops: [7, 8], outside: [1, 2, 3, 4, 5, 6, 9] } })
+    await mount()
+    expect($('[data-testid="feed-pinned-item"]')!.textContent).toContain('2 decisions')
+    expect(line()!.textContent).toContain('7 decisions are not on an open loop')
+  })
+
+  it('one decision reads in the singular', async () => {
+    feedAnswer = withOutside([402])
+    await mount()
+    expect(line()!.textContent).toContain('1 decision is not on an open loop')
+  })
+
+  it('with none outside a loop the line is absent', async () => {
+    feedAnswer = withOutside([])
+    await mount()
+    expect($('[data-testid="feed-pinned"]')).not.toBeNull()
+    expect(line()).toBeNull()
+  })
+
+  it('an older server that sends no split shows no line', async () => {
+    await mount()
+    expect(line()).toBeNull()
+  })
+
+  it('shows even when there is no loop at all (the 2026-12-08 case: the Feed looked empty, the badge said 7)', async () => {
+    feedAnswer = withOutside([402, 403], { pinned: [], pinned_total: 0, loops: [], next_cursor: null, limit: 20 })
+    await mount()
+    expect(host.textContent).toContain('No loops yet')
+    expect(line()!.textContent).toContain('2 decisions are not on an open loop')
+  })
+
+  it('a decision answered in this tab leaves the line at once, like the badge', async () => {
+    feedAnswer = withOutside([402, 403])
+    await mount()
+    expect(line()!.textContent).toContain('2 decisions are not on an open loop')
+    const { markDecisionAnswered, resetNeedsYouStoreForTests } = await import('../decisions/needsYouStore')
+    flushSync(() => markDecisionAnswered(402))
+    await settle(2)
+    expect(line()!.textContent).toContain('1 decision is not on an open loop')
+    flushSync(() => markDecisionAnswered(403))
+    await settle(2)
+    expect(line()).toBeNull()
+    resetNeedsYouStoreForTests()
+  })
+})
+
+describe('Feed: close from the list (obj 902832)', () => {
+  const CLOSE_PAGE = {
+    pinned: [], pinned_total: 0, next_cursor: null, limit: 20,
+    loops: [
+      row(50, { title: 'Vendor research', state: 'review', display_status: 'review', status_label: 'Complete, waiting for review', group: 'review', can_close: true }),
+      row(51, { title: 'Somebody else\'s loop', state: 'review', display_status: 'review', status_label: 'Complete, waiting for review', group: 'review', can_close: false }),
+      row(52, { title: 'Working loop', can_close: true }),
+      row(53, { title: 'Weekly numbers', state: 'closed', display_status: 'closed', status_label: 'Completed (FYI)', group: 'closed', completion_kind: 'fyi', can_close: true }),
+    ],
+  }
+  const rowOf = (id: number) => $(`[data-testid="feed-loop"][data-loop="${id}"]`)!
+
+  it('only a ready loop the person may close has Close; an FYI loop reads "Completed (FYI)" and is not ready to close', async () => {
+    feedAnswer = () => json(CLOSE_PAGE)
+    await mount()
+    expect(rowOf(50).querySelector('[data-testid="loop-close-one"]')!.textContent).toBe('Close')
+    expect(rowOf(51).querySelector('[data-testid="feed-close"]')).toBeNull()
+    expect(rowOf(52).querySelector('[data-testid="feed-close"]')).toBeNull()
+    expect(rowOf(53).querySelector('[data-testid="feed-close"]')).toBeNull()
+    expect(rowOf(53).dataset.group).toBe('closed')
+    expect(rowOf(53).textContent).toContain('Completed (FYI)')
+    // The button is beside the row's link, never inside it.
+    expect(rowOf(50).querySelector('a [data-testid="loop-close-one"]')).toBeNull()
+  })
+
+  it('Close posts close_review_cards and the Feed reloads', async () => {
+    feedAnswer = () => json(CLOSE_PAGE)
+    const posts: Array<{ url: string; body: unknown }> = []
+    const inner = globalThis.fetch
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && url === '/api/loops/50/close') {
+        posts.push({ url, body: JSON.parse(String(init.body)) })
+        return json({ ok: true, closed_cards: [7], held_cards: [] })
+      }
+      return inner(url, init)
+    }))
+    await mount()
+    const before = feedCalls().length
+    ;(rowOf(50).querySelector('[data-testid="loop-close-one"]') as HTMLButtonElement).click()
+    await settle()
+    expect(posts).toEqual([{ url: '/api/loops/50/close', body: { close_review_cards: true } }])
+    expect(feedCalls().length).toBeGreaterThan(before)
   })
 })

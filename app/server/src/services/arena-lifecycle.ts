@@ -26,6 +26,7 @@ import {
   type ArenaResult,
   type VariantBuild,
 } from './design-arena.js'
+import { memoryRoot } from './live-artifacts.js'
 
 export interface CohortVariant {
   archetypeKey: string
@@ -126,7 +127,7 @@ export async function evaluateAndPromoteArena(
   const result = await evaluateArena(objective, builds, buildArenaDeps(io))
 
   // Persist the audit artifact next to the objective's memory.
-  const dir = io.artifactDir?.(objective.id) ?? `/home/operator/ai-workspace/objective-memory/${objective.id}`
+  const dir = io.artifactDir?.(objective.id) ?? `${memoryRoot()}/${objective.id}`
   writeRankingArtifact(dir, toRankingArtifact(objective, result))
 
   // Resolve the winner's session. Prefer the clean PASS winner; if none pass, fall back

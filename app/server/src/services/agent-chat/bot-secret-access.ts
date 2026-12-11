@@ -20,13 +20,13 @@
 import { getDb } from '../../db/index.js'
 import { decryptSecret } from '../secrets-crypto.js'
 import { MIN_SECRET_LEN } from '../secret-redaction.js'
-import { logAccess } from '../secrets-store.js'
-import { BrokerPolicyError, getBrokerPolicy, isBrokerableSecretKey, validatePolicyEntry, type BotSecretGrant } from '../secrets-broker.js'
+import { logAccess, type SecretAuditSource } from '../secrets-store.js'
+import { BrokerPolicyError, getBrokerPolicy, isBrokerableSecretKey, validatePolicyEntry, type BotSecretGrant, type BrokerPolicy } from '../secrets-broker.js'
 import { companionEndpointName, credentialVendorPrefix } from '../session-trust-prompt.js'
 import type { ChatAgent } from './agent-defs.js'
 import { setBotConfig } from './bot-config.js'
 import { fullAccessActive, fullAccessAnywhere } from './bot-full-access.js'
-import { botMayUseWorkspace, getBotWorkspaceAccess } from './bot-workspaces.js'
+import { botGrantedWorkspace, botMayUseWorkspace, getBotWorkspaceAccess } from './bot-workspaces.js'
 import { KNOWN_TOOL_NAMES, listsAllTools } from './tool-names.js'
 
 export const READ_METHODS = ['GET', 'HEAD'] as const
@@ -60,18 +60,30 @@ function grantRows(slug: string, workspace: string): GrantRow[] {
 }
 
 export type AllSecretsMode = 'read' | 'write'
-export interface AllSecretsSwitch { enabled: boolean; mode: AllSecretsMode }
+export interface AllSecretsSwitch { enabled: boolean; mode: AllSecretsMode; is_default?: boolean }
 /** A grant plus where it came from: the bot's own per-key tick, or its All secrets switch. */
 export type EffectiveGrant = BotSecretGrant & { source: 'grant' | 'all_secrets' }
 
+/** Settings marker for the one-time your-org backfill (obj 902736). */
+export const EXAMPLE_GROWTH_BACKFILL_MARKER = 'bot_secret_access_backfilled_example_growth_at'
+
 const cleanHosts = (json: string): string[] => parseList(json).filter(h => EXACT_HOST_RE.test(h) && !IPV4_RE.test(h))
 
-/** This bot's All secrets switch in one workspace. Off when there is no row or the table cannot be read. */
+/**
+ * This bot's All secrets switch in one workspace (obj 902736).
+ *
+ * Default when no explicit row exists: ON (`enabled: true, mode: 'write', is_default: true`),
+ * so every bot can use every Workspace-scope secret in its own workspace without per-bot setup.
+ * An explicit `mode = 'off'` row restricts the bot to per-key grants only.
+ * Unreadable DB table fails closed (`enabled: false`), never widening on error.
+ */
 export function allSecretsSwitch(slug: string, workspace: string): AllSecretsSwitch {
   try {
     const r = getDb().prepare('SELECT mode FROM agent_chat_bot_secret_all WHERE slug = ? AND workspace = ?').get(slug, workspace) as { mode: string } | undefined
-    return r ? { enabled: true, mode: r.mode === 'write' ? 'write' : 'read' } : { enabled: false, mode: 'read' }
-  } catch { return { enabled: false, mode: 'read' } }
+    if (!r) return { enabled: true, mode: 'write', is_default: true }
+    if (r.mode === 'off') return { enabled: false, mode: 'read', is_default: false }
+    return { enabled: true, mode: r.mode === 'read' ? 'read' : 'write', is_default: false }
+  } catch { return { enabled: false, mode: 'read', is_default: false } }
 }
 
 /** Hosts an admin confirmed per secret for this workspace (once per key). */
@@ -88,28 +100,106 @@ export function confirmedSecretHosts(workspace: string): Map<string, string[]> {
 }
 
 /**
+ * Server-trusted exact hosts for one workspace-scope secret (never read from a
+ * caller's request URL). Priority:
+ *   1. Confirmed hosts in `agent_chat_secret_hosts` for (workspace, name).
+ *   2. Exact hosts in `secrets_broker_policy[name]` (already approved in Settings → Secrets).
+ *   3. Exact hosts granted to another bot in the SAME workspace for this key.
+ *   4. Companion endpoint secret (`FOO_BASE_URL` / `FOO_API_URL` / `FOO_URL`) in this workspace.
+ *   5. Built-in documented vendor API host (`KNOWN_VENDOR_HOSTS`).
+ */
+export function resolvedHostsForWorkspaceSecret(
+  name: string,
+  workspace: string,
+  workspaceSecretNames: Set<string>,
+  confirmed: Map<string, string[]>,
+  policy: BrokerPolicy,
+): string[] {
+  const explicit = confirmed.get(name)
+  if (explicit && explicit.length > 0) return explicit
+  const out: string[] = []
+  const add = (h: string | null | undefined) => {
+    if (!h) return
+    const clean = exactHost(h)
+    if (clean && !out.includes(clean)) out.push(clean)
+  }
+  for (const h of policy[name]?.hosts ?? []) add(h)
+  try {
+    const others = getDb()
+      .prepare('SELECT hosts FROM agent_chat_bot_secret_grants WHERE workspace = ? AND secret_name = ?')
+      .all(workspace, name) as { hosts: string }[]
+    for (const o of others) for (const h of parseList(o.hosts)) add(h)
+  } catch { /* no table → skip */ }
+  const companion = companionEndpointName(name, workspaceSecretNames)
+  if (companion && isBrokerableSecretKey(companion)) add(hostOfEndpointSecret(companion, workspace))
+  const prefix = credentialVendorPrefix(name)
+  if (prefix) {
+    const hit = Object.keys(KNOWN_VENDOR_HOSTS).find(k => prefix === k || prefix.startsWith(`${k}_`))
+    if (hit) add(KNOWN_VENDOR_HOSTS[hit])
+  }
+  return out.slice(0, MAX_GRANT_HOSTS)
+}
+
+/**
+ * Does this workspace currently store at least one Workspace-scope secret that
+ * bots may use through the broker? Strictly scoped to `workspace`.
+ */
+export function workspaceHasBrokerableSecrets(workspace: string | null | undefined): boolean {
+  if (!workspace) return false
+  try {
+    const rows = getDb()
+      .prepare("SELECT key FROM secrets WHERE scope_type = 'workspace' AND workspace = ?")
+      .all(workspace) as { key: string }[]
+    return rows.some(r => isBrokerableSecretKey(r.key))
+  } catch { return false }
+}
+
+/**
+ * Can this bot use the secrets broker tools (`secrets_list`, `secret_http`) in
+ * `workspace`? True when the bot either lists `secrets` in its tools OR has
+ * All secrets active there (the default unless explicitly turned off), as long
+ * as the bot may use the workspace and does not have Full access there.
+ */
+export function botHasSecretsAccessInWorkspace(
+  agent: Pick<ChatAgent, 'slug' | 'tools'>,
+  workspace: string | null | undefined,
+  now?: Date,
+): boolean {
+  if (!workspace || !botMayUseWorkspace(agent.slug, workspace)) return false
+  if (fullAccessActive(agent.slug, workspace, now)) return false
+  if (agentHasSecretsTool(agent)) return true
+  return allSecretsSwitch(agent.slug, workspace).enabled
+}
+
+/**
  * What the broker reads on every chat secret call: this bot's grants in this
- * workspace. Empty when the bot may no longer use the workspace, so a workspace
- * revoke ends every grant there without touching the rows.
+ * workspace. Empty when the bot may no longer use the workspace or has Full
+ * access there (permanent exclusion, obj 900972).
  *
- * Two sources. (1) The bot's own per-key rows. (2) With its All secrets switch
- * on: every Workspace-scope secret of this workspace that has a confirmed host,
- * with the switch's methods. Read live, so a secret added later is covered and
- * switching off ends it on the next call. Shared secrets are never covered by
- * the switch. A per-key row wins over the switch for that one key.
+ * Two sources. (1) With its All secrets switch on (default unless explicitly
+ * restricted to 'off'): every Workspace-scope secret of THIS workspace that has
+ * a server-trusted host (confirmed host, broker policy host, companion URL
+ * secret, or documented vendor host), with the switch's methods. Read live, so
+ * a secret added later is covered immediately. Shared secrets and other
+ * workspaces' secrets are never covered by the switch.
+ * (2) The bot's own per-key rows win over the switch for that one key.
  */
 export function botSecretGrants(slug: string | null | undefined, workspace: string | null | undefined): Record<string, EffectiveGrant> {
   if (!slug || !workspace || !botMayUseWorkspace(slug, workspace)) return {}
+  if (fullAccessActive(slug, workspace)) return {}
   const out: Record<string, EffectiveGrant> = {}
   try {
     const all = allSecretsSwitch(slug, workspace)
     if (all.enabled) {
       const hostsByName = confirmedSecretHosts(workspace)
+      const policy = getBrokerPolicy()
       const methods = all.mode === 'write' ? [...ALL_METHODS] : [...READ_METHODS]
       const names = getDb().prepare("SELECT key FROM secrets WHERE scope_type = 'workspace' AND workspace = ?").all(workspace) as { key: string }[]
+      const nameSet = new Set(names.map(n => n.key))
       for (const { key } of names) {
-        const hosts = hostsByName.get(key)
-        if (hosts && isBrokerableSecretKey(key)) out[key] = { hosts, methods: [...methods], source: 'all_secrets' }
+        if (!isBrokerableSecretKey(key)) continue
+        const hosts = resolvedHostsForWorkspaceSecret(key, workspace, nameSet, hostsByName, policy)
+        if (hosts.length > 0) out[key] = { hosts, methods: [...methods], source: 'all_secrets' }
       }
     }
     for (const r of grantRows(slug, workspace)) {
@@ -285,7 +375,8 @@ export function secretAccessStatus(agent: ChatAgent, workspace: string, name: st
   const no = (reason: SecretAccessReason, detail: string): SecretAccessStatus => ({ ...base, reason, detail })
   if (!botMayUseWorkspace(agent.slug, workspace)) return no('bot_not_in_workspace', `${agent.name} has no access to the ${workspace} workspace. Add it under Workspace access first.`)
   if (fullAccessActive(agent.slug, workspace, ctx?.now)) return no('full_access_blocks_secrets', `${agent.name} has Full access in ${workspace}. A bot with Full access can never use a secret there.`)
-  if (!agentHasSecretsTool(agent)) return no('tool_off', `The "Use secrets by name" tool is off for ${agent.name}. Saving this panel switches it on.`)
+  const all = ctx?.all ?? allSecretsSwitch(agent.slug, workspace)
+  if (!agentHasSecretsTool(agent) && !all.enabled) return no('tool_off', `The "Use secrets by name" tool is off for ${agent.name}. Saving this panel switches it on.`)
   if (!isBrokerableSecretKey(name)) return no('never_for_bots', `${name} is a sign-in or server-only secret. No bot can use it.`)
   const where = (ctx?.secrets ?? secretsFor(workspace)).byName.get(name)
   if (!where) return no('secret_missing', `No secret named ${name} is saved for ${workspace} or as Shared.`)
@@ -297,9 +388,8 @@ export function secretAccessStatus(agent: ChatAgent, workspace: string, name: st
   const policyHosts = policyVisible ? policy?.hosts ?? [] : []
   const hosts = [...new Set([...(grant?.hosts ?? []), ...policyHosts])]
   if (hosts.length === 0) {
-    const all = ctx?.all ?? allSecretsSwitch(agent.slug, workspace)
     return no('no_host', all.enabled && where === 'workspace'
-      ? `${name} has no confirmed host yet, so it cannot be sent anywhere, even with All secrets on. Confirm its host once and every bot with All secrets can use it.`
+      ? `${name} has no destination host yet, so it cannot be sent anywhere, even with All secrets on. Confirm its host once (or save a matching *_BASE_URL secret) and every bot with All secrets can use it.`
       : `${name} has no destination host yet, so it cannot be sent anywhere.`)
   }
   if (valueTooShort(name, workspace)) return no('value_too_short', `${name} is shorter than ${MIN_SECRET_LEN} characters, too short to hide reliably, so bots cannot use it.`)
@@ -387,12 +477,16 @@ export function secretAccessPanel(agent: ChatAgent, workspaceRaw: unknown): Secr
       status: secretAccessStatus(agent, workspace, name, { secrets, grants, all }),
     })
   }
+  const fullAccessHere = fullAccessActive(agent.slug, workspace)
+  const toolOn = agentHasSecretsTool(agent) || (all.enabled && !fullAccessHere)
   return {
     ...empty,
-    full_access_here: fullAccessActive(agent.slug, workspace),
+    tool_on: toolOn,
+    full_access_here: fullAccessHere,
     all_secrets: all,
     // An address (FOO_BASE_URL) is not a key a bot sends, so it is not asked about.
-    needs_host: rows.filter(r => r.scope === 'workspace' && r.confirmed_hosts.length === 0 && !/_(URL|URI|HOST|DOMAIN)$/.test(r.name)).map(r => r.name),
+    // Secrets that already resolve a server-known host (confirmed, broker policy, companion URL, or vendor map) do not need confirmation.
+    needs_host: rows.filter(r => r.scope === 'workspace' && r.status.hosts.length === 0 && !/_(URL|URI|HOST|DOMAIN)$/.test(r.name)).map(r => r.name),
     secrets: rows,
   }
 }
@@ -559,7 +653,7 @@ export function saveBotSecretAccess(
         result.hosts_confirmed.push(name)
       }
     }
-    if (allNext && (allNext.enabled !== allBefore.enabled || (allNext.enabled && allNext.mode !== allBefore.mode))) {
+    if (allNext && (allNext.enabled !== allBefore.enabled || (allNext.enabled && (allNext.mode !== allBefore.mode || allBefore.is_default)) || (!allNext.enabled && allBefore.is_default))) {
       if (allNext.enabled) {
         db.prepare(
           `INSERT INTO agent_chat_bot_secret_all (slug, workspace, mode, granted_by) VALUES (?, ?, ?, ?)
@@ -567,7 +661,10 @@ export function saveBotSecretAccess(
         ).run(agent.slug, workspace, allNext.mode, actor.id)
         result.all_secrets = allNext.mode === 'write' ? 'on_write' : 'on_read'
       } else {
-        db.prepare('DELETE FROM agent_chat_bot_secret_all WHERE slug = ? AND workspace = ?').run(agent.slug, workspace)
+        db.prepare(
+          `INSERT INTO agent_chat_bot_secret_all (slug, workspace, mode, granted_by) VALUES (?, ?, 'off', ?)
+           ON CONFLICT(slug, workspace) DO UPDATE SET mode = 'off', granted_by = excluded.granted_by, updated_at = datetime('now')`,
+        ).run(agent.slug, workspace, actor.id)
         result.all_secrets = 'off'
       }
     }
@@ -592,11 +689,11 @@ export function saveBotSecretAccess(
       source: 'ui',
       detail: result.all_secrets === 'off'
         ? `bot=${agent.slug} workspace=${workspace} All secrets switched off`
-        : `bot=${agent.slug} workspace=${workspace} All secrets switched on mode=${allNext!.mode} methods=${(allNext!.mode === 'write' ? ALL_METHODS : READ_METHODS).join(',')}${allBefore.enabled ? ` (was ${allBefore.mode})` : ''}`,
+        : `bot=${agent.slug} workspace=${workspace} All secrets switched on mode=${allNext!.mode} methods=${(allNext!.mode === 'write' ? ALL_METHODS : READ_METHODS).join(',')}${allBefore.enabled && !allBefore.is_default ? ` (was ${allBefore.mode})` : ''}`,
     })
   }
 
-  // One screen: a bot that now holds a grant gets the tool that uses it. Removing
+  // One screen: a bot that now holds an explicit grant gets the tool that uses it. Removing
   // every grant leaves the tool alone (a workspace-wide entry may still need it).
   if ((next.size > 0 || allNext?.enabled) && !agentHasSecretsTool(agent)) {
     const src = agent.config?.tools ?? agent.file_defaults?.tools ?? agent.tools
@@ -607,5 +704,299 @@ export function saveBotSecretAccess(
     logAccess(actor.id, 'bot_access', scope, '*', { source: 'ui', detail: `bot=${agent.slug} tool "Use secrets by name" switched on` })
     result.tool_switched_on = true
   }
+  return result
+}
+
+// ── bot_read view, workspace-wide grant-all, and your-org backfill (obj 902736) ──
+
+export interface BotReadSecretEntry {
+  name: string
+  scope: 'workspace' | 'shared'
+  usable: boolean
+  reason: SecretAccessReason
+  via: SecretAccessStatus['via']
+  hosts: string[]
+  methods: string[] | null
+}
+
+export interface BotReadSecretAccess {
+  workspace: string
+  all_secrets: AllSecretsSwitch
+  tool_on: boolean
+  full_access_here: boolean
+  total_workspace_secrets: number
+  usable_count: number
+  secrets: BotReadSecretEntry[]
+}
+
+/**
+ * Names-only summary of one bot's Secret access in one workspace, returned by
+ * `bot_read`. Lists every Workspace-scope secret of `workspace` covered for this
+ * bot (plus any explicit grant or workspace-wide Shared entry). Never returns a value.
+ */
+export function secretAccessSummaryForBotRead(agent: ChatAgent, workspace: string, now?: Date): BotReadSecretAccess {
+  const fullAccessHere = fullAccessActive(agent.slug, workspace, now)
+  const all = allSecretsSwitch(agent.slug, workspace)
+  const secrets = secretsFor(workspace)
+  const grants = botSecretGrants(agent.slug, workspace)
+  const policy = getBrokerPolicy()
+  const entries: BotReadSecretEntry[] = []
+  let totalWorkspaceSecrets = 0
+  for (const [name, scope] of secrets.byName) {
+    if (scope === 'workspace') totalWorkspaceSecrets++
+    const g = grants[name]
+    const p = policy[name]
+    const wide = !!(p && p.hosts.length > 0 && (scope === 'workspace' || (p.workspaces ?? []).includes(workspace)))
+    const coveredByAll = all.enabled && scope === 'workspace' && !fullAccessHere
+    if (!coveredByAll && !g && !wide) continue
+    const st = secretAccessStatus(agent, workspace, name, { secrets, grants, all, now })
+    entries.push({
+      name,
+      scope,
+      usable: st.usable,
+      reason: st.reason,
+      via: st.via,
+      hosts: st.hosts,
+      methods: st.methods,
+    })
+  }
+  return {
+    workspace,
+    all_secrets: all,
+    tool_on: agentHasSecretsTool(agent) || (all.enabled && !fullAccessHere),
+    full_access_here: fullAccessHere,
+    total_workspace_secrets: totalWorkspaceSecrets,
+    usable_count: entries.filter(e => e.usable).length,
+    secrets: entries,
+  }
+}
+
+export interface WorkspaceBotSecretRow {
+  slug: string
+  name: string
+  all_secrets: AllSecretsSwitch
+  full_access_here: boolean
+  usable_count: number
+  total_count: number
+}
+
+export interface WorkspaceSecretAccessOverview {
+  workspace: string
+  secret_count: number
+  needs_host: Array<{ name: string; suggestions: HostSuggestion[] }>
+  bots: WorkspaceBotSecretRow[]
+}
+
+function assertLiveWorkspace(workspaceRaw: unknown): string {
+  const workspace = typeof workspaceRaw === 'string' ? workspaceRaw.trim() : ''
+  if (!WS_SLUG_RE.test(workspace)) throw new BotSecretAccessError('workspace is required')
+  const row = getDb()
+    .prepare('SELECT slug FROM workspaces WHERE slug = ? AND deleted_at IS NULL')
+    .get(workspace) as { slug: string } | undefined
+  if (!row) throw new BotSecretAccessError(`Workspace '${workspace}' does not exist.`, 404)
+  return workspace
+}
+
+/**
+ * Admin overview of bot secret access across ONE workspace (Settings → Secrets).
+ * Names and counts only — never values. Strictly scoped to `workspace`.
+ */
+export function workspaceSecretAccessOverview(workspaceRaw: unknown, agents: ChatAgent[]): WorkspaceSecretAccessOverview {
+  const workspace = assertLiveWorkspace(workspaceRaw)
+  const secrets = secretsFor(workspace)
+  const confirmed = confirmedSecretHosts(workspace)
+  const policy = getBrokerPolicy()
+  const wsNames = new Set<string>()
+  for (const [name, scope] of secrets.byName) if (scope === 'workspace') wsNames.add(name)
+
+  const needsHost: Array<{ name: string; suggestions: HostSuggestion[] }> = []
+  for (const name of wsNames) {
+    if (/_(URL|URI|HOST|DOMAIN)$/.test(name)) continue
+    const hosts = resolvedHostsForWorkspaceSecret(name, workspace, wsNames, confirmed, policy)
+    if (hosts.length === 0) {
+      needsHost.push({ name, suggestions: suggestionsFor(name, '', workspace, wsNames, confirmed.get(name) ?? []) })
+    }
+  }
+
+  const bots: WorkspaceBotSecretRow[] = []
+  for (const agent of agents) {
+    if (!botMayUseWorkspace(agent.slug, workspace)) continue
+    const summary = secretAccessSummaryForBotRead(agent, workspace)
+    bots.push({
+      slug: agent.slug,
+      name: agent.name,
+      all_secrets: summary.all_secrets,
+      full_access_here: summary.full_access_here,
+      usable_count: summary.usable_count,
+      total_count: wsNames.size,
+    })
+  }
+  bots.sort((a, b) => a.name.localeCompare(b.name))
+  return {
+    workspace,
+    secret_count: wsNames.size,
+    needs_host: needsHost,
+    bots,
+  }
+}
+
+export interface WorkspaceGrantAllResult {
+  workspace: string
+  mode: AllSecretsMode
+  granted: string[]
+  already_enabled: string[]
+  skipped_full_access: string[]
+  hosts_confirmed: string[]
+  secret_count: number
+}
+
+/**
+ * Grant "all current + future workspace secrets" in ONE workspace to one bot,
+ * a list of bots, or every bot that may work in that workspace (obj 902736).
+ *
+ * Strictly workspace-scoped: never touches secrets or bots in any other workspace.
+ * Bots with Full access in `workspace` are skipped (permanent exclusion).
+ * Every change is audited in `secret_access_log` by name only (never a value).
+ */
+export function grantAllWorkspaceSecrets(
+  workspaceRaw: unknown,
+  agents: ChatAgent[],
+  actor: { id: number | null; username: string },
+  opts: {
+    mode?: unknown
+    slugs?: unknown
+    hosts?: unknown
+    source?: SecretAuditSource
+    /** Persist server-known hosts for workspace secrets into `agent_chat_secret_hosts`. */
+    confirmKnownHosts?: boolean
+  } = {},
+): WorkspaceGrantAllResult {
+  const workspace = assertLiveWorkspace(workspaceRaw)
+  const modeRaw = opts.mode === undefined || opts.mode === null ? 'write' : opts.mode
+  if (modeRaw !== 'read' && modeRaw !== 'write') {
+    throw new BotSecretAccessError("mode must be 'read' or 'write'")
+  }
+  const mode: AllSecretsMode = modeRaw
+  const auditSource: SecretAuditSource = opts.source ?? 'ui'
+
+  let targetAgents: ChatAgent[]
+  if (opts.slugs !== undefined && opts.slugs !== null) {
+    if (!Array.isArray(opts.slugs) || opts.slugs.some(s => typeof s !== 'string' || !s.trim())) {
+      throw new BotSecretAccessError('slugs must be a list of bot slugs')
+    }
+    const bySlug = new Map(agents.map(a => [a.slug.toLowerCase(), a]))
+    const picked: ChatAgent[] = []
+    for (const rawSlug of opts.slugs as string[]) {
+      const a = bySlug.get(rawSlug.trim().toLowerCase())
+      if (!a) throw new BotSecretAccessError(`Bot '${rawSlug}' not found.`, 404)
+      if (!botMayUseWorkspace(a.slug, workspace)) {
+        throw new BotSecretAccessError(`${a.name} has no access to the workspace '${workspace}'. Add it under Workspace access first.`)
+      }
+      if (!picked.some(p => p.slug === a.slug)) picked.push(a)
+    }
+    targetAgents = picked
+  } else {
+    targetAgents = agents.filter(a => botMayUseWorkspace(a.slug, workspace))
+  }
+
+  const available = secretsFor(workspace).byName
+  const wsNames = new Set<string>()
+  for (const [name, scope] of available) if (scope === 'workspace') wsNames.add(name)
+  const hostsNext = cleanConfirmedHosts(opts.hosts, available, workspace)
+  const hostsBefore = confirmedSecretHosts(workspace)
+  const policy = getBrokerPolicy()
+
+  if (opts.confirmKnownHosts) {
+    for (const name of wsNames) {
+      if (hostsNext.has(name) || hostsBefore.has(name)) continue
+      const resolved = resolvedHostsForWorkspaceSecret(name, workspace, wsNames, hostsBefore, policy)
+      if (resolved.length > 0) hostsNext.set(name, resolved)
+    }
+  }
+
+  const granted: string[] = []
+  const already_enabled: string[] = []
+  const skipped_full_access: string[] = []
+  const hosts_confirmed: string[] = []
+  const same = (a: string[], b: string[]) => a.length === b.length && [...a].sort().join(',') === [...b].sort().join(',')
+
+  const db = getDb()
+  db.transaction(() => {
+    for (const [name, hosts] of hostsNext) {
+      const old = hostsBefore.get(name) ?? []
+      if (same(old, hosts)) continue
+      if (hosts.length > 0) {
+        db.prepare(
+          `INSERT INTO agent_chat_secret_hosts (workspace, secret_name, hosts, confirmed_by) VALUES (?, ?, ?, ?)
+           ON CONFLICT(workspace, secret_name) DO UPDATE SET hosts = excluded.hosts, confirmed_by = excluded.confirmed_by, updated_at = datetime('now')`,
+        ).run(workspace, name, JSON.stringify(hosts), actor.id)
+        hosts_confirmed.push(name)
+      }
+    }
+    for (const agent of targetAgents) {
+      if (fullAccessActive(agent.slug, workspace)) {
+        skipped_full_access.push(agent.slug)
+        continue
+      }
+      const before = allSecretsSwitch(agent.slug, workspace)
+      if (before.enabled && !before.is_default && before.mode === mode) {
+        already_enabled.push(agent.slug)
+        continue
+      }
+      db.prepare(
+        `INSERT INTO agent_chat_bot_secret_all (slug, workspace, mode, granted_by) VALUES (?, ?, ?, ?)
+         ON CONFLICT(slug, workspace) DO UPDATE SET mode = excluded.mode, granted_by = excluded.granted_by, updated_at = datetime('now')`,
+      ).run(agent.slug, workspace, mode, actor.id)
+      granted.push(agent.slug)
+    }
+  })()
+
+  for (const name of hosts_confirmed) {
+    logAccess(actor.id, 'bot_access', `workspace:${workspace}`, name, {
+      source: auditSource,
+      detail: `workspace=${workspace} host confirmed hosts=${hostsNext.get(name)!.join(',')} (workspace grant-all)`,
+    })
+  }
+  const methodsStr = (mode === 'write' ? ALL_METHODS : READ_METHODS).join(',')
+  for (const slug of granted) {
+    logAccess(actor.id, 'bot_access', `bot:${slug}@${workspace}`, '*', {
+      source: auditSource,
+      detail: `bot=${slug} workspace=${workspace} All secrets switched on mode=${mode} methods=${methodsStr} (workspace grant-all)`,
+    })
+  }
+
+  return {
+    workspace,
+    mode,
+    granted,
+    already_enabled,
+    skipped_full_access,
+    hosts_confirmed,
+    secret_count: wsNames.size,
+  }
+}
+
+/**
+ * One-time idempotent boot backfill for `your-org` (obj 902736).
+ * Runs at most once per DB (guarded by `settings.bot_secret_access_backfilled_example_growth_at`).
+ * Strictly scoped to `your-org` ONLY: touches only bots explicitly granted
+ * `your-org` and secrets stored in `your-org`. No-op on installs without
+ * an `your-org` workspace.
+ */
+export function backfillexampleBotSecretAccessOnce(agents: ChatAgent[]): WorkspaceGrantAllResult | null {
+  const db = getDb()
+  const done = db.prepare('SELECT value FROM settings WHERE key = ?').get(EXAMPLE_GROWTH_BACKFILL_MARKER) as { value: string } | undefined
+  if (done) return null
+  const wsRow = db.prepare("SELECT slug FROM workspaces WHERE slug = 'your-org' AND deleted_at IS NULL").get() as { slug: string } | undefined
+  if (!wsRow) return null
+  // Strictly bots explicitly granted `your-org` — never touches bots outside your-org.
+  const exampleBots = agents.filter(a => botGrantedWorkspace(a.slug, 'your-org'))
+  const result = grantAllWorkspaceSecrets(
+    'your-org',
+    exampleBots,
+    { id: null, username: 'system:backfill' },
+    { mode: 'write', source: 'cli', confirmKnownHosts: true },
+  )
+  db.prepare(`INSERT OR REPLACE INTO settings (key, value) VALUES (?, datetime('now'))`).run(EXAMPLE_GROWTH_BACKFILL_MARKER)
   return result
 }

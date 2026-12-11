@@ -54,4 +54,31 @@ describe('on-screen keyboard state (obj 901376)', () => {
     expect(isTouchPrimary(win(false))).toBe(false)
     expect(isTouchPrimary({} as Window)).toBe(false)
   })
+
+  it('does not treat a visualViewport height drop as a keyboard when no text field is focused (obj 902808)', () => {
+    // e.g. iOS Safari dynamic address/toolbar delta >= 120px or zoom rounding while tapping buttons
+    expect(deriveKeyboard(facts({ focused: false, wasOpen: false, visibleHeight: 700 }))).toEqual({
+      touch: true,
+      open: false,
+      height: null,
+    })
+  })
+
+  it('keeps shell steady while keyboard animates closed after blur (unzoomed), but releases if zoomed (obj 902808)', () => {
+    expect(deriveKeyboard(facts({ focused: false, wasOpen: true, visibleHeight: 508, scale: 1 }))).toEqual({
+      touch: true,
+      open: true,
+      height: 508,
+    })
+    expect(deriveKeyboard(facts({ focused: false, wasOpen: true, visibleHeight: 508, scale: 1.3 }))).toEqual({
+      touch: true,
+      open: false,
+      height: null,
+    })
+  })
+
+  it('clamps derived shell height within [0, layoutHeight]', () => {
+    expect(deriveKeyboard(facts({ focused: true, layoutHeight: 844, visibleHeight: 500.4 })).height).toBe(500)
+    expect(deriveKeyboard(facts({ focused: true, layoutHeight: 844, visibleHeight: 0 })).height).toBeNull()
+  })
 })

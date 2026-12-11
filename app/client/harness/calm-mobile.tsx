@@ -13,6 +13,9 @@
  *     &open=1  open the first decision (Needs you)
  *     &brand=clay  the Clay alternate accent
  *     &decisions=many  seven decisions (five on cards with long titles), so View all shows
+ *     &insets=0,44,20,0  stand in for the native shell's safe area (top,right,bottom,left; obj 902575):
+ *              sends the same `ok-native-resize` event the iPhone app does, so a folded
+ *              foldable's camera strip (44px on the right) can be shot in a desktop browser
  *
  * Unmatched API calls are collected on window.__missing for the screenshot script.
  */
@@ -62,7 +65,8 @@ const bot = (slug: string, name: string, avatar: string, colour: string, descrip
 const BOTS = [
   bot('general', 'General', 'CS', 'pink', 'Draft ready for approval'),
   bot('example-cto', 'Example CTO', 'AC', 'blue', 'Opened PR #998'),
-  bot('operation-kit', 'Operation Kit', 'OK', 'green', 'Waiting on checks'),
+  // obj 902575: Operator's bot, with Full access, so the narrow bot header can be shot as he saw it.
+  { ...bot('operation-kit', 'Operation Kit Dev', 'OK', 'green', 'Waiting on checks'), full_access: { workspaces: [{ workspace: 'operationkit', expires_at: null }] } },
   bot('example-outbound', 'Example Outbound', 'AO', 'amber', 'Planning the December send'),
   bot('example-seo', 'Example SEO', 'AS', 'grey', 'Finished the copy audit'),
 ]
@@ -294,6 +298,7 @@ const CARDS = [
 
 /* ── Fetch stub ── */
 const json = (b: unknown, status = 200) => new Response(JSON.stringify(b), { status, headers: { 'Content-Type': 'application/json' } })
+let costFailures = 0
 const missing: string[] = ((window as unknown as { __missing: string[] }).__missing = [])
 const realFetch = window.fetch.bind(window)
 window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -372,12 +377,31 @@ window.fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
   if (p === '/api/admin/file') return json({ content: `---\nname: ${u.searchParams.get('path')}\n---\nSample instructions for the harness.` })
   if (p === '/api/agent-chat/agents') return json({ agents: BOTS, demo: false, providers: { demo: true }, default_provider: null, tool_catalog: [] })
   if (p === '/api/agent-chat/sidebar') return json(SIDEBAR)
-  if (p === '/api/agent-chat/bot-status') return json({ bots: {}, total_needs_you: 1 })
+  if (p === '/api/agent-chat/bot-status') return json({
+    bots: { 'operation-kit': { slug: 'operation-kit', state: 'waiting', line: 'Needs you on #902199', focus_id: 902199, counts: { running: 3, review: 1, queued: 1, done: 5, needs_you: 1, review_only: 0 } } },
+    needs_you_total: 1, review_only_total: 0,
+  })
   if (p.endsWith('/threads')) return json({ threads: [], max_open: 10 })
   if (p.endsWith('/messages')) return json(p.includes('/example-cto/') ? THREAD : { messages: [], drafts: [], cards: [] })
   if (p === '/api/sessions') return json({ workspace: WS, sessions: [] })
   if (p === '/api/objectives') return json(CARDS)
+  // obj 902678: the card page (/o/<id>) for a sample card: its row, and empty lists for the rest.
+  const cardMatch = /^\/api\/objectives\/(\d+)(\/.*)?$/.exec(p)
+  if (cardMatch && method === 'GET') {
+    const found = CARDS.find(c => c.id === Number(cardMatch[1]))
+    if (found && !cardMatch[2]) return json({ ...found, description: 'When a branch falls behind main, the bot updates it, waits for the checks and merges once they pass. A person is asked only about deploys and destructive steps.', completion_goal: 'A behind PR is updated, checked and merged with no person clicking Update branch.', last_session_summary: 'Added the routine-merge step and its tests. Opened PR 998; checks are running.' })
+  }
   if (p.startsWith('/api/alerts')) return json({ alerts: [], unacked_count: 0 })
+  // obj 902560: today's usage as Operator saw it on 2026-12-07 ($106.14, 284.3M tokens), for the
+  // sidebar pill (admins) and System → Estimated cost. &costs=fail makes the first cost calls fail (a restart; two, because StrictMode mounts twice).
+  if (p === '/api/admin/accounts') return json({ accounts: [], untrackedToday: { cost: 106.1440584, tokens: 284_328_269, sessions: 34 }, queue: [], earliestReset: null })
+  if (p === '/api/costs/range') {
+    if (params.get('costs') === 'down') return json({ error: 'Could not load the cost totals for that window.', code: 'costs_range_failed' }, 500)
+    if (params.get('costs') === 'fail' && costFailures < 2) { costFailures++; return new Response('Bad Gateway', { status: 502 }) }
+    const start = u.searchParams.get('start') ?? '', end = u.searchParams.get('end') ?? ''
+    return json({ start, end, tz: 'America/New_York', today: end, totals: { cost_usd: 106.1441, tokens: 284_328_269, sessions: 34 }, all_time_usd: 41234.5, all_time_tokens: 0, daily: [],
+      by_account: [{ account_id: 'a', cost_usd: 60.12, tokens: 150_000_000, sessions: 20 }, { account_id: 'unknown', cost_usd: 46.02, tokens: 134_328_269, sessions: 14 }], by_model: [], by_objective: [] })
+  }
   missing.push(`${method} ${p}${u.search}`)
   return json({ error: 'not in the harness' }, 404)
 }) as typeof fetch
@@ -386,6 +410,17 @@ class NoSocket { readyState = 3; close() {} send() {} addEventListener() {} remo
 
 void invalidateBranding(KIT)
 history.replaceState(null, '', startPath)
+
+// obj 902575: the native shell's safe-area report, for a device a desktop browser cannot be.
+const insets = params.get('insets')?.split(',').map(Number)
+if (insets && insets.length === 4 && insets.every(Number.isFinite)) {
+  const [top, right, bottom, left] = insets
+  const send = () => window.dispatchEvent(new CustomEvent('ok-native-resize', {
+    detail: { width: window.innerWidth, height: window.innerHeight, top, right, bottom, left },
+  }))
+  send()
+  window.addEventListener('resize', send)
+}
 
 createRoot(document.getElementById('root')!).render(
   <StrictMode>

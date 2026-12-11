@@ -31,7 +31,7 @@ export function GuidedOAuthWizard({
 
   return (
     <Modal open={open} onClose={onClose} labelledBy={titleId} panelClassName="max-w-lg">
-      <div className="max-h-[80vh] overflow-y-auto p-5 sm:p-6">
+      <div className="max-h-[80dvh] overflow-y-auto p-5 sm:p-6">
         <h2 id={titleId} className="font-display text-lg font-semibold tracking-tight text-fg-0">
           Connect {c.name}
         </h2>

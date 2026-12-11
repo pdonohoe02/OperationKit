@@ -32,6 +32,7 @@
  */
 import type Database from 'better-sqlite3'
 import { clip } from '@operationkit/shared'
+import { settleOpenDecisionByRules } from './decision-cleanup.js'
 import { parseModelJsonObject } from '../lib/model-json.js'
 import {
   DECISION_LIMITS,
@@ -294,6 +295,12 @@ export async function autoBriefDecision(
         ? 'The bot did not give a briefing, so this one was written from its note (no model was available to summarise it).'
         : 'The bot did not give a briefing, so this one was written automatically from its note and session summary.'
     const written = writeBriefing(db, now, briefing, { fallback, why })
+    // obj 902656: a briefing written for a stop that is not a person's call (or
+    // repeats one already waiting / answered) leaves Needs you with a logged default.
+    if (written) {
+      const settled = settleOpenDecisionByRules(db, written.id)
+      if (settled) return { kind: 'skipped', why: settled.text }
+    }
     return written ? { kind: 'briefed', decision: written, fallback } : { kind: 'skipped', why: 'settled while drafting' }
   } finally {
     inFlight.delete(decisionId)

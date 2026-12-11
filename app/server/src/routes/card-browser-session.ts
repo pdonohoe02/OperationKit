@@ -23,11 +23,11 @@ import {
   cardBrowserUsername,
   checkCardForBrowserSession,
   clampCardBrowserTtl,
-  exchangeCfAccessServiceToken,
   mintCardBrowserSession,
   type CfAccessExchange,
 } from '../lib/card-browser-session.js'
 import { asyncHandler } from '../lib/async-handler.js'
+import { exchangeCfAccessViaProbe } from '../lib/cf-access-probe.js'
 
 export interface CardBrowserSessionDeps {
   exchange?: (publicUrl: string) => Promise<CfAccessExchange>
@@ -37,7 +37,7 @@ export interface CardBrowserSessionDeps {
 
 export function createCardBrowserSessionRouter(deps: CardBrowserSessionDeps = {}): Router {
   const router = Router()
-  const exchange = deps.exchange ?? ((u: string) => exchangeCfAccessServiceToken(u))
+  const exchange = deps.exchange ?? ((u: string) => exchangeCfAccessViaProbe(u))
   const publicUrl = deps.publicUrl ?? (() => resolvePublicBaseUrl())
   const now = deps.now ?? (() => Date.now())
 

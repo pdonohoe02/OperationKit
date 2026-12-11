@@ -11,6 +11,22 @@
 import { HUMAN_ONLY_ASKS } from '../lib/bot-chore-asks.js'
 import { getDb } from '../db/index.js'
 import { briefingFeedbackLines } from './decisions.js'
+import { decisionRulesPromptLines } from './decision-raise-policy.js'
+import { ASKABLE_KINDS_TEXT, DECISION_CAP_PER_BOT } from '@operationkit/shared'
+
+/**
+ * obj 902656 — what may be asked at all, in plain words. The server enforces
+ * the same rule when a decision is raised (services/decision-raise-policy.ts):
+ * an ask outside it is not put in front of the person, it comes back
+ * `asked: false` with the default to take.
+ */
+export function decisionRaiseRules(owner: string): string[] {
+  return [
+    `**Only real calls go to ${owner}.** Ask ${owner} only about: ${ASKABLE_KINDS_TEXT}. For anything else, pick the sensible default yourself, write one line on the card ("I went with X because Y") and keep going.`,
+    `**Never the same question twice.** Do not ask what is already waiting, or what ${owner} already answered: follow the saved answers below. Each bot may have only ${DECISION_CAP_PER_BOT} questions waiting per workspace; past that, decide by default (the safe path: no spending, sending, deploying, deleting or signing in for ${owner}) and log it.`,
+    'If raising a decision comes back with `asked: false`, the person was NOT asked: do what its `instruction` says, write the one line, and do not raise it again.',
+  ]
+}
 
 export const DECISION_BRIEFING_RULES = [
   'Keep the whole briefing under about 200 words. It must stand on its own: the person reads it on the card or in chat with nothing else open.',
@@ -18,6 +34,7 @@ export const DECISION_BRIEFING_RULES = [
   '- question: the decision as ONE question.',
   '- options: 2-4. Each has a short label, 1-3 pros, 1-3 cons, and next = what happens right after if it is chosen.',
   '- recommended: the option key (A, B, C, D) you recommend, and recommended_why in one sentence.',
+  '- secret_request (optional): if this decision needs a credential (API key, token, cookie, login), pass `{name, label?, instructions, scope?, kind?}` with plain-language steps on where to find it. The decision then renders an inline masked form right there.',
   'A request with no question or fewer than two options is refused. Do not also ask in prose: the card renders the briefing, a Q&A thread for questions, and the Approve/Deny buttons.',
 ]
 
@@ -34,6 +51,7 @@ export function stopForOwnerRules(owner: string, how: 'disposition' | 'api'): st
     ? 'record `needs_review` WITH a `decision` object (the briefing)'
     : 'raise a decision with the briefing (POST /api/decisions, or `raise_decision` in chat)'
   return [
+    ...decisionRaiseRules(owner),
     `**Stopping for ${owner}.** Whenever you stop because ${owner} has to choose something (approve a send, spend, merge or deploy; pick between approaches; unblock you), you MUST ${raise}: where things stand, what is being decided, 2-4 options with pros and cons, and your recommendation. Never stop for ${owner} with a plain note.`,
     `**An FYI is not an ask.** If there is nothing for ${owner} to decide (what you did, things to keep an eye on, checks for later), do not ask: put it in your report and finish as \`complete\`. It goes to the activity feed, not to Needs you.`,
     `**A chore is not an ask (obj 902197).** Never stop for ${owner} to update a branch, wait for or re-run checks, resolve a conflict, open a PR or press Merge: do it yourself, or file a follow-up card, and report. A decision is only for ${HUMAN_ONLY_ASKS.join('; ')}.`,
@@ -54,11 +72,20 @@ export const DECISION_EXAMPLE = JSON.stringify({
 })
 
 function feedback(workspace: string | null, owner: string): string[] {
+  let lines: string[] = []
   try {
-    return briefingFeedbackLines(getDb(), workspace, owner)
+    lines = briefingFeedbackLines(getDb(), workspace, owner)
   } catch {
-    return []
+    lines = []
   }
+  // obj 902656: the workspace's saved answers ("apply this to similar ones").
+  try {
+    const saved = decisionRulesPromptLines(getDb(), workspace)
+    if (saved.length) lines = [...lines, ...saved]
+  } catch {
+    /* no saved answers */
+  }
+  return lines
 }
 
 /** The worker-prompt block: how to raise a decision from a card session. */
@@ -84,7 +111,7 @@ export function buildDecisionRequestBlock(p: { objectiveId: number; workspace: s
 
 /** One-paragraph version for bot system prompts / tool descriptions. */
 export function decisionBriefingSummary(): string {
-  return 'Raise a decision with raise_decision: context (2-3 sentences), ONE question, 2-4 options each with pros, cons and next, plus recommended + recommended_why. Under about 200 words. Never ask for a decision in prose only. Clicking an option never runs a deploy or merge: those run only when the person types the word in this chat, so a deploy / merge option says so in its next ("You type deploy in this chat and I run it."); one that promises "I deploy" is refused.'
+  return `Ask the person only about: ${ASKABLE_KINDS_TEXT}. Anything else: pick the sensible default, say in one line what you went with and why, and keep going; never ask what is already waiting or was already answered (follow the saved answers), and only ${DECISION_CAP_PER_BOT} of your questions may wait per workspace. A raise_decision result with asked: false means the person was NOT asked: follow its note. ` + 'Raise a decision with raise_decision: context (2-3 sentences), ONE question, 2-4 options each with pros, cons and next, plus recommended + recommended_why (and optional secret_request: {name, label?, instructions} when a credential is needed, so an inline masked form appears right on the decision). Under about 200 words. Never ask for a decision in prose only. Clicking an option never runs a deploy or merge: those run only when the person types the word in this chat, so a deploy / merge option says so in its next ("You type deploy in this chat and I run it."); one that promises "I deploy" is refused.'
 }
 
 export function decisionFeedbackForPrompt(workspace: string | null, owner: string): string[] {

@@ -26,6 +26,7 @@ Index of every top-level file and folder under `docs/`.
 | [ops/](ops/) | Operational runbooks (workspace merges and inventories) |
 | [oss/](oss/) | Open-source release manifest and public-mirror notes |
 | [oss-audit/](oss-audit/) | Private OSS publish audits and CodeQL triage logs |
+| [plans/](plans/) | Private plan docs for proposed features (plan only, nothing built) |
 | [pr-health/](pr-health/) | PR triage and branch-health records |
 | [product/](product/) | User-facing Operation Kit product documentation ([product/README.md](product/README.md)) |
 | [proposals/](proposals/) | Design proposals (native secrets store) |
@@ -43,6 +44,7 @@ Index of every top-level file and folder under `docs/`.
 | [canary-harness-ENABLEMENT.md](canary-harness-ENABLEMENT.md) | Anti-signal canary harness enablement guide |
 | [CLOUDFLARE-API-ACCESS.md](CLOUDFLARE-API-ACCESS.md) | Cloudflare Access and API authentication troubleshooting |
 | [command-center-prd.md](command-center-prd.md) | Original Command Center product requirements document |
+| [CONNECT-CLAUDE-AND-CHATGPT.md](CONNECT-CLAUDE-AND-CHATGPT.md) | Adding Operation Kit as a custom connector in Claude or ChatGPT (sign-in, no key) |
 | [CONNECT-YOUR-AGENT.md](CONNECT-YOUR-AGENT.md) | Connecting external AI agents and MCP clients to Operation Kit |
 | [custom-domain.md](custom-domain.md) | Custom domain and DNS setup |
 | [DEMO-RUNBOOK.md](DEMO-RUNBOOK.md) | 45-minute end-to-end Operation Kit demo runbook |
@@ -53,6 +55,7 @@ Index of every top-level file and folder under `docs/`.
 | [MIGRATION-card-browser-lockdown.md](MIGRATION-card-browser-lockdown.md) | Migrating to the sandboxed, origin-restricted card browser |
 | [OSS-SYNC.md](OSS-SYNC.md) | Private-to-public gated one-way OSS sync architecture |
 | [OSS-SYNC-ENABLE.md](OSS-SYNC-ENABLE.md) | Operator enablement and rollback runbook for OSS sync |
+| [oss-sync.md](oss-sync.md) | Plain-words guide: how a private merge reaches the public repo, the public-tree CodeQL check, the sync watcher |
 | [outcome-verification-ENABLEMENT.md](outcome-verification-ENABLEMENT.md) | Outcome verification enablement and rollback guide |
 | [per-user-google-workspace.md](per-user-google-workspace.md) | Per-user Google Workspace OAuth connection setup |
 | [PLANNING-AND-OBJECTIVE-TYPES.md](PLANNING-AND-OBJECTIVE-TYPES.md) | Planning step and objective type classification design |

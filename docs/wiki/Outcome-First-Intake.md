@@ -24,6 +24,14 @@ work gets done is the bot's and the worker's job.
    lists what is missing before you can approve (a card with no done-when or no criterion).
 4. Press **Approve and start**. Nothing is filed before that. **Discard** files nothing.
 
+You can also **Reply** to a waiting panel in words instead of editing it line by line
+("drop part 1 and add a criterion about mobile"). Press **Reply** on the panel, type (or
+dictate) what to change and press **Send reply**. The agent changes that same panel in place
+and it is marked **Revised after your reply** with one line on what changed; no second panel
+appears. Edits you made by hand in the fields are kept unless your reply asked to change them.
+A reply is never an approval: nothing is filed until you press **Approve and start**. A panel
+that was approved or discarded has no Reply.
+
 If an open card already looks like the same work, the panel says which one and the button
 becomes **File anyway and start**.
 
@@ -110,3 +118,26 @@ The proposal shape and its checks live once in `app/shared/outcome-intake.ts`
 - Not self-grading: criteria are locked at approval; the AI reviewer (PR cards) or the person
   (review column) grades them.
 - Not a parallel board: the cards are ordinary chat-filed cards, owned by the proposing bot.
+
+## Reply to a proposal (obj 902671)
+
+- The reply is an ordinary chat message to the same bot in the same lane, sent with
+  `proposal_reply: {id, proposal?}` on `POST /api/agent-chat/agents/:slug/messages` (signed-in
+  browser only). The route checks the proposal is this lane's own and still pending
+  (`proposalForLane`), saves the person's unsaved hand edits as its current content
+  (`saveReplyDraft`) and tags the message `meta.proposal_reply_id`.
+- The turn that delivers it shows the model the proposal id and its current content
+  (`proposalReplyContext`); later history carries one short label only.
+- The bot edits it with the chat tool `revise_proposed_outcome {proposal_id, change_summary, …}`
+  (offered wherever `propose_outcome` is). It replaces the SAME `outcome_proposals` row; a field
+  left out keeps its value. Additive nullable columns: `revised_at`, `revision_count`,
+  `revision_note`. The chat gets one tool line (`meta.outcome_proposal_revised_id`), which makes
+  the existing panel reload; it never renders a second panel.
+- Refused with a reason: an approved or discarded proposal, a proposal another bot made, one
+  made in another chat lane or for another person, a wake (no person to approve), a revision
+  that leaves a card with no done-when or criterion, and one that changes nothing.
+- Nothing is filed by a reply or a revision. Approve is unchanged and still the only path that
+  files and starts cards.
+- Tests: `app/server/src/routes/agent-chat-proposal-reply.test.ts`,
+  `app/client/src/components/agent-chat/OutcomeProposal.reply.test.tsx`. Evidence:
+  `tests/smoke/proposal-reply-902671/`.

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest'
 import { TRIAGE_MAX_BATCH, type TriageBatchRequest, type TriageBatchResponse } from '@operationkit/shared'
-import { chunkIds, mergeBatchResults, previewTriage, pruneSelection, runTriage, toggleSelection } from './triage'
+import { chunkIds, mergeBatchResults, previewTriage, pruneSelection, runTriage, toggleSelection, TRIAGE_VERB } from './triage'
 
 // obj 900869 — Needs You bulk triage, pure client logic.
 
@@ -117,5 +117,14 @@ describe('previewTriage (dry run, obj 901519)', () => {
   it('refuses an answer that is not a preview (a server that ran the action instead)', async () => {
     const post = vi.fn(async () => ({ batch_id: 9, action: 'dismiss', requested: 1, ok: 1, skipped: 0, failed: 0, items: [] }) as never)
     await expect(previewTriage(post, { action: 'dismiss', objective_ids: [1] })).rejects.toThrow(/did not return a preview/)
+  })
+})
+
+describe('TRIAGE_VERB (obj 902607, client issue #9)', () => {
+  it('the action that closes cards as done says Mark done, never Approve', () => {
+    expect(TRIAGE_VERB.approve.label).toBe('Mark done')
+    expect(TRIAGE_VERB.approve.past).toBe('marked done')
+    expect(TRIAGE_VERB.approve.effect).toMatch(/to Done/)
+    expect(JSON.stringify(TRIAGE_VERB.approve)).not.toMatch(/approv/i)
   })
 })

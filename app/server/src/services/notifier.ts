@@ -1,8 +1,8 @@
-import fs from 'fs'
 import { getDb } from '../db/index.js'
 import { broadcast } from '../ws/index.js'
 import type { Alert, AlertSeverity } from '@operationkit/shared'
 import { emailConfigured, sendMail } from './mailer/index.js'
+import { resolveTelegramCreds, scrubSecret, type TelegramSource } from './telegram-config.js'
 
 export type Severity = AlertSeverity
 
@@ -69,8 +69,12 @@ export const NOTIFICATION_TYPES: readonly NotificationType[] = [
   { key: 'preview-health-watchdog:recovered', defaultOn: false, reason: 'A recovery now clears the "preview tier is DOWN" item instead of adding a second one.' },
   // Loops (obj 902224, docs/design/LOOPS.md §11). Raised by the loop sweep (services/loops/sweep.ts).
   { key: 'loops:review', defaultOn: true, reason: 'A loop was marked complete and only a person can close it or send it back. One per loop per review round.' },
-  { key: 'loops:stuck', defaultOn: false, reason: 'Per loop. The Loops feed shows it as Stuck and its owner bot is woken. An install can turn it on.' },
-  { key: 'loops:handoff', defaultOn: false, reason: 'Shown on the loop timeline; the new owner bot is woken. Nothing for a person to do.' },
+  // obj 902818: a stuck loop or a handoff was previously muted here entirely (no
+  // AlertBell row at all) — the Loops feed and owner-bot wake were the only
+  // signal, so an install that never opens the Feed never learns a loop stalled.
+  // Default ON, deduplicated exactly as before (stuckAlertKey / loops:handoff:<loop>:<event>).
+  { key: 'loops:stuck', defaultOn: true, reason: 'A loop stalled and its owner bot is being woken to unstick it. One per stuck period; cleared on unstuck.' },
+  { key: 'loops:handoff', defaultOn: true, reason: 'A loop was handed to a different owner bot after stalling. One per handoff event.' },
 ]
 
 const TYPE_BY_KEY = new Map(NOTIFICATION_TYPES.map(t => [t.key, t]))
@@ -284,40 +288,25 @@ export function _resetDedupForTests(): void {
 }
 
 // ── Telegram escalation ──────────────────────────────────────────────────────
-// Investigation finding (2026-06-12): there is no "hermes" service or container
-// on this host. The Telegram bridge is the `example-assistant` container — a grammY
-// bot using long-polling with NO exposed ports and NO localhost HTTP API, so
-// there is no POST-able localhost send path. Its credentials, however, live at
-// /home/operator/projects/example-assistant/.env (the projects dir is mounted into this
-// container), and the Telegram Bot API is directly callable with native fetch.
-// So the working send path is: read TELEGRAM_BOT_TOKEN + TELEGRAM_USER_ID from
-// that file and POST to api.telegram.org/bot<token>/sendMessage. If the file is
-// missing or the send fails, callers degrade gracefully — the needs-human
-// warning event in the DB/SessionViewer is the fallback surface.
-const TELEGRAM_ENV_PATH = '/home/operator/projects/example-assistant/.env'
+// Phone alerts go straight to the Telegram Bot API with native fetch. Where the
+// login comes from is decided in ONE place, services/telegram-config.ts (obj
+// 902604): env / Settings → Secrets, then OK_TELEGRAM_ENV_FILE, then the legacy
+// assistant .env only if it exists. With no login, callers degrade gracefully —
+// the needs-human warning event in the DB/SessionViewer is the fallback surface.
+// The token never reaches a log line: every message is scrubbed of it.
 
-function readTelegramCreds(): { token: string; chatId: string } | null {
-  try {
-    const content = fs.readFileSync(TELEGRAM_ENV_PATH, 'utf-8')
-    const get = (key: string): string | null => {
-      const m = content.match(new RegExp(`^${key}=(.+)$`, 'm'))
-      if (!m) return null
-      return m[1].trim().replace(/^["']|["']$/g, '') || null
-    }
-    const token = get('TELEGRAM_BOT_TOKEN')
-    const chatId = get('TELEGRAM_USER_ID')
-    if (!token || !chatId) return null
-    return { token, chatId }
-  } catch {
-    return null
-  }
+export interface TelegramSendResult {
+  ok: boolean
+  source: TelegramSource | null
+  /** Plain-words reason when not ok. Never contains the token. */
+  error?: string
 }
 
-export async function sendTelegram(text: string): Promise<boolean> {
-  const creds = readTelegramCreds()
+export async function sendTelegramDetailed(text: string): Promise<TelegramSendResult> {
+  const creds = resolveTelegramCreds()
   if (!creds) {
-    console.warn('[notifier] Telegram creds unavailable (example-assistant .env unreadable) — send skipped')
-    return false
+    console.warn('[notifier] Telegram not configured (Settings → Notifications) — send skipped')
+    return { ok: false, source: null, error: 'Telegram is not set up.' }
   }
   try {
     const res = await fetch(`https://api.telegram.org/bot${creds.token}/sendMessage`, {
@@ -327,13 +316,18 @@ export async function sendTelegram(text: string): Promise<boolean> {
       signal: AbortSignal.timeout(10000),
     })
     if (!res.ok) {
-      const body = await res.text().catch(() => '')
-      console.warn(`[notifier] Telegram send failed: ${res.status} ${body.slice(0, 200)}`)
-      return false
+      const body = scrubSecret((await res.text().catch(() => '')).slice(0, 200), creds.token)
+      console.warn(`[notifier] Telegram send failed: ${res.status} ${body}`)
+      return { ok: false, source: creds.source, error: `Telegram answered ${res.status}${body ? `: ${body}` : ''}` }
     }
-    return true
+    return { ok: true, source: creds.source }
   } catch (err) {
-    console.warn('[notifier] Telegram send error:', err instanceof Error ? err.message : err)
-    return false
+    const msg = scrubSecret(err instanceof Error ? err.message : String(err), creds.token)
+    console.warn('[notifier] Telegram send error:', msg)
+    return { ok: false, source: creds.source, error: msg }
   }
+}
+
+export async function sendTelegram(text: string): Promise<boolean> {
+  return (await sendTelegramDetailed(text)).ok
 }

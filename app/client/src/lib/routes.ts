@@ -41,6 +41,28 @@ export const FEED_LOOP_PARAM = 'loop'
 export function feedLoopRoute(id: number): string {
   return `${FEED_ROUTE}?${FEED_LOOP_PARAM}=${id}`
 }
+/**
+ * The Feed's filters, `/feed?bot=<slug>&asked=me|<user id>` (obj 902675): in the
+ * URL, so "Back to Feed" on a loop's page returns to the list as it was filtered.
+ */
+export const FEED_BOT_PARAM = 'bot'
+export const FEED_ASKED_PARAM = 'asked'
+/**
+ * Where a loop page's "Back to Feed" goes: the Feed, with the filters it had when
+ * the loop was opened from it (`feedSearch`, kept in the link's history state).
+ * Only the two filter params are carried over; anything else is dropped.
+ */
+export function feedBackRoute(feedSearch?: unknown): string {
+  if (typeof feedSearch !== 'string') return FEED_ROUTE
+  const from = new URLSearchParams(feedSearch)
+  const keep = new URLSearchParams()
+  for (const key of [FEED_BOT_PARAM, FEED_ASKED_PARAM]) {
+    const value = from.get(key)
+    if (value) keep.set(key, value)
+  }
+  const q = keep.toString()
+  return q ? `${FEED_ROUTE}?${q}` : FEED_ROUTE
+}
 /** The Needs you decision stack (obj 901084). */
 export const NEEDS_YOU_ROUTE = '/needs-you'
 /**

@@ -42,10 +42,34 @@ export interface DnsHelp {
   check: { domain: string; spf: string | null; dmarc: string | null; error: string | null } | null
 }
 
-export type SetupStepId = 'branding' | 'email' | 'models'
+export type SetupStepId = 'branding' | 'email' | 'models' | 'tools'
+
+/** obj 902599: one built-in bot's tools on the Setup → Tools health check. */
+export interface BotToolsHealth {
+  slug: string
+  name: string
+  web_fetch: boolean
+  web_search: boolean
+  /** The sandboxed browser tool (screenshots), obj 902618. */
+  card_browser: boolean
+  /** null = not expected on this bot. */
+  setup: boolean | null
+  connectors: string[]
+  overridden: boolean
+  /** What "Turn on" adds (none needs a key). */
+  missing: string[]
+}
+
+export interface ToolsHealth {
+  bots: BotToolsHealth[]
+  web_search: { available: boolean; backends: string[]; keys: string[] }
+  done: boolean
+}
+
 export interface SetupStatus {
   steps: Array<{ id: SetupStepId; title: string; done: boolean; configured?: boolean }>
   complete: boolean
+  tools?: ToolsHealth | null
 }
 
 /** Outcome the users API returns for an invite / temp-password email. */
@@ -62,6 +86,8 @@ export const emailApi = {
     api.get<DnsHelp>(`/admin/email/dns?provider=${encodeURIComponent(provider)}&domain=${encodeURIComponent(domain)}`),
   setupStatus: () => api.get<SetupStatus>('/admin/setup-status'),
   ackBranding: (done: boolean) => api.post<SetupStatus>('/admin/setup/branding', { done }),
+  /** obj 902599: Setup → Tools "Turn on" for one built-in bot. */
+  enableBotTools: (slug: string) => api.post<SetupStatus>('/admin/setup/tools/enable', { slug }),
 }
 
 /** The "have your coding agent set up email" prompt (Email panel + checklist). */

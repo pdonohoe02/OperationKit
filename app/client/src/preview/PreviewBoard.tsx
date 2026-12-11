@@ -10,6 +10,8 @@ import {
   type Workspace,
 } from '@operationkit/shared'
 import { useObjectives } from '../hooks/useObjectives'
+import { subscribeServerMessages } from '../hooks/useWebSocket'
+import { NEEDS_YOU_CHANGED_EVENT } from '../components/decisions/DecisionQA'
 import { useSlashSearch } from '../hooks/useSlashSearch'
 import { useIsBoardMobile } from '../hooks/useMediaQuery'
 import { useAuth } from '../context/AuthContext'
@@ -217,6 +219,19 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
     if (!loading && !loadError && !doneLoaded && !doneLoading) loadMoreDone()
   }, [loading, loadError, doneLoaded, doneLoading, loadMoreDone])
 
+  // L-27 A5: keep Board's orange Needs you lane in sync when open decisions change.
+  useEffect(() => {
+    const onDecision = () => { void reload() }
+    window.addEventListener(NEEDS_YOU_CHANGED_EVENT, onDecision)
+    const off = subscribeServerMessages(msg => {
+      if ((msg as { type?: string }).type === 'decisions_changed') void reload()
+    })
+    return () => {
+      window.removeEventListener(NEEDS_YOU_CHANGED_EVENT, onDecision)
+      off()
+    }
+  }, [reload])
+
   const { childrenByParent, topLevel } = useMemo(() => {
     const live = groupObjectives(scopeObjectives(objectives, workspaces))
     const done = groupObjectives(scopeObjectives(doneObjectives, workspaces))
@@ -400,7 +415,7 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
                 variant="ghost"
                 onClick={() => setTriageMode(true)}
                 data-testid="triage-toggle"
-                title="Select cards that wait on you to approve, reassign or dismiss them in a batch"
+                title="Select cards that wait on you to mark done, reassign or dismiss them in a batch"
                 leftIcon={<ListChecks className="h-3.5 w-3.5" aria-hidden="true" />}
                 className="-my-1 ml-auto text-secondary"
               >
@@ -473,7 +488,7 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
   }
 
   return (
-    <div className="flex min-h-0 flex-1 flex-col">
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {/* ── One-line board header (obj 900666) ─────────────────────────────
           Project ▾ and Owner ▾ on the left, Search / Archive / New on the
           right — everything on one line, then the board. The organization is
@@ -483,14 +498,22 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
           rows (filters, then actions), so the top bar + this header took ~140px
           before the first card. The filters now scroll sideways in their own
           strip (its right edge fades, so it reads as scrollable); the actions
-          stay pinned on the right. */}
+          stay pinned on the right.
+          obj 902678: that strip now holds up to `lg`, and the two counts wait for
+          `md`: at 669px (an unfolded foldable held upright) the row was wider
+          than the page and New was cut off at the right edge. */}
+      {/* obj 902749: container-queried header (.board-header-box in index.css) so
+          labels, counts and filter-strip overflow respond to the BOARD PANE width
+          rather than the window width (sidebar open or safe-area insets active on
+          unfolded foldables and landscape phones never clip "+ New"). */}
+      <div className="board-header-box shrink-0">
       <div
         data-testid="board-header"
         className="flex flex-nowrap items-center gap-2 border-b border-line px-3 py-2 sm:px-4"
       >
         <div
           data-testid="board-filters"
-          className="-my-1 flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-1 pr-4 [mask-image:linear-gradient(to_right,#000_calc(100%-24px),transparent)] [scrollbar-width:none] sm:flex-none sm:overflow-visible sm:pr-0 sm:[mask-image:none] [&::-webkit-scrollbar]:hidden"
+          className="board-header-filters -my-1 flex min-w-0 flex-1 items-center gap-2 overflow-x-auto py-1 pr-4 [mask-image:linear-gradient(to_right,#000_calc(100%-24px),transparent)] [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
         >
         <ProjectFilterBar
           projects={projects}
@@ -522,7 +545,7 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
           {grouped.needs.length > 0 && (
             <span
               data-testid="board-needs-you-count"
-              className="hidden items-center gap-1 whitespace-nowrap text-caption text-secondary sm:inline-flex"
+              className="board-header-count items-center gap-1 whitespace-nowrap text-caption text-secondary"
             >
               <span className="font-mono font-semibold text-sig-needs-text">{grouped.needs.length}</span>
               need you
@@ -531,14 +554,14 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
           {grouped.ready.length > 0 && (
             <span
               data-testid="board-ready-count"
-              className="hidden items-center gap-1 whitespace-nowrap text-caption text-secondary sm:inline-flex"
+              className="board-header-count items-center gap-1 whitespace-nowrap text-caption text-secondary"
             >
               <span className="font-mono font-semibold text-sig-review-text">{grouped.ready.length}</span>
               to review
             </span>
           )}
           <span
-            className="hidden items-center gap-1.5 whitespace-nowrap text-xs text-fg-3 lg:inline-flex"
+            className="board-header-conn items-center gap-1.5 whitespace-nowrap text-xs text-fg-3"
             title={connectionState === 'connected' ? 'Live updates on' : 'Live updates paused'}
           >
             <span
@@ -564,11 +587,11 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
             size="sm"
             onClick={() => setSearchOpen(true)}
             aria-label="Search cards"
-            title={`Search cards — every stage, including done. Press /. (To go to a page, use Jump to ${commandPaletteShortcut()} in the top bar.)`}
+            title={`Search cards — every stage, including done. Press /. (To go to a page, use Search ${commandPaletteShortcut()} in the sidebar.)`}
             leftIcon={<Search className="h-4 w-4" />}
           >
-            <span className="hidden md:inline">Search cards</span>
-            <kbd className="hidden font-mono text-xs text-fg-3 md:inline">/</kbd>
+            <span className="board-header-label">Search cards</span>
+            <kbd className="board-header-label font-mono text-xs text-fg-3">/</kbd>
           </Button>
           <Button
             size="sm"
@@ -577,7 +600,7 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
             title="Full done / retired library"
             leftIcon={<Archive className="h-4 w-4" />}
           >
-            <span className="hidden md:inline">Archive</span>
+            <span className="board-header-label">Archive</span>
           </Button>
           {orgRecords.length > 0 && (
             <Button
@@ -588,7 +611,7 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
               data-testid="board-new-workflow"
               leftIcon={<Workflow className="h-4 w-4" />}
             >
-              <span className="hidden md:inline">Workflow</span>
+              <span className="board-header-label">Workflow</span>
             </Button>
           )}
           <Button
@@ -600,6 +623,7 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
             New
           </Button>
         </div>
+      </div>
       </div>
       {error && !loadError && (
         <div className="border-b border-line px-4 py-1.5 text-xs text-[color:var(--ok-alarm)]">{error}</div>
@@ -653,7 +677,7 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
       )}
       {isMobile ? (
         // Phone (Figma 38:395): one lane at a time under a tab row.
-        <div className="flex min-h-0 flex-1 flex-col">
+        <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <Tabs
             label="Board lanes"
             items={columns.map(l => ({ key: l, label: LANE_META[l].short, count: grouped[l].length }))}
@@ -667,7 +691,7 @@ export function PreviewBoard({ workspaces }: PreviewBoardProps) {
           </Tabs>
         </div>
       ) : (
-        <ColumnScroller className="flex min-h-0 flex-1 gap-3 overflow-x-auto p-3 sm:p-4">
+        <ColumnScroller className="relative flex min-h-0 min-w-0 flex-1 gap-3 overflow-x-auto overscroll-x-contain p-3 sm:p-4">
           {columns.map(lane => renderLane(lane, false))}
         </ColumnScroller>
       )}

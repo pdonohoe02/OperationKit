@@ -50,6 +50,7 @@ import { devMerge, prNumberOf, type DevActor, type DevMergeCard } from '../dev-o
 import { devOpsGate, devOpsWakeMergeGate } from '../dev-ops/switch.js'
 import { listRepoGrants } from '../dev-ops/repo-grant.js'
 import { devRefreshPrCi, devRepoMerge } from '../dev-ops/repo-merge.js'
+import { loopViewerForBot, visibleLoop } from '../loops/access.js'
 import { botMayUseWorkspace } from './bot-workspaces.js'
 import { getBoardCard } from './board-read-tools.js'
 import { ToolUseError, type ToolContext, type ToolOutcome, type ToolSpec } from './tool-types.js'
@@ -87,9 +88,9 @@ const SPECS: ToolSpec[] = [
     'Close a card without the admin sign-off prompt: done when its PR is merged on GitHub (e.g. the owner merged it by hand), or done / cancelled for one of your own cards. Never a Strategy or a reserved PR.',
     { id: ID, status: { type: 'string', enum: ['done', 'cancelled'] }, note: NOTE }, ['id', 'status']),
   fn('dev_deploy',
-    'Deploy the newest commit of the code source this server pulls from (main of the origin of its code folder, which can be a synced copy that lags the repo where pull requests merge) to this live server with the standard update flow (update.sh: backup first, then verify.sh and a public health check; automatic rollback to the backup if either fails). The app restarts, so chat drops briefly. Only when the person asks to deploy. ' +
-    'The result says what is live before the deploy and whether there is anything new to deploy (`expect_change`). Starting a deploy is not a finished deploy: call dev_deploy_status afterwards.',
-    { note: NOTE }),
+    'Deploy the newest commit of the code source this server pulls from (main of the origin of its code folder, which can be a synced copy that lags the repo where pull requests merge) to this live server via the host deploy watcher (ok-loop-deploy, which runs update.sh on the host: backup first, then verify.sh and a public health check; automatic rollback to the backup if either fails). The app restarts, so chat drops briefly. Only when the person asks to deploy. ' +
+    'The result says what is live before the deploy and whether there is anything new to deploy (`expect_change`). Starting a deploy is not a finished deploy: once it settles (deployed / unchanged / rolled back / failed) the outcome is posted back here on its own, and on `loop_id` if you gave one — you do not have to poll with dev_deploy_status, though you may.',
+    { note: NOTE, loop_id: { type: 'integer', description: 'Optional: a loop (L-<id>) you own or help on, to post the settled outcome to as well as this chat.' } }),
   fn('dev_deploy_status',
     'Read-only. The real end state, in one call: how the latest deploys ended (each says whether the commit changed; "deploy ran, nothing changed" when it did not — unchanged = nothing new at the code source so NO new code went live), the live commit this server runs (same as GET /api/health), ' +
     'the head of the repo the server updates from (public main), the head of private main, and the open sync pull request between them. `end_state.summary` is the state in plain words (deployed / merged, not deployed). ' +
@@ -183,6 +184,22 @@ function actorOf(ctx: ToolContext): DevActor {
 
 const str = (v: unknown, max = 500) => (typeof v === 'string' ? v.trim().slice(0, max) : '')
 
+/**
+ * obj 902811: an optional `loop_id` arg on `dev_deploy` — a loop this bot and
+ * person may see, so the settled outcome can be posted there too. Omitted =
+ * no loop. Given but not visible = refused (rather than silently dropped), so
+ * a typo does not quietly lose the notification.
+ */
+function resolveDeployLoopId(ctx: ToolContext, raw: unknown): number | null {
+  if (raw == null || raw === '') return null
+  const id = Number(raw)
+  if (!Number.isSafeInteger(id) || id <= 0) throw new ToolUseError('loop_id must be a loop number (L-<id>).')
+  const viewer = loopViewerForBot(getDb(), { userId: ctx.userId, slug: ctx.agent.slug })
+  const loop = viewer ? visibleLoop(getDb(), viewer, id) : null
+  if (!loop) throw new ToolUseError(`Loop L-${id} not found.`)
+  return id
+}
+
 /** Load a card the person (narrowed to the bot's workspaces) can see, in a workspace the bot may use. */
 function visibleCard(ctx: ToolContext, id: number): DevMergeCard & Objective {
   getBoardCard(ctx, id) // throws "not on a board you can see"
@@ -219,7 +236,7 @@ export async function runDevOpsTool(ctx: ToolContext, fnName: string, args: Reco
       const what = fnName === 'dev_merge_repo_pr' ? 'merge' : 'refresh CI on'
       return { result: r, summary: r.ok ? r.message : `Did not ${what} ${r.repo ?? String(args.repo)}#${r.pr_number ?? String(args.number)}: ${r.message}`, ...(r.objective_id ? { objective_id: r.objective_id } : {}) }
     }
-    return await runAllowed(fnName, args, actor, cardCall, ctx.workspace ?? null)
+    return await runAllowed(fnName, args, actor, cardCall, ctx.workspace ?? null, ctx)
   } catch (err) {
     // A bad argument (no id, unknown status / action) is a refusal too: audit it once.
     if (!(err as { devOpsAudited?: boolean }).devOpsAudited) {
@@ -236,10 +253,11 @@ async function runAllowed(
   actor: DevActor,
   cardCall: (action: string, id: number) => DevMergeCard & Objective,
   workspace: string | null,
+  ctx: ToolContext,
 ): Promise<ToolOutcome> {
-  const endState = async (): Promise<EndState | null> => {
+  const endState = async (opts?: { allowHostRunner?: boolean }): Promise<EndState | null> => {
     try {
-      return await readEndState({ workspace, userId: actor.userId, botSlug: actor.botSlug })
+      return await readEndState({ workspace, userId: actor.userId, botSlug: actor.botSlug }, opts)
     } catch {
       return null
     }
@@ -263,8 +281,13 @@ async function runAllowed(
     }
     case 'dev_deploy': {
       // What is live now, read BEFORE the deploy, so the result can say whether there is anything to ship.
-      const before = await endState()
-      const r = await startDevDeploy(actor, str(args.note))
+      // Never spawn the privileged host runner here (obj 902740): use the watcher heartbeat only.
+      const before = await endState({ allowHostRunner: false })
+      // obj 902811: where to post the settled outcome back to — this chat thread
+      // (if a side thread) and, when given, a loop the bot/person may post to.
+      const loopId = resolveDeployLoopId(ctx, args.loop_id)
+      const threadId = ctx.lane && ctx.lane.kind === 'thread' ? ctx.lane.id : null
+      const r = await startDevDeploy(actor, str(args.note), Date.now, { origin: { workspace, loopId, threadId } })
       const nothingNew = before?.live_matches_public_main === true
       const expect_change = before?.live_matches_public_main == null ? null : !nothingNew
       const heads = !r.ok ? '' : nothingNew
@@ -274,12 +297,12 @@ async function runAllowed(
         ...r, message: `${r.message}${heads}`, expect_change,
         before: before ? { live_commit: before.live_commit, public_main: before.public_main, private_main: before.private_main, sync_pr: before.sync_pr, summary: before.summary } : null,
       }
-      return {
-        result,
-        summary: r.ok
-          ? `Deploy #${r.deploy_id} started (update.sh with backup, verify, health, auto-rollback)${nothingNew ? '; expected to change nothing: the live commit is already the head of the repo the server updates from' : ''}`
-          : `Did not deploy: ${r.message}`,
-      }
+      const summary = !r.ok
+        ? `Did not deploy: ${r.message}`
+        : r.code === 'started'
+          ? `Deploy #${r.deploy_id} ${r.picked_up ? 'picked up by the host deploy watcher' : 'queued for the host deploy watcher'} (update.sh with backup, verify, health, auto-rollback)${nothingNew ? '; expected to change nothing: the live commit is already the head of the repo the server updates from' : ''}`
+          : `Deploy #${r.deploy_id}: ${r.deploy?.outcome ?? r.message}`
+      return { result, summary }
     }
     case 'dev_deploy_status': {
       const rows = deployStatus(3)

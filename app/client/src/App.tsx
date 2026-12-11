@@ -29,6 +29,8 @@ const Toaster = lazy(() => import('./components/ui/Toaster').then(m => ({ defaul
 // importantly the heavy BlockNote editor pulled in by DocsPage — no longer
 // weighs down the initial bundle that blocks first paint.
 const PreviewComponents = lazy(() => import('./preview/PreviewComponents').then(m => ({ default: m.PreviewComponents })))
+// obj 900912: MCP OAuth consent screen (the authorization_endpoint). Full-page, no app chrome.
+const OAuthConsentPage = lazy(() => import('./components/oauth/OAuthConsentPage').then(m => ({ default: m.OAuthConsentPage })))
 const SystemPage = lazy(() => import('./components/SystemPage').then(m => ({ default: m.SystemPage })))
 const AgentChatPage = lazy(() => import('./components/agent-chat/AgentChatPage').then(m => ({ default: m.AgentChatPage })))
 const DocsPage = lazy(() => import('./components/DocsPage').then(m => ({ default: m.DocsPage })))
@@ -44,6 +46,8 @@ const SetupPage = lazy(() => import('./components/setup/SetupPage').then(m => ({
 const SettingsBranding = lazy(() => import('./components/settings/SettingsBranding').then(m => ({ default: m.SettingsBranding })))
 const SettingsEmail = lazy(() => import('./components/settings/SettingsEmail').then(m => ({ default: m.SettingsEmail })))
 const SettingsKnowledgeSearch = lazy(() => import('./components/settings/SettingsKnowledgeSearch').then(m => ({ default: m.SettingsKnowledgeSearch })))
+const SettingsNotifications = lazy(() => import('./components/settings/SettingsNotifications').then(m => ({ default: m.SettingsNotifications })))
+const SettingsBrowser = lazy(() => import('./components/settings/SettingsBrowser').then(m => ({ default: m.SettingsBrowser })))
 const SettingsFullAuto = lazy(() => import('./components/settings/SettingsFullAuto').then(m => ({ default: m.SettingsFullAuto })))
 const SettingsPhoneApp = lazy(() => import('./components/settings/SettingsPhoneApp').then(m => ({ default: m.SettingsPhoneApp })))
 const AccountSettings = lazy(() => import('./components/AccountSettings').then(m => ({ default: m.AccountSettings })))
@@ -189,6 +193,13 @@ function AppContent() {
     return <ChangePasswordPage />
   }
 
+  // obj 900912: a hosted agent (Claude.ai, ChatGPT) sent the person here to
+  // approve an MCP connection. A signed-out person saw the login card above at
+  // this same URL, so the request survives sign-in. No board chrome: one decision.
+  if (pathname === '/oauth/authorize') {
+    return <Suspense fallback={<AppShellSkeleton />}><OAuthConsentPage /></Suspense>
+  }
+
   const isBoardPath = pathname === '/' || workspaceFromPath(pathname) !== null
     || /^\/o\/\d+\/?$/.test(pathname)
     || pathname === '/archive'
@@ -240,7 +251,7 @@ function AppContent() {
           <Route path="/docs" element={<Navigate to="/knowledge" replace />} />
           <Route path="/granola" element={<Navigate to="/" replace />} />
           <Route path="/jobs" element={<JobsBoard workspace={workspace} />} />
-          <Route path={NEEDS_YOU_ROUTE} element={<NeedsYouPage />} />
+          <Route path={NEEDS_YOU_ROUTE} element={<NeedsYouPage workspace={workspace} />} />
           <Route path={FEED_ROUTE} element={<FeedPage workspace={workspace} />} />
           {/* One loop's page (obj 902223); the feed above links to it. */}
           <Route path="/loops/:id" element={<LoopPage />} />
@@ -259,6 +270,8 @@ function AppContent() {
             <Route path="workspaces" element={<SettingsOrg />} />
             <Route path="branding" element={<SettingsBranding />} />
             <Route path="email" element={<SettingsEmail />} />
+            <Route path="notifications" element={<SettingsNotifications />} />
+            <Route path="browser" element={<SettingsBrowser />} />
             <Route path="knowledge-search" element={<SettingsKnowledgeSearch />} />
             <Route path="full-auto" element={<SettingsFullAuto />} />
             <Route path="phone-app" element={<SettingsPhoneApp />} />

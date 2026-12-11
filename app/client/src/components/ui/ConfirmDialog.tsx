@@ -119,7 +119,7 @@ export function ConfirmDialog({
       }}
     >
       <AlertDialogBackdrop className="cc-backdrop-in fixed inset-0 z-50 bg-scrim" />
-      <AlertDialogContent className={`cc-pop-in fixed inset-0 z-50 m-auto h-fit w-[calc(100%-2rem)] outline-none ${CONFIRM_PANEL}`}>
+      <AlertDialogContent className={`cc-pop-in fixed top-[env(safe-area-inset-top)] bottom-[env(safe-area-inset-bottom)] left-[env(safe-area-inset-left)] right-[env(safe-area-inset-right)] z-50 m-auto h-fit max-h-[calc(100dvh-2rem-env(safe-area-inset-top)-env(safe-area-inset-bottom))] w-[calc(100%-2rem-env(safe-area-inset-left)-env(safe-area-inset-right))] overflow-y-auto outline-none ${CONFIRM_PANEL}`}>
         <AlertDialogTitle className={CONFIRM_TITLE}>{title}</AlertDialogTitle>
         {message && <AlertDialogDescription className={CONFIRM_MESSAGE}>{message}</AlertDialogDescription>}
         <div className={CONFIRM_ACTIONS}>

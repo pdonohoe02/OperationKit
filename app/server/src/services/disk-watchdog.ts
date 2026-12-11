@@ -13,6 +13,7 @@ import { execFile } from 'child_process'
 import { insertAlert } from './notifier.js'
 import { broadcast } from '../ws/index.js'
 import { kickWorktreeSweep } from './worktree-reaper.js'
+import { readDiskUsageHint } from '../lib/host-disk-usage.js'
 import {
   diskAction,
   freePct,
@@ -103,7 +104,9 @@ function tick(): void {
   if (!disk) return
 
   const availGiB = (disk.availBytes / (1024 * 1024 * 1024)).toFixed(1)
-  const summary = `${disk.usedPct}% used, ${availGiB} GiB free`
+  // obj 902829: say what is using the space (the host's report) once it matters.
+  const hint = action === 'ok' && !low ? '' : readDiskUsageHint()
+  const summary = `${disk.usedPct}% used, ${availGiB} GiB free${hint ? `. ${hint.replace(/\.$/, '')}` : ''}`
 
   // Low-free alert (obj 718070): independent of the used-% ladder below, which
   // keeps its own alerts. Own dedup bucket so it pages at most once per 3h.

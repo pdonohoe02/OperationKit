@@ -7,7 +7,8 @@ import { expect, type Page } from '@playwright/test'
 import { test, login, shot, watch, expectClean, BOT } from './helpers'
 
 const input = (page: Page) => page.locator('#agent-chat-input')
-const userBubbles = (page: Page, text: string) => page.getByText(text, { exact: true })
+const userBubbles = (page: Page, text: string) =>
+  page.getByText(text, { exact: true }).and(page.locator(':not([data-testid="thread-activity-quote"])'))
 
 test('bots page lists the seeded bot and filters by name', async ({ page }, info) => {
   await login(page, info)

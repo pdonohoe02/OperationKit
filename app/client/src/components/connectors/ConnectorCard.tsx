@@ -29,6 +29,21 @@ function accessSummary(a: ConnectorAccess): string {
   return `Used by ${agents} in ${ws}${delegated}`
 }
 
+/**
+ * Bots the saved rule does not reach (obj 902823), so "all agents" is never
+ * shown without the bots it leaves out. Null when the rule means what it says.
+ */
+export function accessExceptionText(c: Pick<ConnectorSummary, 'name' | 'access_exceptions'>): string | null {
+  const ex = c.access_exceptions ?? []
+  const names = (reason: string) => ex.filter(e => e.reason === reason).map(e => e.name).join(', ')
+  const offList = names('bot_scope')
+  const unnamed = names('no_grant')
+  const parts: string[] = []
+  if (offList) parts.push(`Not ${offList}: ${c.name} is not on the agent's own connector list, so this rule cannot give it.`)
+  if (unnamed) parts.push(`Not ${unnamed} until picked by name: "All agents" does not cover ${c.name} for them.`)
+  return parts.length ? parts.join(' ') : null
+}
+
 export interface ConnectorActions {
   /** Resolves true when the server accepted it (or sent the browser off to sign in). */
   connect: (id: string, fields?: Record<string, string>) => Promise<boolean>
@@ -101,6 +116,13 @@ export function ConnectorCard({
           {connected ? (
             <div className="space-y-4">
               {c.status.error && <Alert tone="alarm" title={c.status.error} />}
+              {/* obj 902591: connected, but the grant lacks something agents need
+                  (e.g. Google Forms). One button re-runs the connector's sign-in. */}
+              {c.status.reconnect && !c.status.error && (
+                <Alert tone="amber" title={c.status.reconnect.label} data-testid={`connector-${c.id}-reconnect`}>
+                  {c.status.reconnect.reason}
+                </Alert>
+              )}
               <dl className="grid grid-cols-1 gap-x-6 gap-y-3 sm:grid-cols-2">
                 <div>
                   <dt className="text-xs uppercase tracking-eyebrow text-fg-3">Connected as</dt>
@@ -122,6 +144,16 @@ export function ConnectorCard({
                 </div>
               </dl>
               <div className="flex flex-wrap gap-2">
+                {c.status.reconnect && c.connect.kind === 'oauth' && c.available && (
+                  <Button
+                    variant="primary"
+                    loading={busy === 'connect'}
+                    disabled={busy !== null}
+                    onClick={() => run('connect', () => actions.connect(c.id))}
+                  >
+                    {c.status.reconnect.label}
+                  </Button>
+                )}
                 {c.can_check && (
                   <Button
                     loading={busy === 'check'}
@@ -213,6 +245,11 @@ export function ConnectorCard({
             <span>
               <span className="block text-sm font-medium text-fg-0">Who can use it</span>
               <span className="block text-xs text-fg-3">{accessSummary(c.access)}</span>
+              {accessExceptionText(c) && (
+                <span className="mt-0.5 block text-xs text-warning" data-testid={`connector-access-exceptions-${c.id}`}>
+                  {accessExceptionText(c)}
+                </span>
+              )}
             </span>
             <ChevronDown aria-hidden="true" className={`h-4 w-4 shrink-0 text-fg-3 transition-transform duration-fast ease-out ${showAccess ? 'rotate-180' : ''}`} />
           </button>

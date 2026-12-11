@@ -178,6 +178,23 @@ describe('PreviewBoard — header need-you count vs Needs You column (obj 900669
     }
   })
 
+  // obj 902702: board-columns must be a positioned containing block (`relative`)
+  // with `min-w-0` and `overscroll-x-contain`, wrapped by an `overflow-x-clip`
+  // parent so absolute `sr-only` card labels never escape into <main> and make
+  // the app shell horizontally scrollable on iPhone Duo / mobile widths.
+  it('board-columns contains absolute descendants and clips sideways overflow (obj 902702)', async () => {
+    mockObjectives = [card(1, 'queue'), card(2, 'working', 'cc-2-1')]
+    flushSync(() => root.render(<PreviewBoard workspaces={['example' as Workspace]} />))
+    await flush()
+    const cols = container.querySelector('[data-testid="board-columns"]') as HTMLElement
+    expect(cols).not.toBeNull()
+    expect(cols.className).toMatch(/\brelative\b/)
+    expect(cols.className).toMatch(/\bmin-w-0\b/)
+    expect(cols.className).toMatch(/\boverscroll-x-contain\b/)
+    expect(cols.parentElement?.className).toMatch(/\boverflow-x-clip\b/)
+    expect(cols.parentElement?.className).toMatch(/\bmin-w-0\b/)
+  })
+
   it('the five Calm lanes, in order, with their names', async () => {
     mockObjectives = [card(1, 'queue')]
     flushSync(() => root.render(<PreviewBoard workspaces={['example' as Workspace]} />))

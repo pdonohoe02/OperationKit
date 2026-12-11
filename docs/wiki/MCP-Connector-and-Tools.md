@@ -52,6 +52,8 @@ If the agent reports zero tools from the connector, the most common cause is the
 
 **Never share one key across two agents or paste a key into an agent's instruction text** — each key already carries its own workspace scope, and a leaked key is a workspace-wide read exposure until it's revoked.
 
+**Hosted agents (Claude.ai, ChatGPT)** cannot send a custom header. Give them only the URL: they connect over OAuth and you approve the workspaces and permissions on a consent screen. It is off by default; an admin turns it on in Settings → API & MCP → Connected apps. See [MCP OAuth](./MCP-OAuth).
+
 ## What this is not
 
 - **Not a copy.** Every call hits the live server over HTTPS at request time — no sync job, no cache, no staleness window beyond normal request latency.

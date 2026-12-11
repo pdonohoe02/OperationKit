@@ -182,3 +182,47 @@ export interface SecretAccessLogEntry {
   key: string
   at: string
 }
+
+// ── Agent env access + secrets broker (obj 902603) ──────────────────────────
+// ONE spelling of where an admin fixes these, used by the worker prompt, the
+// broker's 401 body and the Settings → Secrets page, so the words an agent
+// gives a person always match a real section and button.
+
+/** The Settings → Secrets section that edits the enforce-mode env allow list. */
+export const AGENT_ENV_ACCESS_LOCATION = 'Settings → Secrets → Shared → Agent env access'
+/** The button in that section that adds one allow-list entry. */
+export const AGENT_ENV_ACCESS_ADD_BUTTON = 'Allow'
+/** Where the secrets broker switch (`settings.session_secret_access`) lives. */
+export const SECRETS_BROKER_LOCATION = 'Settings → Secrets → Shared → Agent env access → Secrets broker'
+/** The button that turns the secrets broker on. */
+export const SECRETS_BROKER_ON_BUTTON = 'Turn on secrets broker'
+/** Same anchor id the page gives the section (deep link: `/settings/secrets?view=shared#agent-env-access`). */
+export const AGENT_ENV_ACCESS_ANCHOR = 'agent-env-access'
+
+/** GET /api/secrets/env-policy (global admin). Names and counts only, never a value. */
+export interface EnvPolicyAllowlistEntry {
+  id: number
+  subjectType: 'agent' | 'skill'
+  subject: string
+  key: string
+  createdBy: number | null
+  createdAt: string
+}
+export interface EnvPolicyUsageRow {
+  agent: string
+  key: string
+  sessions: number
+  uses: number
+  lastSeenAt: string
+  withheldSessions: number
+}
+export interface EnvPolicyResponse {
+  mode: 'migration' | 'enforce'
+  allowlist: EnvPolicyAllowlistEntry[]
+  report: { mode: 'migration' | 'enforce'; sinceDays: number; rows: EnvPolicyUsageRow[]; suggestions: Record<string, string[]> }
+}
+
+/** GET/PUT /api/secrets/session-broker — the `session_secret_access` switch. */
+export interface SessionBrokerStatus {
+  enabled: boolean
+}

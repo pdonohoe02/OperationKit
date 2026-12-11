@@ -21,7 +21,13 @@ import { checkHumanTerminalReactivation } from '../services/objective-audit.js'
 import { broadcast } from '../ws/index.js'
 import { mapObjective, requireOwnership } from '../services/objectives-helpers.js'
 import { listObjectiveThreadSessionIds, resolveFollowUpSessionId } from '../services/objective-sessions.js'
+import { getSessionEndReason, listSessionEndReasons } from '../services/session-end-reason.js'
 import { isLockedStatus, runMachineStatusUpdate } from '../lib/status-lock.js'
+
+/** obj 902606: a card waiting to start. A plain message to it is stored, not delivered (POST /:id/message). */
+export function isWaitingStatus(status: string): boolean {
+  return status === 'queue' || status === 'planning'
+}
 
 /** The one-line refusal for a message to a finished card (obj 901059). */
 export function doneCardMessageError(id: number, status: string): string {
@@ -29,6 +35,7 @@ export function doneCardMessageError(id: number, status: string): string {
   return `Card #${id} is ${word}, so your message was not sent and nothing changed. Reopen the card first if you want it to act on this.`
 }
 import { diskAction, diskBlockReason, readHostDisk } from '../lib/host-disk.js'
+import { readDiskUsageHint } from '../lib/host-disk-usage.js'
 import { noteStartReason } from '../services/session-start-reasons.js'
 import { beginIdempotent } from '../lib/idempotency.js'
 import {
@@ -59,6 +66,28 @@ const DEFAULT_OUTPUT_LIMIT = 200
 // entire array. Larger ranges page via successive ?from&to requests.
 const MAX_OUTPUT_SLICE = 500
 
+/** obj 902605 — the runs of a card's thread for the Run picker / agent API. */
+export function listCardRuns(
+  db: ReturnType<typeof getDb>,
+  objective: Objective,
+): { session_id: string; started_at: string | null; current: boolean; end_reason: string | null; end_sentence: string | null }[] {
+  const ids = listObjectiveThreadSessionIds(db, objective)
+  const ends = new Map(listSessionEndReasons(db, objective.id).map(e => [e.session_id, e]))
+  const started = new Map<string, string | null>()
+  try {
+    for (const r of db.prepare('SELECT session_id, started_at FROM session_intel WHERE objective_id = ?').all(objective.id) as { session_id: string; started_at: string | null }[]) {
+      started.set(r.session_id, r.started_at)
+    }
+  } catch { /* no intel table */ }
+  return ids.map(id => ({
+    session_id: id,
+    started_at: started.get(id) ?? null,
+    current: id === objective.session_id,
+    end_reason: ends.get(id)?.reason ?? null,
+    end_sentence: ends.get(id)?.sentence ?? null,
+  }))
+}
+
 export function registerObjectiveOutputRoutes(router: Router): void {
 // GET /api/objectives/:id/output?after=N
 // When `after` is provided, returns only messages with index > N (incremental).
@@ -68,6 +97,25 @@ export function registerObjectiveOutputRoutes(router: Router): void {
 // ?view=timeline returns the collapsed segment list (memoized); pass
 // ?known=<count> to get a tiny {unchanged:true} body when nothing new arrived.
 // ?from&to returns a raw slice (span-capped at MAX_OUTPUT_SLICE).
+// GET /api/objectives/:id/sessions (obj 902605)
+// The runs of this card's thread, oldest first, each with when it started and,
+// when it stopped early, its end reason. The session viewer's Run picker and the
+// agent API (get_output with session_id) read one run with /output?session_id=.
+router.get('/:id/sessions', (req: AuthRequest, res) => {
+  const db = getDb()
+  const objective = db.prepare('SELECT * FROM objectives WHERE id = ?').get(req.params.id) as Objective | undefined
+  if (!objective) {
+    res.status(404).json({ error: 'Objective not found' })
+    return
+  }
+  const ownershipError = requireOwnership(req, objective)
+  if (ownershipError) {
+    res.status(403).json({ error: ownershipError })
+    return
+  }
+  res.json({ objective_id: objective.id, sessions: listCardRuns(db, objective) })
+})
+
 router.get('/:id/output', (req: AuthRequest, res) => {
   const db = getDb()
   const objective = db.prepare('SELECT * FROM objectives WHERE id = ?').get(req.params.id) as Objective | undefined
@@ -101,7 +149,19 @@ router.get('/:id/output', (req: AuthRequest, res) => {
   // (obj 712524). The rule and the ordering live in one place now:
   // services/objective-sessions.ts, shared verbatim with /:id/stream so the
   // two `total`s can never disagree.
-  const orderedIds = listObjectiveThreadSessionIds(db, objective)
+  let orderedIds = listObjectiveThreadSessionIds(db, objective)
+
+  // obj 902605 — ?session_id=<id> reads ONE run of this card (an earlier run's
+  // log stays readable after a Rework). Only a session that belongs to this
+  // card's thread; anything else is a 404, never another card's transcript.
+  const pickedSession = typeof req.query.session_id === 'string' ? req.query.session_id.trim() : ''
+  if (pickedSession) {
+    if (!orderedIds.includes(pickedSession)) {
+      res.status(404).json({ error: 'No such session on this card', sessions: orderedIds })
+      return
+    }
+    orderedIds = [pickedSession]
+  }
 
   if (orderedIds.length === 0) {
     res.json({ messages: [], total: 0, status: objective.status })
@@ -185,10 +245,14 @@ router.get('/:id/output', (req: AuthRequest, res) => {
     if (recentResult?.text && /hit your limit|rate.?limit|usage limit/i.test(recentResult.text)) return false
     return true
   })()
+  // obj 902605 — say WHICH way it ended when the poller recorded it.
+  const recordedEnd = needsEndIndicator ? getSessionEndReason(db, targetId) : null
   const endMsg: SessionMessage | null = needsEndIndicator ? {
     type: 'system',
-    text: 'Session ended unexpectedly — no completion message was received. The process may have crashed, been killed (OOM), or hit the budget limit.',
-    timestamp: new Date().toISOString(),
+    text: recordedEnd
+      ? `Session ended early. ${recordedEnd.sentence}`
+      : 'Session ended unexpectedly — no completion message was received. The process may have crashed, been killed (OOM), or hit the budget limit.',
+    timestamp: recordedEnd?.created_at ?? new Date().toISOString(),
   } : null
 
   const totalWithEnd = allMessages.length + (endMsg ? 1 : 0)
@@ -477,7 +541,7 @@ router.post('/:id/message', async (req: AuthRequest, res) => {
   // hangs the event loop and the composer looks dead (2026-08-25).
   const disk = readHostDisk()
   if (disk && diskAction(disk) === 'block') {
-    res.status(507).json({ error: diskBlockReason(disk) })
+    res.status(507).json({ error: diskBlockReason(disk, readDiskUsageHint()) })
     return
   }
   const chatGuard = checkHumanTerminalReactivation(db, objective, 'public-message-chat-flip')
@@ -492,6 +556,50 @@ router.post('/:id/message', async (req: AuthRequest, res) => {
   // workspace store, send/store only [REDACTED:NAME], flag it to rotate later.
   if (isVerifiedOwner(sender) && readFlag(getDb, SESSION_SECRET_ACCESS_FLAG)) {
     fullMessage = captureOwnerPastedSecrets(objective, fullMessage, { id: req.user!.id, username: req.user!.username }).text
+  }
+
+  // obj 902606 (client issue #13) — a card WAITING in queue or planning is not
+  // started by a plain message. Card #38 was woken by "please wait", read it,
+  // did nothing and moved to review ($0.29). The message is stored as a note
+  // (followup_queue) and handed to the next real start's prompt
+  // (services/start-handoff.ts). `wake: true` keeps the old behaviour (start
+  // now with this message). Running and review cards are unchanged.
+  const wake = (req.body as { wake?: unknown } | undefined)?.wake === true
+  if (isWaitingStatus(objective.status) && !wake) {
+    try {
+      enqueueFollowUp(db, objective.id, existingSessionId, fullMessage, sender)
+      noteDelegatedApproval(existingSessionId)
+      // A card that already has a thread shows the bubble there now.
+      const prior = transcriptPathFor(existingSessionId, getSessionJsonlPath(existingSessionId) || undefined)
+      if (fs.existsSync(prior)) recordFollowUpInJsonl(existingSessionId, fullMessage, undefined, sender, { queued: true })
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException)?.code
+      console.error('[objectives] message → note write failed for %s:', req.params.id, err)
+      res.status(code === 'ENOSPC' ? 507 : 500).json({ error: code === 'ENOSPC' ? 'Disk is full — message not sent. Cleanup is running; retry in a minute.' : 'Failed to record message' })
+      return
+    }
+    try {
+      db.prepare(
+        `INSERT INTO activity_log (project, workspace, objective_id, session_id, event_type, title, detail, metadata)
+         VALUES (?, ?, ?, NULL, 'progress', 'message_stored', ?, ?)`,
+      ).run(
+        objective.project || 'unknown',
+        objective.workspace,
+        objective.id,
+        `Message stored for the next start (card is ${objective.status}; not woken).`,
+        JSON.stringify({ kind: 'message_stored_for_next_start', from: sender?.label ?? null }),
+      )
+    } catch { /* non-fatal */ }
+    const pending = listPendingFollowUps(db, objective.id).length
+    const current = mapObjective(db.prepare('SELECT * FROM objectives WHERE id = ?').get(req.params.id) as Objective)
+    res.json({
+      ...current,
+      delivery: 'stored_for_next_start',
+      woken: false,
+      pending_notes: pending,
+      note: `Card #${objective.id} is ${objective.status}: the message was stored and will be in the worker's prompt when the card next starts. It was NOT started. Send again with wake: true to start it now.`,
+    })
+    return
   }
 
   // obj 900412 — the worker is alive and mid-turn: do NOT restart it. Every
@@ -535,7 +643,7 @@ router.post('/:id/message', async (req: AuthRequest, res) => {
       }
       console.log(`[followup-queue] objective ${objective.id}: worker ${existingSessionId} is mid-turn — message queued, run left alone`)
       const current = mapObjective(db.prepare('SELECT * FROM objectives WHERE id = ?').get(req.params.id) as Objective)
-      res.json({ ...current, followup_queued: true })
+      res.json({ ...current, followup_queued: true, delivery: 'queued_for_running_worker', woken: false })
       return
     }
   }
@@ -581,7 +689,7 @@ router.post('/:id/message', async (req: AuthRequest, res) => {
     db.prepare('SELECT * FROM objectives WHERE id = ?').get(req.params.id) as Objective
   )
   broadcast({ type: 'objective_updated', payload: updated })
-  res.json(updated)
+  res.json({ ...updated, delivery: 'started', woken: true })
 
   // Defer the spawn so it runs after the response is flushed. A throw here can no
   // longer reach the client, so on failure we revert the objective to its prior

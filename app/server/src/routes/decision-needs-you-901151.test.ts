@@ -326,11 +326,13 @@ describe('3. Approve on a finished bot card is delivered to the bot, not a dead 
     expect(sendFollowUp).not.toHaveBeenCalled()
     // Gone from the stack.
     expect(queueIds()).not.toContain(raised.decision.id)
-    // In the bot's chat, for the person who decided.
+    // In the bot's chat, for the person who decided: short one-line note, no full echo (obj 902785).
     const chat = getDb().prepare("SELECT user_id, agent_slug, content, meta FROM agent_chat_messages WHERE meta LIKE '%decision_delivered%' ORDER BY id DESC").get() as { user_id: number; agent_slug: string; content: string }
     expect(chat).toMatchObject({ user_id: 1, agent_slug: BOT })
-    expect(chat.content).toContain(`Decision #${raised.decision.id}: Should we send the 40-lead batch today?`)
-    expect(chat.content).toContain('Answer: option A — Send today.')
+    expect(chat.content).toBe(`Decision #${raised.decision.id} answered: Send today (card #${id})`)
+    expect(chat.content).not.toContain('\n')
+    expect(chat.content).not.toContain('Should we send the 40-lead batch today?')
+    expect(chat.content).not.toContain('Do this next:')
 
     // The NEXT RUN OF THE SAME ROUTINE (the bot's next wake) gets it in its prompt, once.
     const next = wake({ routine_id: routineOf(id) })

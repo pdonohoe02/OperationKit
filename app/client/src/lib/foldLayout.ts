@@ -1,5 +1,5 @@
 import { useMediaQuery } from '../hooks/useMediaQuery'
-import { DRILL_IN_QUERY, FOLD_TWO_PANE_QUERY, SHORT_PHONE_QUERY } from './foldLayout.queries'
+import { DRILL_IN_QUERY, FOLD_TWO_PANE_QUERY, LIST_SPLIT_QUERY, SHORT_PHONE_QUERY } from './foldLayout.queries'
 
 /* Phone and foldable layouts (obj 902317, Calm redesign 9/9; Figma page 21,
    "Wireframes mobile + Duo").
@@ -25,7 +25,7 @@ import { DRILL_IN_QUERY, FOLD_TWO_PANE_QUERY, SHORT_PHONE_QUERY } from './foldLa
    make (render the decision inline vs in a Modal). Screens are never forked:
    one component, these breakpoints. */
 
-export { DRILL_IN_QUERY, FOLD_TWO_PANE_QUERY, SHORT_PHONE_QUERY }
+export { DRILL_IN_QUERY, FOLD_TWO_PANE_QUERY, LIST_SPLIT_QUERY, SHORT_PHONE_QUERY }
 
 /* Drill-in (obj 902375). Operator, 2026-12-05, on his phone, Surface Duo and an
    iPad: with the left sidebar (obj 902359), a list beside its detail was three
@@ -38,6 +38,19 @@ export { DRILL_IN_QUERY, FOLD_TWO_PANE_QUERY, SHORT_PHONE_QUERY }
 /** True below 1280px: list pages show the list OR the open item, never both. */
 export function useDrillIn(): boolean {
   return useMediaQuery(DRILL_IN_QUERY)
+}
+
+/* The Agents page splits wider than the other drill-in pages (obj 902575). Operator,
+   2026-12-07, on an unfolded iPhone Duo and landscape: the open chat should sit
+   beside the agent list, as on a desktop. From 840px in landscape (or 1280px in
+   any orientation) the bot list (300px) and the chat share the window; the
+   Work / side-thread panels still open OVER the chat below 1280px (useDrillIn),
+   so it never becomes three columns. Needs you, the Feed and Agent setup keep
+   the 1280px drill-in. */
+
+/** True when the Agents list and the open chat sit side by side. */
+export function useListSplit(): boolean {
+  return useMediaQuery(LIST_SPLIT_QUERY)
 }
 
 /** True while the window is a foldable opened flat (two panes). */

@@ -129,7 +129,7 @@ export function AlertBell({
         sideOffset={6}
         collisionPadding={8}
         data-testid="notifications-panel"
-        className="z-50 m-0 flex max-h-[75vh] w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-lg border border-line bg-surface-1 p-0 text-fg-1 shadow-float outline-none cc-pop-in sm:w-96"
+        className="z-50 m-0 flex max-h-[75dvh] w-[calc(100vw-1rem)] flex-col overflow-hidden rounded-lg border border-line bg-surface-1 p-0 text-fg-1 shadow-float outline-none cc-pop-in sm:w-96"
       >
         <div className="flex items-center justify-between gap-2 border-b border-line px-3 py-2">
           <div className="flex items-baseline gap-2">

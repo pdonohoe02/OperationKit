@@ -27,6 +27,7 @@ import { isApiKey, userFromApiKey } from '../lib/api-keys.js'
 import { resolveAgentKey, touchAgentKey, type AgentKeyPrincipal } from '../lib/agent-keys.js'
 import { logObjectiveAudit, type AuditEventType } from '../services/objective-audit.js'
 import { extractToken, type AuthRequest } from './auth.js'
+import { isMcpForward, isOAuthAccessToken, oauthAudienceAllows, resolveOAuthAccessToken } from '../lib/mcp-oauth.js'
 import { defaultWorkspaceSlug } from '../services/workspaces.js'
 
 export type ScopeRule =
@@ -129,7 +130,12 @@ export function requiredScope(method: string, path: string, body: unknown): Scop
       if (m === 'POST' && /^\/decisions\/\d+\/resolve$/.test(rest)) {
         return { kind: 'scope', scope: 'board:decide' }
       }
-      // PUT edit, /message, /stop, /interrupt, uploads, decisions, corrections …
+      // obj 902606: a message to a queued/planning card is only STORED unless
+      // `wake: true`, which starts the card — a start, so it needs board:start.
+      if (m === 'POST' && rest === '/message' && (body as { wake?: unknown } | undefined)?.wake === true) {
+        return { kind: 'scope', scope: 'board:write', also: 'board:start' }
+      }
+      // PUT edit, /message, /stop (incl. requeue), /interrupt, uploads, decisions, corrections …
       return { kind: 'scope', scope: 'board:write' }
     }
     return { kind: 'off_surface' }
@@ -458,7 +464,7 @@ function attachAudit(
       eventType: auditEventFor(m, rest, isCreate),
       fromStatus: existing && rest === '/status' ? existing.status : null,
       toStatus: rest === '/status' && typeof body?.status === 'string' ? body.status : null,
-      actor: `agent_key:${key.id}:${key.label}`,
+      actor: key.oauthGrantId ? `oauth_grant:${key.oauthGrantId}:${key.label}` : `agent_key:${key.id}:${key.label}`,
       pathway: `agent_api ${m} ${p}`,
       titleSnapshot: existing?.title ?? created?.title ?? null,
       workspace: existing?.workspace ?? created?.workspace ?? null,
@@ -471,21 +477,41 @@ export function agentKeyGuard(req: AuthRequest, res: Response, next: NextFunctio
   // so an admin's agent key must be stopped here too. Requests without a
   // cc_live_ bearer (static assets, browsers) fall straight through below.
   const token = extractToken(req)
-  if (!token || !isApiKey(token)) return next()
-  // Legacy per-user key: full access, unchanged.
-  if (userFromApiKey(token)) return next()
+  let key: AgentKeyPrincipal
+  if (token && isOAuthAccessToken(token)) {
+    // OAuth 2.1 access token (obj 900912): the same principal shape as a named
+    // key, so everything below — scope map, workspace allowlist, audit — is
+    // shared. An invalid, expired or wrong-audience token falls through and
+    // requireAuth answers the 401 (with the MCP challenge on /api/mcp).
+    const oauth = resolveOAuthAccessToken(token)
+    if (oauth.status === 'disabled') {
+      // MCP OAuth is switched off (the default): refuse here too, so a route
+      // that skips requireAuth cannot run with one. /api/mcp falls through so
+      // its own requireAuth answers with main's exact challenge + JSON-RPC body.
+      if (oauthAudienceAllows(req) && !isMcpForward(req)) return next()
+      res.status(401).json({ error: 'Invalid or expired token' })
+      return
+    }
+    if (oauth.status !== 'ok' || !oauthAudienceAllows(req)) return next()
+    key = oauth.key
+    req.user = oauth.user
+  } else {
+    if (!token || !isApiKey(token)) return next()
+    // Legacy per-user key: full access, unchanged.
+    if (userFromApiKey(token)) return next()
 
-  const resolved = resolveAgentKey(token)
-  if (resolved.status === 'unknown') return next() // requireAuth answers 401
-  if (resolved.status === 'revoked') {
-    res.status(401).json({ error: 'API key revoked' })
-    return
+    const resolved = resolveAgentKey(token)
+    if (resolved.status === 'unknown') return next() // requireAuth answers 401
+    if (resolved.status === 'revoked') {
+      res.status(401).json({ error: 'API key revoked' })
+      return
+    }
+    key = resolved.key
+    req.user = resolved.user
+    touchAgentKey(key.id)
   }
-  const key = resolved.key
-  req.user = resolved.user
   req.agentKey = key
   req.authVia = 'agent_api_key'
-  touchAgentKey(key.id)
 
   const rule = requiredScope(req.method, req.path, req.body)
   if (rule.kind === 'public' || rule.kind === 'identity') return next()

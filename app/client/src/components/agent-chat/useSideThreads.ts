@@ -130,6 +130,34 @@ export function useSideThreads({
     }
   }
 
+  /**
+   * obj 902802: open a reply thread from just its parent message id (the
+   * message may not be loaded — e.g. rehydrating `?reply=<id>` after a reload
+   * or a browser Back/forward). The server's answer supplies the parent.
+   */
+  const openReplyThreadByParentId = async (parentId: number) => {
+    setSendError(null)
+    onCloseAuxiliaryPanels()
+    if (view !== 'chat' || threadSel !== null) panel(null, { replace: true })
+    try {
+      const r = await api.post<ReplyThreadOpenResponse>(`${base}/messages/${parentId}/thread`, {})
+      setReplyThread({ threadId: r.thread.id, parent: r.parent })
+    } catch (e) {
+      setReplyThread(null)
+      setSendError(actionErrorMessage(e, 'Could not open the thread'))
+    }
+  }
+
+  /**
+   * obj 902646: open a thread from its recent-activity row. The parent may be
+   * older than the messages on screen, so when it is not loaded the server's
+   * answer supplies it.
+   */
+  const openReplyThreadById = async (parentId: number, threadId: number, loaded?: ChatMessage) => {
+    if (loaded) return openReplyThread(loaded, { thread_id: threadId, reply_count: 0, last_reply_at: null })
+    return openReplyThreadByParentId(parentId)
+  }
+
   return {
     threads,
     loadThreads,
@@ -142,5 +170,7 @@ export function useSideThreads({
     closeSideThread,
     clearSideThread,
     openReplyThread,
+    openReplyThreadById,
+    openReplyThreadByParentId,
   }
 }

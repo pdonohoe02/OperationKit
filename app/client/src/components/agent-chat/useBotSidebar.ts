@@ -108,25 +108,28 @@ export function useBotSidebar() {
     [take, refresh],
   )
 
-  const patchLocal = useCallback((slug: string, patch: Partial<SidebarState['bots'][string]>) => {
-    setState(s => (s && s.bots[slug] ? { ...s, bots: { ...s.bots, [slug]: { ...s.bots[slug], ...patch } } } : s))
-  }, [])
-
   const markRead = useCallback(
-    async (slug: string) => {
+    async (slug: string, opts: { all?: boolean } = {}) => {
       // Opening a bot clears its dot at once; the server answer confirms it.
-      patchLocal(slug, { unread: false, unread_count: 0, marked_unread: false })
-      if (reading.current.has(slug)) return
+      // obj 902646: replies waiting in reply threads stay unread until the thread
+      // is opened, or until "Mark as read" (`all`) reads them too.
+      setState(s => {
+        const b = s?.bots[slug]
+        if (!s || !b) return s
+        const left = opts.all ? 0 : b.thread_unread_count ?? 0
+        return { ...s, bots: { ...s.bots, [slug]: { ...b, unread: left > 0, unread_count: left, thread_unread_count: left, marked_unread: false } } }
+      })
+      if (reading.current.has(slug) && !opts.all) return
       reading.current.add(slug)
       try {
-        take(await api.post<unknown>(`${bot(slug)}/read`))
+        take(await api.post<unknown>(`${bot(slug)}/read`, opts.all ? { all: true } : undefined))
       } catch {
         /* the next poll shows the truth */
       } finally {
         reading.current.delete(slug)
       }
     },
-    [patchLocal, take],
+    [take],
   )
   autoRead.current = slug => void markRead(slug)
 

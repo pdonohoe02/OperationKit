@@ -4,8 +4,9 @@ import { act } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import { render, cleanup } from '../../test/render'
 import { ToolLine } from './ChatItems'
-import { decisionPointerText, loopStartedOf, pointerSubject } from './ChatPointers'
-import type { ChatMessage } from './types'
+import { MessageRow } from './MessageRow'
+import { decisionPointerText, isDecisionAnsweredNote, loopStartedOf, pointerSubject } from './ChatPointers'
+import type { ChatAgentInfo, ChatMessage } from './types'
 
 /* obj 902315 (Figma 35:300): decisions are not answered in the chat (Operator,
    comment 1) and a loop the bot started is one quiet system line. */
@@ -71,5 +72,55 @@ describe('ToolLine in the chat thread', () => {
     expect(line.textContent).toMatch(/^Loop started · Pricing page refresh · \w{3} \d{1,2}:\d{2}/)
     expect(line.querySelector('[data-role="system"]')).toBeTruthy()
     expect(line.querySelector('a')!.getAttribute('href')).toBe('/loops/12')
+  })
+})
+
+describe('DecisionAnsweredLine (obj 902785)', () => {
+  const agent = {
+    slug: 'example-cto', name: 'Example CTO', description: '', avatar: 'CT', colour: 'blue',
+    tools: [], knowledge_folders: [], example_prompts: [], how_to_use: '',
+    model: null, provider: null, version: null, author: null, source: 'file', schedules: [],
+  } as unknown as ChatAgentInfo
+  const noop = async () => {}
+  const msg = (p: Partial<ChatMessage>): ChatMessage => ({
+    id: 10, role: 'assistant', content: '', provider: null, model: null, tool_name: null, meta: null,
+    created_at: '2026-12-10 15:45:00', ...p,
+  } as ChatMessage)
+
+  it('renders a short one-line decision_delivered or decision_chat_action row as a quiet system line', async () => {
+    const delivered = msg({
+      content: 'Decision #451 answered: Merge PR 1588 (card #902100)',
+      meta: { kind: 'decision_delivered', decision_id: 451, objective_id: 902100 },
+    })
+    expect(isDecisionAnsweredNote(delivered)).toBe(true)
+    const { container } = await render(
+      <MemoryRouter><MessageRow m={delivered} agent={agent} onSend={noop} onDiscard={noop} onSave={noop} /></MemoryRouter>,
+    )
+    const line = container.querySelector('[data-testid="decision-answered-line"]')!
+    expect(line).toBeTruthy()
+    expect(line.getAttribute('data-kind')).toBe('decision_delivered')
+    expect(line.querySelector('[data-role="system"]')).toBeTruthy()
+    expect(line.textContent).toContain('Decision #451 answered: Merge PR 1588 (card #902100)')
+    expect(container.querySelector('[data-testid="bot-message-name"]')).toBeNull()
+    expect(container.querySelector('[data-testid="answered-by"]')).toBeNull()
+
+    const chatAction = msg({
+      content: 'You chose Merge (A: Merge PR 1588) on decision #451, card #902100. Type merge here to run it. Nothing has run yet: a merge only runs from a message you type in this chat, not from the decision button.',
+      meta: { kind: 'decision_chat_action', action: 'merge', decision_id: 451, objective_id: 902100 },
+    })
+    expect(isDecisionAnsweredNote(chatAction)).toBe(true)
+  })
+
+  it('leaves legacy multi-line decision echo messages rendered as regular assistant bubbles', async () => {
+    const legacy = msg({
+      content: 'Your answer on card #902100 reached me.\n\nDecision #451: Merge PR 1588?\nAnswer: option A — Merge PR 1588.\nDo this next: Merge it.',
+      meta: { kind: 'decision_delivered', decision_id: 451, objective_id: 902100 },
+    })
+    expect(isDecisionAnsweredNote(legacy)).toBe(false)
+    const { container } = await render(
+      <MemoryRouter><MessageRow m={legacy} agent={agent} onSend={noop} onDiscard={noop} onSave={noop} /></MemoryRouter>,
+    )
+    expect(container.querySelector('[data-testid="decision-answered-line"]')).toBeNull()
+    expect(container.querySelector('[data-testid="bot-message-name"]')?.textContent).toBe('Example CTO')
   })
 })

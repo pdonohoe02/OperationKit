@@ -4,10 +4,13 @@ import { BOT_NEEDS_YOU_KIND, NEEDS_YOU_LABELS, isNeedsYouReason, type NeedsYouRe
 import { CheckCircle2 } from 'lucide-react'
 import { api, ApiError } from '../../lib/api'
 import { DecisionPointer } from './ChatPointers'
-import { Button, cn } from '../ui'
+import { Button, Tooltip, cn } from '../ui'
 import { AgentAvatar } from './ChatItems'
 import { ago, usd } from './BotLiveStatus'
 import type { ChatAgentInfo, ChatMessage } from './types'
+
+/** Tooltip on the chat Approve: it is a go-ahead, not a close. */
+export const CHAT_APPROVE_HINT = "Tells the agent to go ahead; doesn't close the card"
 
 /* A bot's "needs you" post in the main chat (obj 900947), with Approve and
    Reply. Neither button is a new approval path — both call EXISTING routes and
@@ -135,7 +138,7 @@ function LiveNeedsYouMessage({ m, agent }: { m: ChatMessage; agent: ChatAgentInf
     const u = unsent
     void run(async () => {
       await api.patch(`/objectives/${id}/status`, { status: 'working' })
-      await api.post(`/objectives/${id}/message`, { message: u.text })
+      await api.post(`/objectives/${id}/message`, { message: u.text, wake: true })
       setUnsent(null)
     }, `Card #${id} reopened and your message sent.`)
   }
@@ -145,13 +148,13 @@ function LiveNeedsYouMessage({ m, agent }: { m: ChatMessage; agent: ChatAgentInf
       return
     }
     const text = approvalMessage(reason, id, meta.action)
-    void run(() => api.post(`/objectives/${id}/message`, { message: text }), `Approval sent to card #${id}. It said: "${text}"`, text)
+    void run(() => api.post(`/objectives/${id}/message`, { message: text, wake: true }), `Approval sent to card #${id}. It said: "${text}"`, text)
   }
   const submitReply = (e: FormEvent) => {
     e.preventDefault()
     if (!reply.trim()) return
     const text = reply.trim()
-    void run(() => api.post(`/objectives/${id}/message`, { message: text }), `Reply sent to card #${id}.`, text)
+    void run(() => api.post(`/objectives/${id}/message`, { message: text, wake: true }), `Reply sent to card #${id}.`, text)
   }
   const submitRaise = (e: FormEvent) => {
     e.preventDefault()
@@ -227,7 +230,11 @@ function LiveNeedsYouMessage({ m, agent }: { m: ChatMessage; agent: ChatAgentInf
               )}
               {mode === null && (
                 <div className={cn('flex flex-wrap gap-2')}>
-                  <Button size="sm" variant="primary" onClick={approve} loading={busy && mode === null}>Approve</Button>
+                  {/* Approve here = go ahead with the proposal. It never closes the card
+                      (the board's bulk action that does is labelled "Mark done", client issue #9). */}
+                  <Tooltip content={CHAT_APPROVE_HINT} type="description">
+                    <Button size="sm" variant="primary" onClick={approve} loading={busy && mode === null}>Approve</Button>
+                  </Tooltip>
                   <Button size="sm" variant="secondary" onClick={() => setMode('reply')} disabled={busy}>Reply</Button>
                 </div>
               )}

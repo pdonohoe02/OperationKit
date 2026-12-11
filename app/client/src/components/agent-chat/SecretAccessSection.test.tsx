@@ -155,4 +155,27 @@ describe('SecretAccessSection', () => {
     expect(box.textContent).toContain('Yes APIFY_API_TOKEN')
     expect(box.textContent).toContain('No ZETA_API_KEY: ZETA_API_KEY has no destination host yet')
   })
+
+  it('offers one-click Grant all current + future secrets for a restricted bot and workspace-wide grant-all', async () => {
+    await render(true)
+    // Restricted bot shows the one-click per-bot grant button.
+    await click(q('[data-testid="grant-all-this-bot"]'))
+    expect(puts()[0].body).toMatchObject({ workspace: 'growth', all_secrets: { enabled: true, mode: 'write' } })
+    expect(host.textContent).toContain('Granted all current and future secrets in growth to GTM Engineer.')
+
+    // Workspace-wide grant-all button calls the workspace grant-all endpoint.
+    vi.stubGlobal('fetch', vi.fn(async (url: string, init?: RequestInit) => {
+      const method = init?.method ?? 'GET'
+      const body = init?.body ? JSON.parse(String(init.body)) : null
+      requests.push({ url, method, body })
+      if (method === 'POST' && url.includes('/workspaces/growth/secret-access/grant-all')) {
+        return new Response(JSON.stringify({ result: { granted: ['gtm', 'rival'], already_enabled: [], skipped_full_access: [] } }), { status: 200, headers: { 'content-type': 'application/json' } })
+      }
+      return new Response(JSON.stringify({ secret_access: panel({ all_secrets: { enabled: true, mode: 'write', is_default: false } }) }), { status: 200, headers: { 'content-type': 'application/json' } })
+    }))
+    await click(q('[data-testid="grant-all-every-bot"]'))
+    const wsPost = requests.find(r => r.url === '/api/agent-chat/workspaces/growth/secret-access/grant-all')
+    expect(wsPost).toMatchObject({ method: 'POST' })
+    expect(host.textContent).toContain('Granted all growth secrets to every bot (2 updated')
+  })
 })

@@ -33,7 +33,25 @@ export const LOOP_SETTING_DEFAULTS: Readonly<Record<string, string>> = {
   loops_stuck_after_hours: '48',
   loops_idle_nudge_hours: '12',
   loops_wake_post_to_chat: '0',
+  // obj 902832 (L-27 C3 option A): clean read-only loop cards close themselves. ON; '0' = off.
+  loops_auto_close_readonly_cards: '1',
 }
+
+/**
+ * obj 902669: where a stuck loop is on the unstick path. `unstick_stage` is one
+ * of LOOP_UNSTICK_STAGES (shared/loops.ts) or NULL; `unstick_reason` is the plain
+ * reason the loop needs a person; `unstick_event_id` is the `loop_events` row the
+ * current attempt started at; `unstick_wake_id` is its `bot_card_wakes` row.
+ */
+export const LOOP_UNSTICK_COLUMNS: ReadonlyArray<readonly [string, string]> = [
+  ['unstick_stage', 'TEXT'],
+  ['unstick_reason', 'TEXT'],
+  ['unstick_event_id', 'INTEGER'],
+  ['unstick_wake_id', 'INTEGER'],
+]
+
+/** obj 902832: `completion_kind` = 'fyi' on a loop completed as FYI, else NULL. Additive, nullable. */
+export const LOOP_COMPLETION_COLUMNS: ReadonlyArray<readonly [string, string]> = [['completion_kind', 'TEXT']]
 
 export function initLoopsSchema(db: Database.Database): void {
   db.exec(`
@@ -113,6 +131,12 @@ export function initLoopsSchema(db: Database.Database): void {
     CREATE TRIGGER IF NOT EXISTS trg_loop_events_no_delete BEFORE DELETE ON loop_events
       BEGIN SELECT RAISE(ABORT, 'loop_events is append-only'); END;
   `)
+
+  // obj 902669: the unstick path. Additive, nullable columns only (no rebuild).
+  const loopCols = new Set((db.prepare('PRAGMA table_info(loops)').all() as Array<{ name: string }>).map(c => c.name))
+  for (const [name, type] of [...LOOP_UNSTICK_COLUMNS, ...LOOP_COMPLETION_COLUMNS]) {
+    if (!loopCols.has(name)) db.exec(`ALTER TABLE loops ADD COLUMN ${name} ${type}`)
+  }
 
   if (tableExists(db, 'settings')) {
     const seed = db.prepare('INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)')

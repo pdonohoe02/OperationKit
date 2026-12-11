@@ -148,7 +148,7 @@ describe('SetupChecklist', () => {
     expect(host.textContent).toContain('Copy prompt')
   })
 
-  it('step 4 "Set up your Context" ticks once a visible workspace has a finished setup run (obj 900556)', async () => {
+  it('step 4 "Set up your Memory" ticks once a visible workspace has a finished setup run (obj 900556)', async () => {
     invalidateWorkspacesCache()
     mockFetch({
       'GET /api/admin/setup-status': () => ({ json: { complete: true, steps: [{ id: 'branding', title: 'Branding', done: true }, { id: 'email', title: 'Email', done: true }, { id: 'models', title: 'Models', done: true }] } }),
@@ -160,7 +160,7 @@ describe('SetupChecklist', () => {
     await flush()
     await flush()
     const kb = host.querySelector('li[data-step="knowledge_base"]')!
-    expect(kb.textContent).toContain('Set up your Context')
+    expect(kb.textContent).toContain('Set up your Memory')
     expect(kb.getAttribute('data-done')).toBe('1')
     expect(host.textContent).toContain('4 of 4 done')
     invalidateWorkspacesCache()

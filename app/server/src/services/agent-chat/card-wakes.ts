@@ -50,7 +50,8 @@ import { loopWakeSection } from '../loops/prompt.js'
 import { loopsEnabled, loopsWakePostToChat, postLoopUpdate } from '../loops/index.js'
 import { formatLoopId, LOOP_UPDATE_MAX_CHARS, type LoopRow } from '../../../../shared/loops.js'
 import { loopWakeRuleLines } from '../../lib/loop-rules.js'
-import { isLoopWakeKind, resolveLoopWakeRoute } from './loop-wakes.js'
+import { isLoopWakeKind, resolveLoopWakeRoute, UNSTICK_WAKE_NEED } from './loop-wakes.js'
+import { unstickWakeRuleLines, unstickWakeToolRefusal } from '../../lib/unstick-wake.js'
 import type { ChatAgent } from './agent-defs.js'
 import { resolveConnectors } from './connectors.js'
 import { chooseProviderId, createProvider, type ProviderDeps } from './providers.js'
@@ -270,7 +271,7 @@ function username(userId: number): string | null {
 export function cardWakeRules(p: {
   person: string; workspace: string; cardId: number; botSlug: string; cardIds?: number[]; toolScope?: CardWakeToolScope
   /** obj 902221: a wake about a loop (L-<id>); with no cards, about the loop as a whole. */
-  loop?: { ref: string; postsToChat: boolean } | null
+  loop?: { ref: string; postsToChat: boolean; /** obj 902669: an unstick wake. */ unstick?: boolean } | null
 }): string {
   const ids = p.cardIds?.length ? p.cardIds : [p.cardId]
   const cards = !p.loop || ids.some(i => i > 0)
@@ -303,11 +304,14 @@ export function cardWakeRules(p: {
       ? ['- Your own cards\' pull requests: merge them yourself with dev_merge_pr (it updates a behind branch, waits for green checks and merges safely; reserved, held, production-issue and failed-review PRs are refused). That is not an approval you need from anyone. Merged is not deployed: deploy rules are unchanged. Check the result with dev_deploy_status.']
       : []),
     ...(p.loop ? loopWakeRuleLines({ ref: p.loop.ref, person: p.person, postsToChat: p.loop.postsToChat }).map(l => `- ${l}`) : []),
+    ...(p.loop?.unstick ? unstickWakeRuleLines({ ref: p.loop.ref, person: p.person }).map(l => `- ${l}`) : []),
     '- Read each card first (my_card_read). Then close it out if you can: answer or steer its worker, restart it, merge its PR with a merge tool you have, raise a decision with a briefing, or close it.',
     // obj 902197: this line used to say "tell the person the ONE next click it needs" — the source of "Your one next click: open PR 991 on GitHub, press Update branch…".
     `- A mechanical step (update a branch, wait for or re-run checks, merge a green PR, fix a conflict or a failing check) is never ${p.person}'s job. Do it with your tools; if you have none for it, steer the card's worker (my_card_message) or file a follow-up card. Never tell ${p.person} to click, press, open or merge anything.`,
     `- Ask ${p.person} only for a real decision (money, legal, product direction, a credential only they hold, an irreversible action, a deploy policy says they approve): raise a decision with a briefing. Do not ask anything you can find out yourself.`,
-    '- Do not file a new card or message another bot unless closing this card out needs it. Leave cards you were not woken for alone.',
+    p.loop?.unstick
+      ? '- File a new card only when the loop\'s goal still needs it (outcome 2). Leave cards outside this loop alone.'
+      : '- Do not file a new card or message another bot unless closing this card out needs it. Leave cards you were not woken for alone.',
     p.loop
       ? `- End with a few short plain lines for the loop: what is done, what is pending, what is next, or the decision waiting on ${p.person}. No tool log.`
       : `- End with 1-3 short plain lines per card: what happened and what you did, or the decision waiting on ${p.person}. No tool log.`,
@@ -390,7 +394,7 @@ function wakeBrief(items: WakeItem[]): string {
     : cards.length === 1 ? `[Loop wake] Card #${cards[0].card.id} in loop ${formatLoopId(loop.id)} needs you.` : `[Loop wake] ${cards.length} cards in loop ${formatLoopId(loop.id)} need you. Handle each one.`
   return [
     head,
-    loopWakeSection(getDb(), loop, { reader: `bot:${items[0].w.slug}` }),
+    loopWakeSection(getDb(), loop, { reader: `bot:${items[0].w.slug}`, listCards: items.some(i => i.w.need_kind === UNSTICK_WAKE_NEED) }),
     ...loopOnly.map(i => loopOnlyReason(i.w)),
     ...cards.map(i => cardBrief(i.card, i.w)),
     STATUS_CLAIM_RULES.join('\n'),
@@ -644,6 +648,8 @@ async function runWake(rowsIn: CardWakeRow[], opts: CardWakeDrainOptions, env: N
   const turnLoop = mine.find(i => i.loop)?.loop ?? null
   const turnCards = mine.flatMap(i => (i.card ? [i.card] : []))
   const loopPostsToChat = turnLoop ? loopsWakePostToChat(getDb()) : false
+  // obj 902669: woken because the loop is stuck (by the sweep or the Unstick button).
+  const unstick = !!turnLoop && mine.some(i => i.w.need_kind === UNSTICK_WAKE_NEED)
   const ac = new AbortController()
   const timer = setTimeout(() => ac.abort(), opts.timeoutMs ?? WAKE_TIMEOUT_MS)
   timer.unref?.()
@@ -661,21 +667,24 @@ async function runWake(rowsIn: CardWakeRow[], opts: CardWakeDrainOptions, env: N
     now: nowFn,
     web: { env, signal: ac.signal, ...opts.webDeps },
     lane,
-    cardWake: { wakeId: lead.id, objectiveId: turnCards[0]?.id ?? 0, objectiveIds: turnCards.map(c => c.id), workspace, toolScope, host: opts.host, ...(turnLoop ? { loopId: turnLoop.id } : {}) },
+    cardWake: { wakeId: lead.id, objectiveId: turnCards[0]?.id ?? 0, objectiveIds: turnCards.map(c => c.id), workspace, toolScope, host: opts.host, ...(turnLoop ? { loopId: turnLoop.id } : {}), ...(unstick ? { unstick: true } : {}) },
   }
   const rules = cardWakeRules({
     person, workspace, cardId: turnCards[0]?.id ?? 0, cardIds: turnCards.map(c => c.id), botSlug: agent.slug, toolScope,
-    ...(turnLoop ? { loop: { ref: formatLoopId(turnLoop.id), postsToChat: loopPostsToChat } } : {}),
+    ...(turnLoop ? { loop: { ref: formatLoopId(turnLoop.id), postsToChat: loopPostsToChat, unstick } } : {}),
   })
   // obj 902483: with the chat scope, the same turn builder a chat turn uses (the
   // own-card tools go first). The narrow own_cards scope keeps only those tools.
-  const { system, tools, mcpTools }: BuiltTurn = toolScope === 'chat'
+  const built: BuiltTurn = toolScope === 'chat'
     ? buildTurn(ctx, { leadingTools: cardWakeToolSpecs(), rules })
     : {
         system: systemPromptFor(agent, { username: person, now: nowFn(), connectors: [], workspace, userId }) + '\n' + rules,
         tools: cardWakeToolSpecs(),
         mcpTools: { specs: [], targets: new Map() },
       }
+  // obj 902669: an unstick wake is not offered the merge / deploy tools at all (and runChatTool refuses them).
+  const { system, mcpTools } = built
+  const tools = unstick ? built.tools.filter(t => !unstickWakeToolRefusal(t.function.name)) : built.tools
 
   const out: { reply: number | null; text: string; provider: string | null; model: string | null; label?: string } = { reply: null, text: '', provider: null, model: null }
   /** Tools this attempt ran that are not safe to run twice (decides whether a timeout is retried). */
@@ -738,8 +747,11 @@ async function runWake(rowsIn: CardWakeRow[], opts: CardWakeDrainOptions, env: N
       }
     }
   }
-  // obj 902221: a loop wake only when settings.loops_wake_post_to_chat = '1' (default: the loop only).
-  const postToChat = !!out.text.trim() && cardWakePostsToChat(getDb()) && (!turnLoop || loopPostsToChat)
+  // obj 902221: a loop wake only when settings.loops_wake_post_to_chat = '1' (default:
+  // the loop only) — that flag alone governs a loop wake, independent of the plain
+  // card-wake default (obj 902818), which now defaults OFF but must not also suppress
+  // a loop wake an admin already opted into via loops_wake_post_to_chat.
+  const postToChat = !!out.text.trim() && (turnLoop ? loopPostsToChat : cardWakePostsToChat(getDb()))
   // obj 901976: the server re-checks every PR the answer names before a person reads it
   // (the bot chat, and the loop timeline for a loop wake). One check serves both.
   let reportText = out.text.trim()

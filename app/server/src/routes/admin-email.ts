@@ -11,6 +11,7 @@
  *   POST   /setup/branding   { done } mark "keep the default branding" as done
  */
 import { Router } from 'express'
+import { rateLimit } from 'express-rate-limit'
 import type { AuthRequest } from '../middleware/auth.js'
 import { getDb } from '../db/index.js'
 import {
@@ -25,6 +26,7 @@ import { EMAIL_PROVIDERS, type EmailConfig, type EmailProvider, type SmtpSecurit
 import { findLogo } from '../services/branding-assets.js'
 import { isCustomized } from '../services/branding-config.js'
 import { readSetting } from '../lib/settings.js'
+import { ToolsHealthError, toolsHealth, turnOnBuiltinTools } from '../services/setup-tools-status.js'
 
 const router = Router()
 
@@ -182,12 +184,16 @@ export async function setupStatus() {
   const email = emailView()
   const emailDone = email.configured && !!email.last_test?.ok
   const modelsDone = await codingAccountReady()
+  // obj 902599: the built-in bots' tools (web page reading, web search, setup and branding).
+  let tools: ReturnType<typeof toolsHealth> | null = null
+  try { tools = toolsHealth() } catch (err) { console.warn('[setup] tools health check failed:', (err as Error).message) }
   const steps = [
     { id: 'branding', title: 'Branding', done: brandingDone },
     { id: 'email', title: 'Transactional email', done: emailDone, configured: email.configured },
     { id: 'models', title: 'Add one coding subscription account', done: modelsDone },
+    { id: 'tools', title: 'Bot tools', done: !!tools?.done },
   ]
-  return { steps, complete: steps.every(s => s.done) }
+  return { steps, complete: steps.every(s => s.done), tools }
 }
 
 router.get('/setup-status', async (_req, res) => {
@@ -202,6 +208,38 @@ router.post('/setup/branding', async (req, res) => {
   getDb()
     .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
     .run(BRANDING_ACK_SETTING, done ? '1' : '0')
+  res.json(await setupStatus())
+})
+
+/** Setup → Tools "Turn on" clicks per admin per minute. A person clicks it a
+ *  handful of times; this only stops a script or a stolen cookie looping it. */
+export const SETUP_TOOLS_ENABLE_LIMIT = 30
+const setupToolsEnableLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: SETUP_TOOLS_ENABLE_LIMIT,
+  standardHeaders: 'draft-7',
+  legacyHeaders: false,
+  // Admin-only route (requireAuth ran first), so key by the signed-in admin.
+  keyGenerator: req => `setup-tools-enable:${(req as AuthRequest).user?.id ?? 'unknown'}`,
+  handler: (_req, res, _next, options) => {
+    res.status(options.statusCode).json({ error: 'Too many changes. Try again in a minute.', code: 'rate_limited' })
+  },
+})
+
+// obj 902599: Setup → Tools "Turn on": add a built-in bot's missing keyless
+// tools (web page reading, web search, setup) to its tool list. Admin only
+// (admin.ts facade), one bot per click, recorded like a bot-page edit.
+router.post('/setup/tools/enable', setupToolsEnableLimiter, async (req: AuthRequest, res) => {
+  const slug = typeof (req.body || {}).slug === 'string' ? String(req.body.slug) : ''
+  try {
+    turnOnBuiltinTools(slug, req.user?.username ?? 'admin')
+  } catch (err) {
+    if (err instanceof ToolsHealthError) {
+      res.status(404).json({ error: err.message })
+      return
+    }
+    throw err
+  }
   res.json(await setupStatus())
 })
 

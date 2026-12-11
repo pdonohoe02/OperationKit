@@ -69,9 +69,16 @@ export function isLowDisk(disk: HostDisk): boolean {
   return freePct(disk) < DISK_LOW_FREE_PCT
 }
 
-export function diskBlockReason(disk: HostDisk): string {
+/**
+ * The refusal text. `usageHint` (obj 902829) says what is using the space when that
+ * is known cheaply (lib/host-disk-usage.ts `readDiskUsageHint`), so the owner knows
+ * what to remove; empty or absent = the text as before.
+ */
+export function diskBlockReason(disk: HostDisk, usageHint?: string): string {
   const availGiB = disk.availBytes / (1024 * 1024 * 1024)
-  return `Disk is ${disk.usedPct}% full (${availGiB.toFixed(1)} GiB free). Message not sent. Cleanup is running — retry in a minute.`
+  const base = `Disk is ${disk.usedPct}% full (${availGiB.toFixed(1)} GiB free). Message not sent. Cleanup is running — retry in a minute.`
+  const hint = (usageHint ?? '').trim()
+  return hint ? `${base} ${hint}` : base
 }
 
 /** Best-effort. Returns null if df fails (fail open for non-write paths). */

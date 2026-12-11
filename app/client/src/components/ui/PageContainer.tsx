@@ -27,7 +27,7 @@ export function PageContainer({
     // `relative` (obj 901139): the scroller is the containing block for absolute
     // descendants, so an sr-only label can never escape it and make the DOCUMENT
     // taller than the screen (a second scroller that stole the swipe on phones).
-    <div data-testid="page-scroller" className={scroll === 'page' ? 'overflow-x-clip' : 'relative h-full overflow-y-auto overflow-x-clip'}>
+    <div data-testid="page-scroller" className={scroll === 'page' ? 'relative overflow-x-clip' : 'relative h-full overflow-y-auto overflow-x-clip'}>
       <div className={cn('mx-auto w-full min-w-0 px-4 py-5 sm:px-6 sm:py-7', max, className)}>
         {children}
       </div>

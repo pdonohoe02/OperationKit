@@ -21,6 +21,8 @@ import type { ConnectorSharedApp, ConnectorSummary } from '@operationkit/shared'
 import { requireAuth, requireAdmin, type AuthRequest } from '../middleware/auth.js'
 import { listConnectors, getConnector } from '../connectors/registry.js'
 import { getAccess, setAccess, parseAccessBody } from '../connectors/access.js'
+import { connectorAccessExceptions } from '../services/bot-session-scope.js'
+import { scopedBotGrant } from '../services/connector-guard.js'
 import { NOT_CONNECTED, type ConnectorDefinition, type ConnectOutcome } from '../connectors/types.js'
 import { buildClientMetadataDocument } from '../connectors/dcr-client.js'
 import { dcrRedirectUri } from '../connectors/dcr-routes.js'
@@ -117,6 +119,7 @@ async function summarize(def: ConnectorDefinition, userId: number): Promise<Conn
     can_check: typeof def.check === 'function',
     status,
     access: getAccess(def.id, userId),
+    access_exceptions: accessExceptions(def.id, userId),
     auth_path: def.auth_path ?? null,
     oauth_setup:
       def.auth_path === 'oauth_guided' && def.oauth
@@ -124,6 +127,17 @@ async function summarize(def: ConnectorDefinition, userId: number): Promise<Conn
         : null,
     setup_guide: def.setup_guide ?? null,
     shared_app: sharedAppSummary(def),
+  }
+}
+
+/** Bots the person's saved rule does not reach (obj 902823). Never throws. */
+function accessExceptions(connectorId: string, userId: number): ConnectorSummary['access_exceptions'] {
+  try {
+    return connectorAccessExceptions(connectorId, getAccess(connectorId, userId).agents, (slugs, aliases) =>
+      scopedBotGrant(connectorId, userId, slugs, aliases),
+    )
+  } catch {
+    return []
   }
 }
 
@@ -222,7 +236,8 @@ router.put('/:id/access', async (req: AuthRequest, res: Response) => {
     res.status(400).json({ error: parsed.error })
     return
   }
-  res.json({ access: setAccess(def.id, userId, parsed) })
+  const access = setAccess(def.id, userId, parsed)
+  res.json({ access, access_exceptions: accessExceptions(def.id, userId) })
 })
 
 // ── Opt-in shared third-party OAuth app (Sprint 7.7, obj 900511) ────────────

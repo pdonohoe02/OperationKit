@@ -407,6 +407,28 @@ export function tmuxSessionAlive(tmuxName: string): boolean {
   return false
 }
 
+/**
+ * obj 902829 — is ANY session of this card up right now: its worker
+ * (`cc-<id>-…`), planner (`cc-plan-<id>-…`) or AI reviewer (`cc-review-<id>-…`)?
+ * Used by the worktree reaper, which must never remove a tree a session is in.
+ * Its own `/proc` cwd check cannot see a jailed session (another container), so
+ * this asks the same two snapshots the poller uses. No tmux server = no host
+ * session. In jail mode a `docker ps` that fails counts as "yes" (fail-safe: keep
+ * the worktree until docker answers).
+ */
+export function objectiveHasLiveSession(objectiveId: number): boolean {
+  if (!Number.isSafeInteger(objectiveId) || objectiveId <= 0) return true
+  const re = new RegExp(`^cc-(?:plan-|review-)?${objectiveId}-`)
+  const tmux = snapshotTmuxSessions()
+  if (tmux.ok) for (const n of tmux.names) if (re.test(n)) return true
+  if (jailEnabled()) {
+    const jail = snapshotJailSessions()
+    if (!jail.ok) return true
+    for (const n of jail.names) if (re.test(n)) return true
+  }
+  return false
+}
+
 export function spawnInTmux(opts: {
   sessionId: string
   homeDir: string

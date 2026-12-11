@@ -297,8 +297,8 @@ export function KnowledgeImportPanel({ workspace, onClose }: { workspace: string
       <PageContainer>
         <PageHeader
           title="Import files"
-          breadcrumbs={[{ label: 'Context' }, { label: 'Import files' }]}
-          description="Add spreadsheets, PDFs, Word documents and meeting transcripts. The librarian reads each one on this server and files it into Context notes — one per organization, person, project, product and topic — with links back to the original."
+          breadcrumbs={[{ label: 'Memory' }, { label: 'Import files' }]}
+          description="Add spreadsheets, PDFs, Word documents and meeting transcripts. The librarian reads each one on this server and files it into Memory notes — one per organization, person, project, product and topic — with links back to the original."
           actions={
             <>
               {wsPicker}
@@ -526,7 +526,7 @@ export function KnowledgeImportPanel({ workspace, onClose }: { workspace: string
 
         <Modal open={!!openNote} onClose={() => setOpenNote(null)} labelledBy="import-note-title" panelClassName="max-w-3xl w-full">
           {openNote && (
-            <div className="flex max-h-[85vh] flex-col">
+            <div className="flex max-h-[85dvh] flex-col">
               <div className="flex items-center justify-between gap-3 border-b border-line-soft px-5 py-3">
                 <div id="import-note-title" className="min-w-0 truncate font-mono text-xs text-fg-2">{openNote.path}</div>
                 <IconButton label="Close" onClick={() => setOpenNote(null)}><X className="h-4 w-4" aria-hidden="true" /></IconButton>

@@ -113,10 +113,28 @@ describe('agent files', () => {
       expect(p).toMatch(/\*\*After a merge\*\*[^\n]*`dev_deploy_status` with the card number[^\n]*merge commit/)
       expect(p).toMatch(/\*\*After a deploy:\*\*[^\n]*live commit[^\n]*repo this server updates from[^\n]*sync pull request/)
       // The three states, in the owner's words.
-      for (const words of ['"merged, not deployed"', '"deployed, commit X live"', '"deploy ran, nothing changed"']) expect(p).toContain(words)
+      for (const words of ['"merged, not live yet"', '"deployed, commit X live"', '"deploy ran, nothing changed"']) expect(p).toContain(words)
       // Never from a note alone.
       expect(p).toMatch(/Never say "done"[^\n]*from a note alone: not a worker's summary/)
       expect(p).toMatch(/Do not fill the gap with a guess/)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  })
+
+  it('the built-in Dev bot keeps a request open until it is live (obj 902652)', () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'agent-defs-okdev-live-'))
+    try {
+      const dev = loadChatAgents({ env: { AGENT_FILES_DIR: dir }, includeBuiltins: true }).agents.find(a => a.slug === 'operation-kit-dev')!
+      const p = dev.system_prompt
+      expect(p).toContain('## Requests stay open until live')
+      expect(p).toMatch(/\*\*Merged is not done\.\*\*[^\n]*live commit \(the health sha\)[^\n]*"merged, not live yet"[^\n]*keep the loop open/)
+      expect(p).toMatch(/\*\*Ask choices as decisions\.\*\*[^\n]*`raise_decision`[^\n]*one plain question[^\n]*not leave the choice only in the pull request/)
+      expect(p).toMatch(/\*\*Every part, then close\.\*\*[^\n]*follow-up cards included[^\n]*after the first card merges/)
+      expect(p).toMatch(/\*\*One quote per loop\.\*\*[^\n]*only the one message from the owner/)
+      expect(p).toMatch(/one loop per request[^\n]*owner bot[^\n]*card or loop link/)
+      // The old wording for the merged state is gone, so the bot uses one phrase.
+      expect(p).not.toContain('"merged, not deployed"')
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
@@ -188,7 +206,7 @@ describe('agent files', () => {
       const on = loadChatAgents({ env, includeBuiltins: true })
       expect(on.problems).toEqual([])
       const kb = on.agents.find(a => a.slug === 'kb-setup')!
-      expect(kb).toMatchObject({ name: 'Knowledge Base Setup', source: 'builtin', tools: [], knowledge_folders: [] })
+      expect(kb).toMatchObject({ name: 'Knowledge Base Setup', source: 'builtin', tools: ['web_fetch', 'web_search', 'card_browser'], knowledge_folders: [] })
       expect(kb.system_prompt).toContain('/knowledge/setup')
       fs.mkdirSync(path.join(dir, 'kb-setup'))
       fs.writeFileSync(path.join(dir, 'kb-setup', 'agent.yaml'), 'name: Our KB setup\nsystem_prompt: Custom.\nknowledge_folders: [workspaces/acme]\ntools: [search]\n')

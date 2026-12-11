@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { appendDictation, canSpeak, dictationErrorMessage, readRecognition, recognitionCtor, replyToSpeak, speakableText } from './voice'
+import { MOBILE_DICTATION_HIDDEN_QUERY, appendDictation, canSpeak, dictationErrorMessage, isMobileDictationHidden, micBlockedByPolicy, readRecognition, recognitionCtor, replyToSpeak, speakableText } from './voice'
 
 /* obj 901870: the pure rules behind dictation and spoken replies. */
 
@@ -16,6 +16,12 @@ describe('recognitionCtor / canSpeak', () => {
     expect(canSpeak({ speechSynthesis: {}, SpeechSynthesisUtterance: class {} })).toBe(true)
     expect(canSpeak({ speechSynthesis: {} })).toBe(false)
     expect(canSpeak({})).toBe(false)
+  })
+  it('hides mobile dictation on coarse-pointer or sub-desktop viewports, never on desktop (obj 902702)', () => {
+    expect(isMobileDictationHidden({ matchMedia: (q: string) => ({ matches: q === MOBILE_DICTATION_HIDDEN_QUERY }) })).toBe(true)
+    expect(isMobileDictationHidden({ matchMedia: () => ({ matches: false }) })).toBe(false)
+    expect(isMobileDictationHidden({})).toBe(false)
+    expect(isMobileDictationHidden(undefined)).toBe(false)
   })
 })
 
@@ -43,9 +49,47 @@ describe('dictationErrorMessage', () => {
   it('says nothing for a stop or silence, and a plain line otherwise', () => {
     expect(dictationErrorMessage('aborted')).toBeNull()
     expect(dictationErrorMessage('no-speech')).toBeNull()
-    expect(dictationErrorMessage('not-allowed')).toMatch(/microphone is blocked/)
     expect(dictationErrorMessage('service-not-allowed')).toMatch(/iPhone/)
     expect(dictationErrorMessage('something-new')).toMatch(/Tap the mic/)
+  })
+
+  // obj 902645: one "blocked" line for every cause sent people to browser
+  // settings that had nothing to change.
+  it('tells apart site policy, a denied permission, no microphone and the speech service', () => {
+    const policy = dictationErrorMessage('not-allowed', { policyBlocked: true })!
+    const denied = dictationErrorMessage('not-allowed', { policyBlocked: false })!
+    const unknown = dictationErrorMessage('not-allowed', { policyBlocked: null })!
+    const noDevice = dictationErrorMessage('audio-capture')!
+    const serviceOff = dictationErrorMessage('service-not-allowed')!
+    const serviceDown = dictationErrorMessage('network')!
+    expect(new Set([policy, denied, noDevice, serviceOff, serviceDown]).size).toBe(5)
+
+    // Our bug: never send the person to their browser settings.
+    expect(policy).toMatch(/fault on our side/)
+    expect(policy).not.toMatch(/address bar|System Settings|Allow/)
+    // Their browser or Mac: say exactly where to allow it.
+    expect(denied).toMatch(/site settings icon/)
+    expect(denied).toMatch(/address bar/)
+    expect(denied).toMatch(/System Settings → Privacy & Security → Microphone/)
+    // A browser that cannot read the policy gets the "where to allow it" line.
+    expect(unknown).toBe(denied)
+    expect(noDevice).toMatch(/No microphone was found/)
+    expect(serviceOff).toMatch(/speech service is not available/)
+    expect(serviceDown).toMatch(/could not reach its speech service/)
+    // Chrome reports a policy block as service-not-allowed too.
+    expect(dictationErrorMessage('service-not-allowed', { policyBlocked: true })).toBe(policy)
+  })
+})
+
+describe('micBlockedByPolicy', () => {
+  it('reads the page policy, and says null when the browser has no policy API', () => {
+    const doc = (allowed: boolean) => ({ featurePolicy: { allowsFeature: (f: string) => f === 'microphone' && allowed } })
+    expect(micBlockedByPolicy(doc(false))).toBe(true)
+    expect(micBlockedByPolicy(doc(true))).toBe(false)
+    expect(micBlockedByPolicy({ permissionsPolicy: { allowsFeature: () => false } })).toBe(true)
+    expect(micBlockedByPolicy({})).toBeNull()
+    expect(micBlockedByPolicy(undefined)).toBeNull()
+    expect(micBlockedByPolicy({ featurePolicy: { allowsFeature: () => { throw new Error('x') } } })).toBeNull()
   })
 })
 

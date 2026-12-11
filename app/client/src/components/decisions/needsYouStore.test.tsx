@@ -279,4 +279,42 @@ describe('derived counts (pure)', () => {
     s.answered = new Map([[9, { at: 200, confirmedSeq: null }], [8, { at: 50, confirmedSeq: null }]])
     expect(deriveQueueCount(s)).toBe(2)
   })
+
+  it('L-27 A5+C4(A): scopes counts by workspace and preserves non-decision blockers when a decision is answered', () => {
+    const s: NeedsYouState = {
+      queue: null,
+      bot: null,
+      queueByWs: {
+        operationkit: {
+          count: 3,
+          ids: [10],
+          botOf: { '10': 'dev-bot' },
+          blockersCount: 2,
+          blockersByBot: { 'example-cto': 1 },
+          blockersOther: 1,
+          seq: 1,
+          startedAt: 0,
+        },
+        'your-org': {
+          count: 1,
+          ids: [],
+          botOf: {},
+          blockersCount: 1,
+          blockersByBot: { 'example-cto': 1 },
+          blockersOther: 0,
+          seq: 2,
+          startedAt: 0,
+        },
+      },
+      answered: new Map([[10, { at: 1, confirmedSeq: null }]]),
+    }
+    // Decision #10 was answered in this tab -> only the 2 non-decision blockers remain in operationkit.
+    expect(deriveQueueCount(s, 'operationkit')).toBe(2)
+    expect(deriveQueueSplit(s, 'operationkit')).toEqual({ byBot: { 'example-cto': 1 }, other: 1 })
+    // your-org keeps its own workspace-scoped non-decision blocker.
+    expect(deriveQueueCount(s, 'your-org')).toBe(1)
+    expect(deriveQueueSplit(s, 'your-org')).toEqual({ byBot: { 'example-cto': 1 }, other: 0 })
+    // Unloaded "all" scope stays null rather than leaking a single workspace's count.
+    expect(deriveQueueCount(s, 'all')).toBeNull()
+  })
 })

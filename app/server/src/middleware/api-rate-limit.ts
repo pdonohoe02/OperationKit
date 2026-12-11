@@ -68,7 +68,16 @@ export function rateLimitKey(req: Request): string {
     || headerValue(req, 'authorization')
     || headerValue(req, 'x-cc-session-token')
   if (cred) return `c:${crypto.createHash('sha256').update(cred).digest('base64url').slice(0, 24)}`
-  // ipKeyGenerator leaves IPv4 as-is and groups IPv6 by /56.
+  return ipRateLimitKey(req)
+}
+
+/**
+ * The client-IP budget alone, for endpoints that ignore credentials (obj 900912:
+ * OAuth register/token) — keying those on a header they do not check would let a
+ * caller mint a fresh budget per request. ipKeyGenerator leaves IPv4 as-is and
+ * groups IPv6 by /56.
+ */
+export function ipRateLimitKey(req: Request): string {
   const addr = req.ip || req.socket?.remoteAddress
   return `ip:${addr ? ipKeyGenerator(addr) : 'unknown'}`
 }
@@ -137,6 +146,8 @@ export function createApiRateLimiter(opts: {
   limitPerMinute?: number
   now?: () => number
   exempt?: (req: Request) => boolean
+  /** Which budget a request draws from. Default: rateLimitKey (credential, else IP). */
+  key?: (req: Request) => string
 } = {}): ApiRateLimiter {
   const limit = opts.limitPerMinute ?? apiRateLimitPerMinute()
   const now = opts.now ?? Date.now
@@ -149,7 +160,7 @@ export function createApiRateLimiter(opts: {
     // which `skip` handles, so the value passed here is never 0.
     limit: Math.max(1, limit),
     store,
-    keyGenerator: (req: Request) => rateLimitKey(req),
+    keyGenerator: (req: Request) => (opts.key ?? rateLimitKey)(req),
     skip: (req: Request) => limit <= 0 || exempt(req),
     // RateLimit-Limit / -Remaining / -Reset on every response; no legacy X-RateLimit-*.
     standardHeaders: 'draft-6',

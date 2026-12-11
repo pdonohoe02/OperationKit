@@ -2,8 +2,8 @@
  * Expandable workspace detail card: knowledge folder, QMD metadata, agent pool,
  * repos & projects, connections, and context preview.
  */
-import type { FormEvent } from 'react'
-import { ChevronRight, FolderOpen, Plus, RotateCcw, Trash2, TriangleAlert } from 'lucide-react'
+import { useState, type FormEvent } from 'react'
+import { ChevronRight, FolderOpen, Pencil, Plus, RotateCcw, Trash2, TriangleAlert, Wrench } from 'lucide-react'
 import type {
   AgentContext,
   WorkspaceConfig,
@@ -72,6 +72,11 @@ export interface WorkspaceDetailCardProps {
   onToggleDocs: (repo: WorkspaceRepo) => void
   onSetCodeHealth: (repo: WorkspaceRepo, next: { enabled: boolean; cadence?: 'weekly' | 'daily' }) => void
   onRemoveRepo: (repo: WorkspaceRepo) => void
+  /** obj 902580 — save a new checkout path; resolves to an error message, or null when saved. */
+  onSaveRepoPath: (repo: WorkspaceRepo, repoPath: string) => Promise<string | null>
+  /** obj 902580 — rewrite leftover /home/operator/... paths (server checks the target exists). */
+  onFixRepoPaths: () => void
+  repoPathsFixing: boolean
   onDraftChange: (patch: Partial<RepoDraft>) => void
   onAddRepo: (e: FormEvent) => void
   onReloadRepos: () => void
@@ -103,10 +108,35 @@ export function WorkspaceDetailCard({
   onToggleDocs,
   onSetCodeHealth,
   onRemoveRepo,
+  onSaveRepoPath,
+  onFixRepoPaths,
+  repoPathsFixing,
   onDraftChange,
   onAddRepo,
   onReloadRepos,
 }: WorkspaceDetailCardProps) {
+  // obj 902580 — the repo row whose "Edit path" form is open.
+  const [editingRepoId, setEditingRepoId] = useState<number | null>(null)
+  const [pathDraft, setPathDraft] = useState('')
+  const [pathError, setPathError] = useState<string | null>(null)
+  const [pathSaving, setPathSaving] = useState(false)
+  function openEditPath(repo: WorkspaceRepo) {
+    setEditingRepoId(repo.id)
+    setPathDraft(repo.repo_path ?? '')
+    setPathError(null)
+  }
+  async function savePath(e: FormEvent, repo: WorkspaceRepo) {
+    e.preventDefault()
+    setPathSaving(true)
+    setPathError(null)
+    try {
+      const err = await onSaveRepoPath(repo, pathDraft)
+      if (err) setPathError(err)
+      else setEditingRepoId(null)
+    } finally {
+      setPathSaving(false)
+    }
+  }
   return (
     <Card inset>
       {/* Header row */}
@@ -291,9 +321,10 @@ export function WorkspaceDetailCard({
 
           {/* Repos */}
           <SettingsSection title="Repos & projects" level={3}>
-            <div className="space-y-2">
+            <div className="space-y-2" id={`repos-${slug}`}>
               {dbRepos.map(repo => (
-                <div key={`db-${repo.id}`} className="flex items-center justify-between gap-3 rounded-md border border-line bg-surface-1 px-3 py-2.5">
+                <div key={`db-${repo.id}`} className="space-y-2 rounded-md border border-line bg-surface-1 px-3 py-2.5">
+                <div className="flex items-center justify-between gap-3">
                   <div className="min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
                       <span className="text-sm font-medium text-fg-0">{repo.name}</span>
@@ -313,6 +344,9 @@ export function WorkspaceDetailCard({
                     {repo.repo_path && (
                       <p className="mt-0.5 font-mono text-xs text-fg-3">{repo.repo_path} · {repo.docs_path || 'docs/product'}</p>
                     )}
+                    {repo.path_exists === false && (
+                      <Badge tone="alarm">missing on this server</Badge>
+                    )}
                   </div>
                   {isAdmin && (
                     <RowActions
@@ -331,10 +365,62 @@ export function WorkspaceDetailCard({
                               disabled: !!repo.code_health?.unavailable,
                               onSelect: () => onSetCodeHealth(repo, { enabled: true, cadence: 'weekly' }),
                             }]),
+                        { label: 'Edit path', icon: <Pencil className="h-3.5 w-3.5" />, onSelect: () => openEditPath(repo) },
                         { label: 'Remove repo', icon: <Trash2 className="h-3.5 w-3.5" />, danger: true, onSelect: () => onRemoveRepo(repo) },
                       ]}
                     />
                   )}
+                </div>
+                {/* obj 902580 — the stored checkout folder is missing on this server. */}
+                {repo.path_exists === false && (
+                  <Alert
+                    tone="alarm"
+                    data-testid={`repo-path-missing-${repo.id}`}
+                    title={
+                      <span className="inline-flex items-center gap-1.5">
+                        <TriangleAlert className="h-3.5 w-3.5" />
+                        The stored folder for this repo does not exist on this server
+                      </span>
+                    }
+                  >
+                    <div className="space-y-2 text-xs">
+                      <ul className="list-inside list-disc space-y-0.5 font-mono">
+                        <li>{repo.repo_path}</li>
+                      </ul>
+                      <p>
+                        Cards on project “{repo.name}” cannot start until this points at a real checkout.
+                        Edit path saves only a folder that exists on this server and has a .git inside.
+                      </p>
+                      {isAdmin && (
+                        <div className="flex flex-wrap gap-2">
+                          <Button size="sm" variant="secondary" leftIcon={<Pencil className="h-3.5 w-3.5" />} onClick={() => openEditPath(repo)}>
+                            Edit path
+                          </Button>
+                          {(repo.repo_path ?? '').startsWith('/home/operator/') && (
+                            <Button size="sm" variant="secondary" leftIcon={<Wrench className="h-3.5 w-3.5" />} disabled={repoPathsFixing} onClick={onFixRepoPaths}>
+                              {repoPathsFixing ? 'Fixing…' : 'Fix paths'}
+                            </Button>
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  </Alert>
+                )}
+                {isAdmin && editingRepoId === repo.id && (
+                  <form onSubmit={e => void savePath(e, repo)} className="space-y-2 rounded-md border border-line bg-surface-0 p-3">
+                    <Field label="Folder of the checkout on this server" id={`repo-path-${repo.id}`} hint="Absolute path to a git checkout on this server (a folder with .git inside)">
+                      <Input className="font-mono" value={pathDraft} autoFocus
+                             onChange={e => setPathDraft(e.target.value)} />
+                    </Field>
+                    {pathError && <Alert tone="alarm" title={pathError} />}
+                    <div className="flex justify-end gap-2">
+                      <Button type="button" size="sm" variant="ghost" onClick={() => setEditingRepoId(null)}>Cancel</Button>
+                      <Button type="submit" size="sm" variant="primary" disabled={pathSaving}>
+                        {pathSaving ? 'Saving…' : 'Save path'}
+                      </Button>
+                    </div>
+                  </form>
+                )}
                 </div>
               ))}
               {ws.projects.map(proj => (

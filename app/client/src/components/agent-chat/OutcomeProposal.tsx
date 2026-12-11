@@ -1,8 +1,14 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Plus, Target, X } from 'lucide-react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { CornerDownRight, Mic, Plus, Target, X } from 'lucide-react'
+import { VOICE_INPUT } from '@operationkit/shared'
 import { api, ApiError } from '../../lib/api'
 import { errText } from '../../lib/format'
+import { appendDictation } from '../../lib/voice'
+import { useDictation } from '../../hooks/useDictation'
 import { Badge, Button, INPUT_CLS, cn } from '../ui'
+import { fetchInto, fetchMessages, messagesKey, writeCache } from './chat-cache'
+import { mergeThread, newClientMsgId } from './thread-merge'
+import type { ThreadResponse } from './types'
 import { CardNumber } from '../CardNumber'
 import {
   MAX_CHILDREN,
@@ -21,7 +27,14 @@ import {
    criteria, any child cards and the standing rules that will apply. Every line
    is editable. Nothing is filed until the person presses "Approve and start";
    the server then files the cards through the bot's own create path and starts
-   the outcome card. The person never picks skills, tools or folders here. */
+   the outcome card. The person never picks skills, tools or folders here.
+
+   obj 902671: the person can also REPLY to a waiting proposal in words ("drop
+   part 1 and add a criterion about mobile"). The reply is an ordinary message
+   to the same bot in the same chat, sent with this proposal's id and the draft
+   as it stands in the fields; the bot revises THIS proposal in place and the
+   card reloads, marked "Revised after your reply". A reply is never an
+   approval: nothing is filed until Approve and start. */
 
 export interface OutcomeProposalView {
   id: number
@@ -35,6 +48,30 @@ export interface OutcomeProposalView {
   cards: { id: number; title: string; status: string }[]
   rules: OutcomeRule[]
   can_edit: boolean
+  /** obj 902671: the chat lane the proposal lives in (null = the main conversation). */
+  thread_id?: number | null
+  /** obj 902671: set once the bot revised it after a reply: how often, and its one line on what changed. */
+  revised?: { at: string; count: number; note: string | null } | null
+  /** obj 902671: the person may reply to it (pending, in their signed-in browser). */
+  can_reply?: boolean
+}
+
+/* obj 902671: a bot's revise_proposed_outcome call lands in the chat as a tool
+   line, not a second card. That line tells the card with the same id to reload. */
+const revisedListeners = new Map<number, Set<() => void>>()
+function onProposalRevised(id: number, fn: () => void): () => void {
+  const set = revisedListeners.get(id) ?? new Set()
+  set.add(fn)
+  revisedListeners.set(id, set)
+  return () => { set.delete(fn) }
+}
+export function announceProposalRevised(id: number) {
+  for (const fn of revisedListeners.get(id) ?? []) fn()
+}
+/** Rendered by a "revised the proposed work" tool line: makes the proposal card it points at reload. */
+export function ProposalRevisedSignal({ id }: { id: number }) {
+  useEffect(() => { announceProposalRevised(id) }, [id])
+  return null
 }
 
 const STATUS: Record<ProposalStatus, { label: string; tone: 'amber' | 'verify' | 'neutral' | 'info' }> = {
@@ -65,15 +102,17 @@ export function useOutcomeProposal(id: number) {
     }
   }, [id])
   useEffect(() => { void load() }, [load])
-  return { view, setView, error }
+  // obj 902671: the bot revised this proposal in place; show the new content.
+  useEffect(() => onProposalRevised(id, () => { void load() }), [id, load])
+  return { view, setView, error, reload: load }
 }
 
 /** A proposal rendered inside the bot chat: loads it by id. */
 export function ChatOutcomeProposal({ id }: { id: number }) {
-  const { view, setView, error } = useOutcomeProposal(id)
-  if (error) return <p role="alert" className="text-sm text-danger">Could not load the proposed work: {error}</p>
+  const { view, setView, error, reload } = useOutcomeProposal(id)
+  if (error && !view) return <p role="alert" className="text-sm text-danger">Could not load the proposed work: {error}</p>
   if (!view) return <p className="text-sm text-fg-3">Loading the proposed work…</p>
-  return <OutcomeProposalPanel view={view} onChange={setView} />
+  return <OutcomeProposalPanel view={view} onChange={setView} onReload={reload} />
 }
 
 function CriteriaEditor({
@@ -182,15 +221,147 @@ function CardEditor({
   )
 }
 
+/** How long after a reply is sent the chat is re-read, so the reply and the working bot show while the turn runs. */
+const REPLY_ECHO_MS = 500
+
+/**
+ * obj 902671: reply to this proposal in words. The reply goes to the same bot in
+ * the same chat as a normal message, with the proposal's id and the draft as it
+ * stands in the fields, so the bot revises THIS proposal. It never approves.
+ */
+function ProposalReply({
+  view,
+  draft,
+  dirty,
+  onClose,
+  onSent,
+}: {
+  view: OutcomeProposalView
+  /** The proposal as the fields show it now (the person's hand edits included). */
+  draft: Proposal
+  dirty: boolean
+  onClose: () => void
+  onSent: () => void
+}) {
+  const [text, setText] = useState('')
+  const [voice, setVoice] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const box = useRef<HTMLTextAreaElement>(null)
+  useEffect(() => { box.current?.focus() }, [])
+  useEffect(() => { if (!text) setVoice(false) }, [text])
+  // Dictated words go INTO the box for editing, as in the chat composer; nothing is sent by voice alone.
+  const dictation = useDictation(words => {
+    setText(cur => appendDictation(cur, words))
+    setVoice(true)
+  })
+
+  const send = async () => {
+    const msg = text.trim()
+    if (!msg || sending) return
+    if (dictation.listening) dictation.stop()
+    setSending(true)
+    setError(null)
+    const lane = view.thread_id ?? null
+    const key = messagesKey(view.agent_slug, lane)
+    // Show the reply and the working bot in the chat while the turn runs.
+    const echo = setTimeout(() => { void fetchInto(key, () => fetchMessages(view.agent_slug, lane)).catch(() => { /* the answer below still lands */ }) }, REPLY_ECHO_MS)
+    try {
+      const r = await api.post<ThreadResponse>(
+        `/agent-chat/agents/${encodeURIComponent(view.agent_slug)}/messages`,
+        {
+          text: msg,
+          client_msg_id: newClientMsgId(),
+          ...(lane !== null ? { thread_id: lane } : {}),
+          ...(voice ? { input: VOICE_INPUT } : {}),
+          // Hand edits not saved yet travel with the reply, so the bot revises what the person sees.
+          proposal_reply: { id: view.id, ...(dirty ? { proposal: draft } : {}) },
+        },
+        { timeoutMs: 240_000 },
+      )
+      writeCache<ThreadResponse>(key, t => mergeThread(t ?? null, r))
+      setText('')
+      onSent()
+    } catch (e) {
+      setError(errText(e))
+    } finally {
+      clearTimeout(echo)
+      setSending(false)
+    }
+  }
+
+  return (
+    <div className="space-y-2 border-t border-line-soft px-3.5 py-2.5" data-testid="outcome-proposal-reply">
+      <label htmlFor={`proposal-reply-${view.id}`} className="block text-xs font-semibold uppercase tracking-eyebrow text-fg-2">
+        Reply to this proposed work
+      </label>
+      <div className="flex items-end gap-1.5">
+        <textarea
+          id={`proposal-reply-${view.id}`}
+          ref={box}
+          rows={2}
+          className={cn(INPUT_CLS, 'min-h-[56px] resize-y py-2 leading-relaxed')}
+          value={text}
+          disabled={sending}
+          placeholder='Say what to change, e.g. "drop part 1 and add a criterion about mobile"'
+          onChange={e => setText(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) {
+              e.preventDefault()
+              void send()
+            }
+          }}
+        />
+        {dictation.supported && (
+          <button
+            type="button"
+            aria-label={dictation.listening ? 'Stop dictation' : 'Dictate your reply'}
+            aria-pressed={dictation.listening}
+            disabled={sending}
+            onClick={() => dictation.toggle()}
+            className={cn('grid h-9 w-9 shrink-0 place-items-center rounded-md text-fg-2 hover:bg-surface-3 hover:text-fg-0', dictation.listening && 'text-danger')}
+          >
+            <Mic aria-hidden="true" className={cn('h-4 w-4', dictation.listening && 'animate-pulse')} />
+          </button>
+        )}
+      </div>
+      {dictation.listening && <p className="text-xs text-fg-2" role="status">Listening{dictation.interim ? `: ${dictation.interim}` : '. Speak, then tap the mic to stop.'}</p>}
+      {!dictation.listening && dictation.error && <p role="alert" className="text-xs text-danger">{dictation.error}</p>}
+      {error && <p role="alert" className="text-sm text-danger">{error}</p>}
+      <div className="flex flex-wrap items-center gap-2">
+        <Button variant="secondary" size="sm" loading={sending} disabled={!text.trim()} onClick={() => void send()}>
+          Send reply
+        </Button>
+        <Button variant="ghost" size="sm" disabled={sending} onClick={onClose}>
+          Cancel
+        </Button>
+        <span className="text-xs text-fg-3">
+          {sending ? 'Sent. The agent is revising this proposal…' : 'The agent edits this same proposal. A reply never approves it.'}
+        </span>
+      </div>
+    </div>
+  )
+}
+
 /**
  * The breakdown, editable while it waits for the person. `onChange` receives
  * the server's view after every save / approve / discard.
  */
-export function OutcomeProposalPanel({ view, onChange }: { view: OutcomeProposalView; onChange: (v: OutcomeProposalView) => void }) {
+export function OutcomeProposalPanel({
+  view,
+  onChange,
+  onReload,
+}: {
+  view: OutcomeProposalView
+  onChange: (v: OutcomeProposalView) => void
+  /** Re-read the proposal from the server (after a reply the bot may have revised it). */
+  onReload?: () => void | Promise<void>
+}) {
   const [draft, setDraft] = useState<Proposal>(view.proposal)
   const [busy, setBusy] = useState<'approve' | 'save' | 'discard' | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [duplicate, setDuplicate] = useState<{ id: number; title: string } | null>(null)
+  const [replying, setReplying] = useState(false)
   useEffect(() => { setDraft(view.proposal) }, [view.proposal])
   // Parts start folded to one line each so a long split stays readable in the chat; a new part opens to be filled in.
   const [openParts, setOpenParts] = useState<Set<number>>(new Set())
@@ -202,6 +373,8 @@ export function OutcomeProposalPanel({ view, onChange }: { view: OutcomeProposal
   })
 
   const editable = view.status === 'pending' && view.can_edit
+  // obj 902671: only a waiting proposal can be replied to; an approved or discarded one shows no Reply.
+  const canReply = view.status === 'pending' && view.can_reply === true
   // The same checks the server runs, so the gaps show before the click.
   const check = useMemo(() => normalizeProposal(draft), [draft])
   const gaps = check.ok ? [] : check.errors
@@ -243,8 +416,17 @@ export function OutcomeProposalPanel({ view, onChange }: { view: OutcomeProposal
           <Target aria-hidden="true" className="h-3.5 w-3.5" />
           Proposed work
         </span>
-        <Badge tone={st.tone}>{st.label}</Badge>
+        <span className="flex flex-wrap items-center justify-end gap-1.5">
+          {view.revised && <span data-testid="outcome-proposal-revised"><Badge tone="info">Revised after your reply</Badge></span>}
+          <Badge tone={st.tone}>{st.label}</Badge>
+        </span>
       </header>
+      {view.revised?.note && (
+        <p className="flex items-start gap-1.5 border-b border-line-soft bg-surface-1 px-3.5 py-1.5 text-xs text-fg-1" data-testid="outcome-proposal-revised-note">
+          <CornerDownRight aria-hidden="true" className="mt-0.5 h-3.5 w-3.5 shrink-0 text-fg-3" />
+          <span><span className="font-medium">What changed:</span> {view.revised.note}{view.revised.count > 1 ? ` (revision ${view.revised.count})` : ''}</span>
+        </p>
+      )}
 
       <div className="space-y-4 px-3.5 py-3 text-base">
         <div>
@@ -415,8 +597,25 @@ export function OutcomeProposalPanel({ view, onChange }: { view: OutcomeProposal
           <Button variant="ghost" loading={busy === 'discard'} disabled={!!busy && busy !== 'discard'} onClick={() => run('discard')}>
             Discard
           </Button>
+          {canReply && !replying && (
+            <Button variant="ghost" leftIcon={<CornerDownRight className="h-3.5 w-3.5" />} disabled={!!busy} onClick={() => setReplying(true)}>
+              Reply
+            </Button>
+          )}
           <span className="text-xs text-fg-3">Nothing is filed until you approve.</span>
         </footer>
+      )}
+      {canReply && replying && (
+        <ProposalReply
+          view={view}
+          draft={check.proposal}
+          dirty={dirty}
+          onClose={() => setReplying(false)}
+          onSent={() => {
+            setReplying(false)
+            void onReload?.()
+          }}
+        />
       )}
     </section>
   )

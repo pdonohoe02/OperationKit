@@ -49,7 +49,7 @@ export const CARD_WAKE_HOURLY_CAP_SETTING = 'bot_card_wake_max_per_hour'
 export const CARD_WAKE_DEBOUNCE_SETTING = 'bot_card_wake_debounce_seconds'
 /** `chat` (default) = the bot's normal chat tools plus the own-card tools; `own_cards` = the own-card tools only (the obj 901328 scope). */
 export const CARD_WAKE_TOOLS_SETTING = 'bot_card_wake_tools'
-/** '0' = the wake's answer stays in the "Card wakes" thread only. Default: also posted in the main chat. */
+/** '1' = the wake's answer is also posted in the main chat. Default (unset, or any other value): it stays in the "Card wakes" thread only — see cardWakePostsToChat. */
 export const CARD_WAKE_POST_TO_CHAT_SETTING = 'bot_card_wake_post_to_chat'
 export const DEFAULT_CARD_WAKE_WINDOW_MINUTES = 10
 export const DEFAULT_CARD_WAKE_MAX_PER_HOUR = 12
@@ -94,8 +94,15 @@ export function cardWakeToolScope(db: Database.Database = getDb()): CardWakeTool
   return setting(db, CARD_WAKE_TOOLS_SETTING) === 'own_cards' ? 'own_cards' : 'chat'
 }
 
+/**
+ * obj 902818: unset defaults OFF — a routine card wake's "Card #N woke me (...)"
+ * no longer spams Main chat by default. An admin who explicitly set the row to
+ * '1' still gets it (real blockers/decisions surface through other paths
+ * regardless — see failForGood and bot-attention.ts, neither of which reads
+ * this setting).
+ */
 export function cardWakePostsToChat(db: Database.Database = getDb()): boolean {
-  return setting(db, CARD_WAKE_POST_TO_CHAT_SETTING) !== '0'
+  return setting(db, CARD_WAKE_POST_TO_CHAT_SETTING) === '1'
 }
 
 /** Wake TURNS this bot started in the last hour (a wake folded into another turn is not a turn). */

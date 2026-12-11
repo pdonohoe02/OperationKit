@@ -13,18 +13,22 @@ import {
   isOverloadRetryPending,
   spawnReviewerSession,
   sendFollowUp,
+  sendFollowUpHeld,
   resolveWorkdir,
   startSession,
   sweepOrphanWorkerTmux,
   transcriptHasPendingWork,
 } from './session-manager.js'
 import { resolveSessionTranscript, tmuxSessionAlive, snapshotJailSessions } from './session-tmux.js'
-import { jailEnabled } from './session-jail.js'
+import { jailEnabled, inspectJailSync } from './session-jail.js'
+import { classifyEndReason, recordSessionEndReason, clearLastEndReason, hasCurrentEndReason } from './session-end-reason.js'
 import { sweepOrphanJailHomesThrottled } from './jail-home.js'
 import { activeSessions } from './session-registry.js'
 import { detectStartupFailure, describeStartupFailure, type StartupFailure } from './session-startup-failure.js'
 import { authParkReason, isAuthFailureMessage, recordAuthFailure } from './account-router.js'
 import { restSeatAfterNoOpSpawn } from './noop-seat-rest.js'
+import { retryNoOutputDeath, waitForDiskInsteadOfRetry, NO_OUTPUT_RETRY_START_REASON, type NoOutputRetryDeps } from './session-failure-retry.js'
+import { alertOwnerBotOnce } from './session-failure-alerts.js'
 import {
   isFloorActiveForProject,
   getFloorConfig,
@@ -48,6 +52,7 @@ import { handleAbnormalEnd, ABNORMAL_END_START_REASON } from './abnormal-end-ret
 import { runBotThreadDeliveryTick } from './bots/bot-thread-delivery.js'
 import { maybeRunBotAttentionTick } from './agent-chat/bot-attention.js'
 import { maybeRunDecisionUpkeep } from './decision-card-end.js'
+import { maybeSettleAccessWaits } from './decision-access-live.js'
 import { listAgents as listChatAgents } from './agent-chat/engine.js'
 import { logObjectiveAudit, isClearDeadSessionEnabled } from './objective-audit.js'
 import { deriveBranchName } from './branch-scope.js'
@@ -145,6 +150,8 @@ import { teardownObjectiveJob } from './job-teardown.js'
 import { releaseBranchLeasesForObjective } from './branch-lease.js'
 import { captureReviewHeadSha } from './review-head.js'
 import { readTranscriptSync } from './jail-path-guard.js'
+import { decideReadOnlyAutoClose, recordReadOnlyAutoClose, type ReadOnlyAutoCloseDecision } from './readonly-auto-close.js'
+import { hostReadOnlyAutoCloseDeps } from './readonly-auto-close-host.js'
 
 /** obj 900372 — how long a still-running session keeps its session_id after its card
  *  is moved to review (it is finishing its turn), before the sweep clears it anyway. */
@@ -178,6 +185,26 @@ function workerTranscriptPath(sessionId: string): string {
   return jailEnabled() ? resolveSessionTranscript(canonical, sessionId) : canonical
 }
 
+/** obj 902840 — production wiring for the automatic retries in session-failure-retry.ts. */
+function failureRetryDeps(db: ReturnType<typeof getDb>): NoOutputRetryDeps {
+  return {
+    db,
+    resume: (obj, message) => { sendFollowUpHeld(obj.session_id!, message, obj) },
+    noteStartReason: (id, detail) => noteStartReason(id, NO_OUTPUT_RETRY_START_REASON, 'state-poller', detail),
+    restSeat: (sid) => { restSeatAfterNoOpSpawn(db, sid) },
+    release: (obj) => {
+      const branch = deriveBranchName(obj)
+      if (branch) { try { releaseBranchLease(db, branch) } catch { /* non-fatal */ } }
+      try { releaseSessionLeasesForObjective(db, obj.id) } catch { /* non-fatal */ }
+    },
+    broadcast: (id) => {
+      const updated = db.prepare('SELECT * FROM objectives WHERE id = ?').get(id) as Objective | undefined
+      if (updated) broadcast({ type: 'objective_updated', payload: updated })
+    },
+    log: (m) => console.warn(m),
+  }
+}
+
 /** obj 900547 — production wiring for the abnormal-end auto-retry. */
 export function handleAbnormalEndProd(objective: Objective): boolean {
   const db = getDb()
@@ -191,6 +218,7 @@ export function handleAbnormalEndProd(objective: Objective): boolean {
         sendFollowUp(obj.session_id!, message, obj)
       },
       noteStartReason: (id, detail) => noteStartReason(id, ABNORMAL_END_START_REASON, 'state-poller', detail),
+      waitForDisk: (obj, message) => waitForDiskInsteadOfRetry(obj, message, 'retry', failureRetryDeps(db)),
       notify: (row, reason) => {
         insertAlert({
           severity: 'high',
@@ -330,6 +358,12 @@ export async function pollActiveSessions(): Promise<void> {
     maybeRunDecisionUpkeep(getDb())
   } catch (err) {
     console.error('[state-poller] sweepStaleDecisions failed:', err)
+  }
+  // obj 902654: a choice (or card) waiting for access resumes once it is connected.
+  try {
+    maybeSettleAccessWaits()
+  } catch (err) {
+    console.error('[state-poller] settleAccessWaits failed:', err)
   }
 
   // obj 900947 — a High Agency bot posts to its main chat ONLY when it needs the
@@ -695,6 +729,11 @@ export async function pollActiveSessions(): Promise<void> {
       scopeScanOffsets.delete(objective.session_id!)
       const death = handleSessionDeath(objective.session_id!)
 
+      // obj 902605 — ONE specific end reason (oom / usage_limit / crash / ...),
+      // read from docker BEFORE anything below can remove the jail, and recorded
+      // before any retry/rotate path so the next run is told why this one stopped.
+      await recordDeadSessionEndReason(objective, death)
+
       // Auth failure (401 / 403 org-disabled) before any tool call → block the
       // card and alert; never rotate/respawn or review it. (obj 717767)
       if (handleAuthDeath(objective, death)) continue
@@ -857,6 +896,18 @@ export async function pollActiveSessions(): Promise<void> {
       // Session finished (or hit rate limit) — clean up account slot + detect rate limits
       if (newStatus === 'review' && objective.status === 'working') {
         const death = handleSessionDeath(objective.session_id!)
+        // obj 902605 — a run that reached a result but stopped on an account
+        // limit or the turn cap still stopped early: record why. Any other
+        // finished run clears the card's last early-stop line.
+        if (death.limitHit || death.spendCapHit || death.turnsExhausted) {
+          recordSessionEndReason(getDb(), objective, objective.session_id!, classifyEndReason({
+            limitHit: death.limitHit,
+            spendCapHit: death.spendCapHit,
+            turnsExhausted: death.turnsExhausted,
+          }))
+        } else {
+          clearLastEndReason(getDb(), objective.id)
+        }
         // 0-tool-call auth death → blocked + alert, no respawn. (obj 717767)
         if (handleAuthDeath(objective, death)) continue
         // Account hit a usage/spend limit → auto-rotate to a fresh account and
@@ -937,6 +988,8 @@ export async function pollActiveSessions(): Promise<void> {
       // refusal with zero tools and zero file changes). Read by
       // resolveWorkerEndStatus below to keep a routine card off `done`.
       let decisionProducedNothing = false
+      // obj 902832 — the worker's own closing message, for the read-only auto-close below.
+      let workerFinalText: string | null = null
       if (
         newStatus === 'review' &&
         objective.status === 'working' &&
@@ -976,6 +1029,7 @@ export async function pollActiveSessions(): Promise<void> {
             Math.max(noopRespawnCounts.get(objective.id) || 0, getAttempts(db, objective.id, 'noop_respawn'))
           )
           authFailureText = intel.errors.find(e => isAuthFailureMessage(e)) ?? null
+          workerFinalText = intel.finalResultText ?? null
           decisionProducedNothing = classifyTerminalOutcome({
             hasResult: true,
             toolCalls: intel.toolCalls,
@@ -1562,6 +1616,34 @@ export async function pollActiveSessions(): Promise<void> {
         resolvedStatus = 'review'
       }
 
+      // obj 902832 (L-27 C3 option A): a clean read-only card with no pull
+      // request, linked to a loop, does not wait in `review` for a sign-off: it
+      // closes itself and its result is posted on the loop. Every condition is
+      // read from server data and "cannot tell" keeps the card in `review`
+      // (services/readonly-auto-close.ts). Never after a held gate, a no-op or
+      // refused session, or any route other than the plain human-review one.
+      let readOnlyAutoClose: Extract<ReadOnlyAutoCloseDecision, { close: true }> | null = null
+      if (
+        resolvedStatus === 'review' && newStatus === 'review' && objective.status === 'working' &&
+        !gateHeld && !decisionProducedNothing && !skipAiReviewForShortSession
+      ) {
+        try {
+          const fresh = db.prepare('SELECT * FROM objectives WHERE id = ?').get(objective.id) as Objective | undefined
+          const d = fresh
+            ? decideReadOnlyAutoClose(db, fresh, hostReadOnlyAutoCloseDeps, { finalText: workerFinalText })
+            : ({ close: false, reason: 'card gone' } as ReadOnlyAutoCloseDecision)
+          if (d.close) {
+            readOnlyAutoClose = d
+            resolvedStatus = 'done'
+            console.log(`[state-poller] read-only auto-close: obj ${objective.id} → done (result posted on L-${d.loopId})`)
+          } else if (d.reason !== 'switched off' && d.reason !== 'not a top-level card' && d.reason !== 'not linked to an open loop') {
+            console.log(`[state-poller] read-only auto-close: obj ${objective.id} stays in review — ${d.reason}`)
+          }
+        } catch (err) {
+          console.warn(`[state-poller] read-only auto-close check failed for obj ${objective.id}:`, (err as Error).message)
+        }
+      }
+
       // Human may have clicked Done during floor/oracle/outcome awaits.
       if (skipMachineStatusWrite(db, objective.id)) continue
 
@@ -1636,6 +1718,9 @@ export async function pollActiveSessions(): Promise<void> {
             resolvedStatus,
             objective.id,
           )
+          if (readOnlyAutoClose && resolvedStatus === 'done') {
+            recordReadOnlyAutoClose(db, objective, readOnlyAutoClose, { fromStatus: objective.status, pathway: 'worker-end-readonly-auto-close' })
+          }
         }
       }
 
@@ -1801,6 +1886,12 @@ export async function enforceRunningCeiling(objective: Objective, nowMs = Date.n
       'The job was stopped and the card is blocked for a human — it is not marked done.'
 
     markCeilingHit(db, objective.id, reason)
+    // obj 902605 — the card's end reason: time limit vs cost budget.
+    const wallclock = verdict.ceiling.costUsd === null || verdict.spentUsd < verdict.ceiling.costUsd
+    recordSessionEndReason(db, objective, objective.session_id, classifyEndReason({
+      ceiling: { kind: wallclock ? 'wallclock' : 'cost', reason: verdict.reason ?? reason },
+      jail: jailForSession(objective),
+    }))
     const wrote = applyTruthfulOutcome(db, objective, {
       kind: 'ceiling-stopped',
       blocked: true,
@@ -1827,6 +1918,52 @@ export async function enforceRunningCeiling(objective: Objective, nowMs = Date.n
     // A ceiling check must never wedge the tick, and must never invent a stop.
     console.error(`[state-poller] running-ceiling check failed for obj ${objective.id}:`, err)
     return false
+  }
+}
+
+/** docker's record of THIS session's jail, or null (tmux mode, gone, another session's container). */
+function jailForSession(objective: Objective) {
+  if (!objective.session_id) return null
+  const jail = inspectJailSync(objective.id)
+  if (!jail) return null
+  if (jail.sessionId && jail.sessionId !== objective.session_id) return null
+  return jail
+}
+
+/**
+ * obj 902605 — record ONE specific reason for a session that died without a
+ * result. Exported so a test drives the real wiring. Never throws.
+ */
+export async function recordDeadSessionEndReason(
+  objective: Objective,
+  death: { limitHit?: boolean; spendCapHit?: boolean; turnsExhausted?: boolean },
+): Promise<void> {
+  if (!objective.session_id || objective.delegate_mode) return
+  try {
+    const db = getDb()
+    // The poller re-selects a dead card every tick: one docker inspect per session, not per tick.
+    if (hasCurrentEndReason(db, objective.session_id)) return
+    const jail = jailForSession(objective)
+    const startupFailure = readStartupFailure(objective.session_id)
+    let intel: { toolCalls: number; filesCreated: string[]; filesModified: string[]; completedWithAnswer?: boolean } | null = null
+    try { intel = await extractDeterministic(workerTranscriptPath(objective.session_id)) } catch { intel = null }
+    const result = classifyEndReason({
+      jail,
+      limitHit: death.limitHit,
+      spendCapHit: death.spendCapHit,
+      turnsExhausted: death.turnsExhausted,
+      startupFailure,
+      transcriptRead: intel != null,
+      toolCalls: intel?.toolCalls,
+      filesChanged: intel ? intel.filesCreated.length + intel.filesModified.length : undefined,
+      completedWithAnswer: intel?.completedWithAnswer,
+    })
+    if (recordSessionEndReason(db, objective, objective.session_id, result)) {
+      const row = db.prepare('SELECT * FROM objectives WHERE id = ?').get(objective.id) as Objective | undefined
+      if (row) broadcast({ type: 'objective_updated', payload: row })
+    }
+  } catch (err) {
+    console.warn(`[state-poller] end-reason record failed for obj ${objective.id}:`, (err as Error).message)
   }
 }
 
@@ -1890,12 +2027,20 @@ export async function handleDeadSessionOutcome(objective: Objective): Promise<bo
     const attempts = startupFailure
       ? MAX_NOOP_RESPAWNS
       : bumpAttempt(db, objective.id, 'noop_respawn')
-    if (!startupFailure && attempts < MAX_NOOP_RESPAWNS) return false
+    if (!startupFailure && attempts < MAX_NOOP_RESPAWNS) {
+      // obj 902840: the dead path used to fall through to review here — the
+      // transition path's respawn never runs for a session with no `result`.
+      // Retry ONCE with the same context (or wait for disk space first).
+      const r = await retryNoOutputDeath(objective, attempts, MAX_NOOP_RESPAWNS - 1, failureRetryDeps(db))
+      return r !== 'failed'
+    }
 
     const reason = startupFailure
       ? outcome.reason!
       : `${outcome.reason} Durable attempt budget exhausted: ${attempts}/${MAX_NOOP_RESPAWNS} no-output deaths recorded for this card (the counter lives in SQLite, so a restart does not reset it).`
     const wrote = applyTruthfulOutcome(db, objective, { ...outcome, reason })
+    // obj 902840: ONE note to the owner bot per card for this failure type.
+    if (!startupFailure) alertOwnerBotOnce(db, objective, 'no_output', `${outcome.reason ?? 'the session produced no output'} The one automatic retry is spent.`)
 
     // ── Owned, ledgered recovery teardown (obj 900322 corrections round) ──
     // This path used to hand-roll two lease releases. It now goes through the

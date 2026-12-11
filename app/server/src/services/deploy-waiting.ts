@@ -26,6 +26,7 @@ import { analyzeDrift } from './drift-guard.js'
 import { findGrantMerge } from './merge-deploy-gate.js'
 import { migrationPaths } from '../lib/migration-paths.js'
 import { selfRepo } from './auto-deploy.js'
+import { buildCommit } from '../lib/build-info.js'
 
 /** Runs `git -C <repo> <args>` and returns trimmed stdout; throws on failure. */
 export type GitRunner = (args: string[]) => string
@@ -65,9 +66,20 @@ export interface DeployStatus {
   error?: string
   repo: string
   checked_at: string
+  /**
+   * The commit everything below is diffed against: the resolved live commit
+   * (obj 902755) when one is pinned and found in the checkout, else CC_REPO_DIR
+   * HEAD as before.
+   */
   head: string | null
+  /**
+   * Present only when the pinned live commit (buildCommit()) differs from
+   * CC_REPO_DIR's own HEAD — i.e. the checkout is stale relative to what is
+   * actually running. `head` above (not this) is what was compared.
+   */
+  checkout_head?: string | null
   origin_main: string | null
-  /** Check 1 of "Merge ≠ deployed": HEAD equals origin/main. */
+  /** Check 1 of "Merge ≠ deployed": `head` (the live commit when known) equals origin/main. */
   checkout_at_origin_main: boolean
   behind: number
   ahead: number
@@ -227,6 +239,15 @@ export interface CollectOptions {
   git?: GitRunner
   now?: Date
   startedAt?: Date
+  /**
+   * The server's own pinned "which code is running" answer (obj 902755).
+   * Defaults to `buildCommit()` (lib/build-info.ts): on an image-based install
+   * (`GIT_SHA` baked in) this is the commit actually executing, which can
+   * differ sharply from `CC_REPO_DIR`'s own git HEAD — a checkout that is
+   * fetched but never fast-forwarded. Return `null` to force the old
+   * HEAD-only comparison (a live-checkout install with no build-time pin).
+   */
+  liveCommit?: () => string | null
 }
 
 /** The whole read-only picture. Never throws. */
@@ -243,22 +264,59 @@ export function collectDeployStatus(db: Database, opts: CollectOptions = {}): De
     note,
   }
   try {
-    const head = git(['rev-parse', 'HEAD'])
+    const checkoutHead = git(['rev-parse', 'HEAD'])
     let originMain: string | null = null
     try { originMain = git(['rev-parse', 'origin/main']) } catch { originMain = null }
     if (!originMain) {
       return {
-        ...base, ok: false, error: 'origin/main is not known in the live checkout', head, origin_main: null,
+        ...base, ok: false, error: 'origin/main is not known in the live checkout', head: checkoutHead, origin_main: null,
         checkout_at_origin_main: false, behind: 0, ahead: 0, dirty_served_files: [], waiting: [], migrations_waiting: 0,
         last_merge_at: null, server_started_after_last_merge: null, live: false,
         summary: 'Could not compare the live checkout with origin/main.',
       }
     }
-    const leftRight = git(['rev-list', '--left-right', '--count', 'origin/main...HEAD'])
+
+    // obj 902755: on an image-based install, CC_REPO_DIR is fetched but is
+    // NOT what runs — the process is pinned to whatever commit it booted on
+    // (buildCommit()). Resolve that commit in the checkout and diff against
+    // IT, never the checkout's own possibly-stale HEAD.
+    const liveCommitFn = opts.liveCommit ?? buildCommit
+    const liveRaw = (liveCommitFn() || '').trim()
+    let head = checkoutHead
+    let checkoutHeadDiffers = false
+    if (liveRaw) {
+      let liveFullSha: string | null = null
+      try {
+        liveFullSha = git(['rev-parse', '--verify', `${liveRaw}^{commit}`])
+      } catch {
+        liveFullSha = null
+      }
+      if (!liveFullSha) {
+        return {
+          ...base, ok: false,
+          error: `The running server's live commit (${liveRaw}, from buildCommit()) could not be found in the checkout at ${opts.repoDir ?? CC_REPO_DIR} — it may not be fetched yet, or this checkout is unrelated. Refusing to diff origin/main against the stale local HEAD instead.`,
+          head: checkoutHead, origin_main: originMain,
+          checkout_at_origin_main: false, behind: 0, ahead: 0, dirty_served_files: [], waiting: [], migrations_waiting: 0,
+          last_merge_at: null, server_started_after_last_merge: null, live: false,
+          summary: `Could not compare the live commit (${liveRaw}) with origin/main.`,
+        }
+      }
+      if (liveFullSha !== checkoutHead) {
+        head = liveFullSha
+        checkoutHeadDiffers = true
+      }
+    }
+
+    const leftRight = git(['rev-list', '--left-right', '--count', `origin/main...${head}`])
+    // The checkout's own uncommitted edits are irrelevant once we are diffing
+    // against a different (pinned) live commit: that checkout is just a stale
+    // clone used for its history, not what is serving traffic.
     let porcelain = ''
-    try { porcelain = git(['status', '--porcelain']) } catch { porcelain = '' }
+    if (!checkoutHeadDiffers) {
+      try { porcelain = git(['status', '--porcelain']) } catch { porcelain = '' }
+    }
     const drift = analyzeDrift({ porcelain, leftRight, fetchOk: true, ok: true })
-    const commits = parseWaitingLog(git(['log', '--name-only', `--format=${RS}%H${US}%cI${US}%s`, 'HEAD..origin/main']))
+    const commits = parseWaitingLog(git(['log', '--name-only', `--format=${RS}%H${US}%cI${US}%s`, `${head}..origin/main`]))
     const waiting = buildWaitingEntries(db, repo, commits)
     let lastMergeAt: string | null = null
     try { lastMergeAt = git(['log', '-1', '--format=%cI', 'origin/main']) || null } catch { lastMergeAt = null }
@@ -278,6 +336,7 @@ export function collectDeployStatus(db: Database, opts: CollectOptions = {}): De
       ...base,
       ok: true,
       head,
+      ...(checkoutHeadDiffers ? { checkout_head: checkoutHead } : {}),
       origin_main: originMain,
       checkout_at_origin_main: atOrigin,
       behind: drift.behind,

@@ -282,7 +282,7 @@ you.** Copy it into your password manager, reading it in your own terminal only:
 ssh -t ubuntu@<server IP> sudo grep ^OK_BACKUP_PASSWORD= /opt/operationkit/secrets/stack.env
 ```
 
-**How many copies are kept.** On the server: the newest 7 nightly folders (`BACKUP_KEEP_LOCAL`).
+**How many copies are kept.** On the server: the newest 4 nightly folders (`BACKUP_KEEP_LOCAL`).
 In B2: one per day for 7 days, one per week for 4 weeks, one per month for 6 months
 (`BACKUP_KEEP_DAILY`, `BACKUP_KEEP_WEEKLY`, `BACKUP_KEEP_MONTHLY` in `client.conf`).
 
@@ -470,7 +470,7 @@ ssh ubuntu@<server IP> 'sudo bash /opt/operationkit-src/install/update.sh --conf
 
 It updates from the place you cloned (the public repository, `main` unless you give `--ref`) and:
 
-1. backs up first (database, seat logins, secrets, settings) into `/opt/operationkit/backups/pre-update-<time>/`;
+1. checks there is room on the disk, then backs up first (database, seat logins, secrets, settings) into `/opt/operationkit/backups/pre-update-<time>/` (the newest 2 are kept, `BACKUP_KEEP_PRE_UPDATE`);
 2. keeps the running images as `…:pre-update-<time>` (the newest 3 are kept: about 8 GB each, which is
    why step 1 budgets about 32 GB for images);
 3. fetches the new code and re-runs the installer, keeping your data and secrets;

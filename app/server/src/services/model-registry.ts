@@ -168,18 +168,29 @@ export function getReviewerModelId(workerModel?: string | null): string {
 }
 
 /**
- * Pick the model for a newly created objective. An explicit `model` always
- * wins. Otherwise grunt workers (type task/bug, no PR, not a delegator) get
- * Sonnet so they don't cook the OAuth pool; projects / PR work / delegators
- * keep the board default (Opus 5 in prod).
+ * Pick the model for a newly created objective — the ONE source of truth. An
+ * explicit `model` always wins.
+ *
+ * `surface: 'board'` = POST /api/objectives (the app's New card form, the
+ * Agent API and MCP `create_objective`): the board default (`GET /api/models`
+ * `default`, Opus in prod) for every type. The app's form always pre-selects
+ * that default, so a card filed by a bot with no model now gets the same model
+ * as the same card made in the app (obj 902606, client issue #11: API cards ran
+ * on Sonnet while app cards ran on Opus).
+ *
+ * Any other caller (internal bulk create, routines, wakes): grunt workers (type
+ * task/bug, no PR, not a delegator) get the cheaper grunt model so they don't
+ * cook the OAuth pool; projects / PR work / delegators keep the board default.
  */
 export function resolveObjectiveModel(opts: {
   model?: string | null
   type?: string | null
   create_pr?: boolean | number | null
   delegate_mode?: boolean | number | null
+  surface?: 'board' | 'internal'
 }): string {
   if (opts.model) return opts.model
+  if (opts.surface === 'board') return getDefaultModelId()
   const type = opts.type || 'task'
   const createPr = !!opts.create_pr
   const delegate = !!opts.delegate_mode

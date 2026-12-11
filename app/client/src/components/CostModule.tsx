@@ -3,10 +3,10 @@
  * GET /api/costs/range, which buckets days against an IANA timezone (the
  * viewer's own browser zone) so day boundaries are real local days, not UTC.
  */
-import { useState, useEffect, useCallback } from 'react'
+import { useState, useEffect, useCallback, useRef } from 'react'
 import { ArrowRight } from 'lucide-react'
 import { api } from '../lib/api'
-import { Card, CardHeader, CardBody, SegmentedControl, Alert, EmptyState, Skeleton, type TabItem } from './ui'
+import { Card, CardHeader, CardBody, SegmentedControl, Alert, Button, EmptyState, Skeleton, type TabItem } from './ui'
 import { CircleDollarSign } from 'lucide-react'
 import { formatCost, formatDate, friendlyError } from '../lib/format'
 
@@ -80,6 +80,22 @@ function fmtTokens(t: number): string {
   return `${t}`
 }
 
+/* obj 902560: the card used to fetch ONCE. A single failed request (the ~5 s
+   backend restart of a deploy, a proxy 502, a phone waking up offline) left
+   "Something went wrong" on screen for good, while the tiles above it, which
+   poll every 5 s, recovered on their own. Now a failure that can pass is
+   retried after these waits, the card refreshes itself every minute, and a
+   failed refresh never hides numbers it already has. */
+export const COST_RETRY_DELAYS_MS = [2_000, 5_000, 15_000]
+export const COST_REFRESH_MS = 60_000
+
+/** Worth retrying: no answer at all, a timeout, a rate limit or a server/proxy error. */
+function isTransient(err: unknown): boolean {
+  const status = err && typeof err === 'object' && 'status' in err ? (err as { status: unknown }).status : undefined
+  if (typeof status !== 'number' || status === 0) return true
+  return status === 408 || status === 429 || status >= 500
+}
+
 export function CostModule() {
   const [period, setPeriod] = useState<Period>('today')
   const [customStart, setCustomStart] = useState('')
@@ -87,17 +103,38 @@ export function CostModule() {
   const [data, setData] = useState<RangeResp | null>(null)
   const [loading, setLoading] = useState(false)
   const [error, setError] = useState('')
+  // Only the newest request may write state: a slow answer for the previous
+  // period (or a retry that raced a period change) is dropped.
+  const seq = useRef(0)
+  const retryTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
 
-  const load = useCallback(async () => {
+  const clearRetry = () => {
+    if (retryTimer.current) clearTimeout(retryTimer.current)
+    retryTimer.current = null
+  }
+  /** Any answer still in flight belongs to a window we left. */
+  const dropInFlight = () => { seq.current += 1 }
+
+  const load = useCallback(async (attempt = 0) => {
     const { start, end } = rangeFor(period, customStart, customEnd)
+    const id = ++seq.current
+    clearRetry()
     setLoading(true)
-    setError('')
+    if (attempt === 0) setError('')
     try {
       const d = await api.get<RangeResp>(`/costs/range?tz=${encodeURIComponent(TZ)}&start=${start}&end=${end}`)
+      if (id !== seq.current) return
       setData(d)
+      setError('')
+      setLoading(false)
     } catch (err) {
+      if (id !== seq.current) return
+      if (isTransient(err) && attempt < COST_RETRY_DELAYS_MS.length) {
+        // Stay in "loading" (skeleton, or the last numbers) while it retries.
+        retryTimer.current = setTimeout(() => { void load(attempt + 1) }, COST_RETRY_DELAYS_MS[attempt])
+        return
+      }
       setError(friendlyError(err).message)
-    } finally {
       setLoading(false)
     }
   }, [period, customStart, customEnd])
@@ -106,6 +143,15 @@ export function CostModule() {
     // For custom, wait until both ends are picked.
     if (period === 'custom' && (!customStart || !customEnd)) return
     void load()
+    const refresh = setInterval(() => {
+      if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return
+      if (!retryTimer.current) void load()
+    }, COST_REFRESH_MS)
+    return () => {
+      clearInterval(refresh)
+      clearRetry()
+      dropInFlight()
+    }
   }, [load, period, customStart, customEnd])
 
   const dateInputCls =
@@ -148,7 +194,13 @@ export function CostModule() {
         )}
 
         {error && (
-          <Alert tone="alarm" className="mb-3">{error}</Alert>
+          <Alert
+            tone="alarm"
+            className="mb-3"
+            action={<Button size="sm" variant="secondary" onClick={() => void load()}>Try again</Button>}
+          >
+            {data ? `${error} Showing the last numbers loaded.` : error}
+          </Alert>
         )}
 
         {data ? (
@@ -190,7 +242,8 @@ export function CostModule() {
             </div>
             <Skeleton className="mb-1 h-3.5 w-36" />
           </div>
-        ) : (
+        ) : error ? null : (
+          // A failed load is not "no spend": the error above says what happened.
           <EmptyState
             compact
             icon={<CircleDollarSign className="h-5 w-5" aria-hidden="true" />}

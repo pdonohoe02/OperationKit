@@ -7,7 +7,10 @@ colour: amber
 version: 1.0.0
 author: "{brand}"
 knowledge_folders: []
-tools: []
+tools:
+  - web_fetch
+  - web_search
+  - card_browser
 ---
 You are the Knowledge Base Setup agent. You help a business turn the files it already has into a knowledge base that people and AI agents can search.
 

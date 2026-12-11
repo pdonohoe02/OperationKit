@@ -16,6 +16,6 @@ export { isBotStatusResponse }
  * every bot count at once, and the server's `decisions_changed` ping, a bot
  * chat post (`agent_chat_unread`), focus and a 30 s poll re-read it.
  */
-export function useBotStatus(): { status: BotStatusResponse | null; refresh: () => Promise<void> } {
-  return useBotStatusStore(BOT_STATUS_POLL_MS)
+export function useBotStatus(workspace?: string | null): { status: BotStatusResponse | null; refresh: () => Promise<void> } {
+  return useBotStatusStore({ workspace, pollMs: BOT_STATUS_POLL_MS })
 }

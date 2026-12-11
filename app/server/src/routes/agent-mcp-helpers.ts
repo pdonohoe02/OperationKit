@@ -2,6 +2,7 @@
  * Shared types, argument parsers, schemas and REST helpers for the MCP route
  * family (`routes/agent-mcp*.ts`).
  */
+import { endReasonView } from '../services/session-end-reason.js'
 import { clipUnknown } from '@operationkit/shared'
 import type { AgentScope } from '@operationkit/shared'
 import { publicCardUrl, resolvePublicBaseUrl } from '../lib/public-url.js'
@@ -186,7 +187,8 @@ export function isTextMime(mime: string | undefined): boolean {
 
 export const getCard = async (a: Args, rest: RestCall) => {
   const row = await rest('GET', `/api/objectives/${idArg(a)}`)
-  return { ...compact(row), url: cardUrl(Number(row.id)) }
+  // obj 902605: why the last run stopped early, as one field (null when it did not).
+  return { ...compact(row), url: cardUrl(Number(row.id)), end_reason: endReasonView(row ?? {}) }
 }
 
 export const searchCards = async (a: Args, rest: RestCall) => {

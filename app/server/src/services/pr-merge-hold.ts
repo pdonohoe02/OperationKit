@@ -31,6 +31,7 @@ import type { Database } from 'better-sqlite3'
 import type { Objective, ObjectiveStatus } from '@operationkit/shared'
 import { parsePrNumberFromUrl } from './pr-url.js'
 import { parseRepoFromPrUrl, recordPRTerminalState } from './objective-prs.js'
+import { livePrState, refreshOpenPrStates, resetPrStateRefresh } from './pr-state-refresh.js'
 import { runMachineStatusUpdate } from '../lib/status-lock.js'
 import { logObjectiveAudit } from './objective-audit.js'
 import { resolveWriteWorkspace } from './workspaces.js'
@@ -139,19 +140,7 @@ const lastChecked = new Map<number, number>()
 export function resetPrMergeHoldThrottle(): void {
   lastChecked.clear()
   lastSweepAt = 0
-}
-
-async function livePrState(gh: GhExec, repo: string, number: number): Promise<{ state: LinkedPrState; mergedAt: string | null } | null> {
-  try {
-    const raw = await gh(['pr', 'view', String(number), '--repo', repo, '--json', 'state,mergedAt'])
-    const j = JSON.parse(raw || '{}') as { state?: string; mergedAt?: string | null }
-    if (j.state === 'MERGED') return { state: 'merged', mergedAt: j.mergedAt ?? null }
-    if (j.state === 'CLOSED') return { state: 'closed', mergedAt: null }
-    if (j.state === 'OPEN') return { state: 'open', mergedAt: null }
-    return null
-  } catch {
-    return null
-  }
+  resetPrStateRefresh()
 }
 
 /**
@@ -240,7 +229,14 @@ export async function releaseMergedPrHolds(
 
 let lastSweepAt = 0
 
-/** Poller wiring, throttled to {@link PR_MERGE_HOLD_SWEEP_INTERVAL_MS}. */
+/**
+ * Poller wiring, throttled to {@link PR_MERGE_HOLD_SWEEP_INTERVAL_MS}.
+ *
+ * Two steps, one path to GitHub (obj 902673):
+ *  1. `refreshOpenPrStates` — every stored-open PR, for cards in any status, is
+ *     brought in line with GitHub (a merge the webhook missed is recorded here).
+ *  2. `releaseMergedPrHolds` — held cards whose PR is now recorded merged close.
+ */
 export async function sweepMergedPrHolds(
   db: Database,
   opts: { gh: GhExec; onUpdated?: (row: Objective) => void },
@@ -248,5 +244,10 @@ export async function sweepMergedPrHolds(
   const now = Date.now()
   if (now - lastSweepAt < PR_MERGE_HOLD_SWEEP_INTERVAL_MS) return []
   lastSweepAt = now
+  try {
+    await refreshOpenPrStates(db, { gh: opts.gh, now })
+  } catch (err) {
+    console.error('[pr-merge-hold] PR state refresh failed:', (err as Error).message)
+  }
   return releaseMergedPrHolds(db, { ...opts, now })
 }

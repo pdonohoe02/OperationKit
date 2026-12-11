@@ -299,7 +299,7 @@ router.post('/:id/interrupt', (req: AuthRequest, res) => {
 })
 
 // POST /api/objectives/:id/stop — hard-stop a running/stuck objective and park
-// it in `review` for the human. Unlike /interrupt (which only sends Ctrl+C to a
+// it in `review` for the human (or back in `queue` with `{requeue: true}`, obj 902606). Unlike /interrupt (which only sends Ctrl+C to a
 // live turn and leaves the card in `working` forever — useless on a session that
 // already died, e.g. on a usage-limit hit), this actually:
 //   1. kills the tmux session (both the worker and any AI-review session),
@@ -349,9 +349,14 @@ router.post('/:id/stop', async (req: AuthRequest, res) => {
   // Release branch leases so a future re-open does a fresh acquire + spawn.
   try { releaseBranchLeasesForObjective(db, objective.id) } catch { /* non-fatal */ }
 
+  // obj 902606 (client issue #13): `requeue: true` parks the card in queue
+  // instead of review, so a bot can stop a card AND put it back to wait
+  // (PATCH status cannot move working/review → queue). Same kill path either way.
+  const requeue = (req.body as { requeue?: unknown } | undefined)?.requeue === true
+  const parkedIn = requeue ? 'queue' : 'review'
   db.prepare(
-    "UPDATE objectives SET status = 'review', session_id = NULL, updated_at = datetime('now') WHERE id = ?"
-  ).run(objective.id)
+    "UPDATE objectives SET status = ?, session_id = NULL, updated_at = datetime('now') WHERE id = ?"
+  ).run(parkedIn, objective.id)
 
   try {
     db.prepare(
@@ -362,7 +367,7 @@ router.post('/:id/stop', async (req: AuthRequest, res) => {
       objective.workspace,
       objective.id,
       objective.session_id,
-      'Objective stopped by user — session killed and parked in review.'
+      `Objective stopped by ${req.agentKey ? `agent key ${req.agentKey.label}` : 'user'} — session killed and parked in ${parkedIn}.`
     )
   } catch { /* non-fatal */ }
 
